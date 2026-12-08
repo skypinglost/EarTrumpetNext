@@ -1,0 +1,27 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#F0202020"/>
+    <SolidColorBrush x:Key="CardBackgroundBrush" Color="#14FFFFFF"/>
+    <SolidColorBrush x:Key="CardHoverBrush" Color="#1FFFFFFF"/>
+    <SolidColorBrush x:Key="CardBorderBrush" Color="#18FFFFFF"/>
+    <SolidColorBrush x:Key="SubtleButtonHoverBrush" Color="#18FFFFFF"/>
+    <SolidColorBrush x:Key="SubtleButtonPressedBrush" Color="#10FFFFFF"/>
+    <SolidColorBrush x:Key="DividerBrush" Color="#1AFFFFFF"/>
+
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#B0FFFFFF"/>
+    <SolidColorBrush x:Key="TextTertiaryBrush" Color="#78FFFFFF"/>
+
+    <SolidColorBrush x:Key="SliderTrackBrush" Color="#33FFFFFF"/>
+    <SolidColorBrush x:Key="PeakMeterBrush" Color="#55FFFFFF"/>
+    <SolidColorBrush x:Key="ThumbOuterBrush" Color="#454545"/>
+    <SolidColorBrush x:Key="ThumbBorderBrush" Color="#30FFFFFF"/>
+
+    <SolidColorBrush x:Key="AccentBrush" Color="#60CDFF"/>
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#7DD8FF"/>
+    <SolidColorBrush x:Key="AccentSubtleBrush" Color="#3060CDFF"/>
+
+    <SolidColorBrush x:Key="MenuBackgroundBrush" Color="#F42C2C2C"/>
+    <SolidColorBrush x:Key="MenuBorderBrush" Color="#24FFFFFF"/>
+    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#44FFFFFF"/>
+</ResourceDictionary>

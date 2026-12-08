@@ -1,0 +1,86 @@
+<Window x:Class="EarTrumpetNext.App.Views.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="EarTrumpetNext 设置"
+        Width="420"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        FontFamily="{StaticResource AppFontFamily}"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True">
+
+    <StackPanel Margin="20,16,20,20">
+        <TextBlock Text="常规设置"
+                   FontSize="16"
+                   FontWeight="SemiBold"
+                   Margin="0,0,0,12"/>
+
+        <Border Background="{DynamicResource CardBackgroundBrush}"
+                BorderBrush="{DynamicResource CardBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="14,12">
+            <StackPanel>
+                <CheckBox x:Name="StartWithWindowsCheck"
+                          Content="开机自动启动 EarTrumpetNext"
+                          Foreground="{DynamicResource TextPrimaryBrush}"
+                          Margin="0,0,0,10"
+                          Click="OnSettingToggled"/>
+
+                <CheckBox x:Name="SyncCommsCheck"
+                          Content="切换默认播放设备时，同步切换默认通信设备"
+                          Foreground="{DynamicResource TextPrimaryBrush}"
+                          Margin="0,0,0,10"
+                          Click="OnSettingToggled"/>
+
+                <CheckBox x:Name="PeakMetersCheck"
+                          Content="弹窗打开时显示实时音量峰值条（隐藏时 0% CPU）"
+                          Foreground="{DynamicResource TextPrimaryBrush}"
+                          Margin="0,0,0,10"
+                          Click="OnSettingToggled"/>
+
+                <CheckBox x:Name="ShowInactiveCheck"
+                          Content="显示非活动（静音/暂停中）的应用会话"
+                          Foreground="{DynamicResource TextPrimaryBrush}"
+                          Click="OnSettingToggled"/>
+            </StackPanel>
+        </Border>
+
+        <TextBlock Text="已隐藏的设备"
+                   FontSize="14"
+                   FontWeight="SemiBold"
+                   Margin="0,16,0,8"/>
+
+        <Border Background="{DynamicResource CardBackgroundBrush}"
+                BorderBrush="{DynamicResource CardBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="14,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="HiddenSummaryText"
+                           VerticalAlignment="Center"
+                           FontSize="12"
+                           Foreground="{DynamicResource TextSecondaryBrush}"/>
+                <Button x:Name="ClearHiddenButton"
+                        Grid.Column="1"
+                        Style="{StaticResource PillButtonStyle}"
+                        Content="全部恢复显示"
+                        Foreground="{DynamicResource AccentBrush}"
+                        Click="OnClearHiddenClick"/>
+            </Grid>
+        </Border>
+
+        <TextBlock Text="提示：右键点击托盘图标可快速刷新引擎或退出；在混音器中悬停滑块可用鼠标滚轮微调音量。"
+                   FontSize="11"
+                   Foreground="{DynamicResource TextTertiaryBrush}"
+                   TextWrapping="Wrap"
+                   Margin="2,14,2,0"/>
+    </StackPanel>
+</Window>
