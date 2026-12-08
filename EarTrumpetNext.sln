@@ -1,0 +1,27 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.12.35527.113
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EarTrumpetNext.Audio", "src\EarTrumpetNext.Audio\EarTrumpetNext.Audio.csproj", "{B4F9A1C2-7E21-4D89-9C4A-2F58E3C1A001}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EarTrumpetNext.App", "src\EarTrumpetNext.App\EarTrumpetNext.App.csproj", "{B4F9A1C2-7E21-4D89-9C4A-2F58E3C1A002}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B4F9A1C2-7E21-4D89-9C4A-2F58E3C1A001}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B4F9A1C2-7E21-4D89-9C4A-2F58E3C1A001}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B4F9A1C2-7E21-4D89-9C4A-2F58E3C1A001}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B4F9A1C2-7E21-4D89-9C4A-2F58E3C1A001}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B4F9A1C2-7E21-4D89-9C4A-2F58E3C1A002}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B4F9A1C2-7E21-4D89-9C4A-2F58E3C1A002}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B4F9A1C2-7E21-4D89-9C4A-2F58E3C1A002}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B4F9A1C2-7E21-4D89-9C4A-2F58E3C1A002}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
