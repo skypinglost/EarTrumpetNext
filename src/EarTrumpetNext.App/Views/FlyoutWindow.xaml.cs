@@ -20,7 +20,9 @@ public partial class FlyoutWindow : Window
         _themeService = themeService;
         DataContext = viewModel;
 
-        SourceInitialized += (_, _) => _themeService.ApplyWindowChrome(this);
+        _themeService.ConfigureWindowChrome(this);
+
+        SourceInitialized += (_, _) => _themeService.ApplyWindowBackdrop(this);
         SizeChanged += (_, _) =>
         {
             if (IsVisible)
@@ -29,7 +31,7 @@ public partial class FlyoutWindow : Window
             }
         };
         Deactivated += OnWindowDeactivated;
-        _themeService.ThemeChanged += (_, _) => _themeService.ApplyWindowChrome(this);
+        _themeService.ThemeChanged += (_, _) => _themeService.ApplyWindowBackdrop(this);
     }
 
     /// <summary>

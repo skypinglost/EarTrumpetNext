@@ -16,9 +16,9 @@ public interface IAudioEngine : IAsyncDisposable
     Task SetDeviceMuteAsync(string deviceId, bool isMuted);
     Task SetDefaultDeviceAsync(string deviceId, bool includeCommunications = true);
 
-    Task SetSessionVolumeAsync(string deviceId, string sessionInstanceId, float volume);
-    Task SetSessionMuteAsync(string deviceId, string sessionInstanceId, bool isMuted);
-    Task RouteProcessToDeviceAsync(int processId, string? targetDeviceId, bool includeCommunications = true);
+    Task SetSessionVolumeAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, float volume);
+    Task SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted);
+    Task RouteProcessesToDeviceAsync(IReadOnlyList<int> processIds, string? targetDeviceId, bool includeCommunications = true);
 
     void SetPeakMeteringEnabled(bool enabled);
 }

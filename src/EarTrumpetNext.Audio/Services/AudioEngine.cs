@@ -166,21 +166,37 @@ public sealed class AudioEngine : IAudioEngine
         });
     }
 
-    public Task SetSessionVolumeAsync(string deviceId, string sessionInstanceId, float volume)
+    public Task SetSessionVolumeAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, float volume)
     {
+        if (sessionInstanceIds.Count == 0)
+        {
+            return Task.CompletedTask;
+        }
+
         float clamped = Math.Clamp(volume, 0f, 1f);
+        var idSet = new HashSet<string>(sessionInstanceIds, StringComparer.Ordinal);
         return EnqueueAsync(() =>
         {
-            if (!_trackedDevices.TryGetValue(deviceId, out var tracked) ||
-                !tracked.Sessions.TryGetValue(sessionInstanceId, out var session) ||
-                session.SimpleVolume == null)
+            if (!_trackedDevices.TryGetValue(deviceId, out var tracked))
             {
                 return;
             }
 
             Guid ctx = CoreAudioGuids.EventContext;
-            int hr = session.SimpleVolume.SetMasterVolume(clamped, ref ctx);
-            if (IsFatalAudioError(hr))
+            bool needRefresh = false;
+            foreach (var instanceId in idSet)
+            {
+                if (tracked.Sessions.TryGetValue(instanceId, out var session) && session.SimpleVolume != null)
+                {
+                    int hr = session.SimpleVolume.SetMasterVolume(clamped, ref ctx);
+                    if (IsFatalAudioError(hr))
+                    {
+                        needRefresh = true;
+                    }
+                }
+            }
+
+            if (needRefresh)
             {
                 ScheduleDebouncedRefresh(50);
                 return;
@@ -196,7 +212,7 @@ public sealed class AudioEngine : IAudioEngine
                     }
 
                     var updatedSessions = d.Sessions.Select(s =>
-                        string.Equals(s.InstanceId, sessionInstanceId, StringComparison.Ordinal)
+                        idSet.Contains(s.InstanceId) || s.GroupedInstanceIds.Any(idSet.Contains)
                             ? s with { Volume = clamped }
                             : s).ToList();
 
@@ -208,20 +224,36 @@ public sealed class AudioEngine : IAudioEngine
         });
     }
 
-    public Task SetSessionMuteAsync(string deviceId, string sessionInstanceId, bool isMuted)
+    public Task SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted)
     {
+        if (sessionInstanceIds.Count == 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        var idSet = new HashSet<string>(sessionInstanceIds, StringComparer.Ordinal);
         return EnqueueAsync(() =>
         {
-            if (!_trackedDevices.TryGetValue(deviceId, out var tracked) ||
-                !tracked.Sessions.TryGetValue(sessionInstanceId, out var session) ||
-                session.SimpleVolume == null)
+            if (!_trackedDevices.TryGetValue(deviceId, out var tracked))
             {
                 return;
             }
 
             Guid ctx = CoreAudioGuids.EventContext;
-            int hr = session.SimpleVolume.SetMute(isMuted, ref ctx);
-            if (IsFatalAudioError(hr))
+            bool needRefresh = false;
+            foreach (var instanceId in idSet)
+            {
+                if (tracked.Sessions.TryGetValue(instanceId, out var session) && session.SimpleVolume != null)
+                {
+                    int hr = session.SimpleVolume.SetMute(isMuted, ref ctx);
+                    if (IsFatalAudioError(hr))
+                    {
+                        needRefresh = true;
+                    }
+                }
+            }
+
+            if (needRefresh)
             {
                 ScheduleDebouncedRefresh(50);
                 return;
@@ -237,7 +269,7 @@ public sealed class AudioEngine : IAudioEngine
                     }
 
                     var updatedSessions = d.Sessions.Select(s =>
-                        string.Equals(s.InstanceId, sessionInstanceId, StringComparison.Ordinal)
+                        idSet.Contains(s.InstanceId) || s.GroupedInstanceIds.Any(idSet.Contains)
                             ? s with { IsMuted = isMuted }
                             : s).ToList();
 
@@ -249,9 +281,10 @@ public sealed class AudioEngine : IAudioEngine
         });
     }
 
-    public Task RouteProcessToDeviceAsync(int processId, string? targetDeviceId, bool includeCommunications = true)
+    public Task RouteProcessesToDeviceAsync(IReadOnlyList<int> processIds, string? targetDeviceId, bool includeCommunications = true)
     {
-        if (processId <= 0)
+        var validPids = processIds.Where(p => p > 0).Distinct().ToList();
+        if (validPids.Count == 0)
         {
             return Task.CompletedTask;
         }
@@ -263,15 +296,18 @@ public sealed class AudioEngine : IAudioEngine
                 return;
             }
 
-            uint pid = (uint)processId;
-            _policyConfigBridge.SetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, ERole.Console, targetDeviceId);
-            _policyConfigBridge.SetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, ERole.Multimedia, targetDeviceId);
-            if (includeCommunications)
+            foreach (int processId in validPids)
             {
-                _policyConfigBridge.SetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, ERole.Communications, targetDeviceId);
+                uint pid = (uint)processId;
+                _policyConfigBridge.SetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, ERole.Console, targetDeviceId);
+                _policyConfigBridge.SetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, ERole.Multimedia, targetDeviceId);
+                if (includeCommunications)
+                {
+                    _policyConfigBridge.SetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, ERole.Communications, targetDeviceId);
+                }
             }
 
-            // Give Windows Audio Policy a brief moment to migrate the active session
+            // Give Windows Audio Policy a brief moment to migrate active sessions
             ScheduleDebouncedRefresh(120);
         });
     }
@@ -1187,7 +1223,9 @@ public sealed class AudioEngine : IAudioEngine
                             IsMuted: sMuted,
                             State: (AudioSessionVisualState)state,
                             PersistedDeviceId: persistedDeviceId,
-                            GroupingParam: groupingParam));
+                            GroupingParam: groupingParam,
+                            GroupedInstanceIds: new[] { instanceId },
+                            GroupedProcessIds: processId > 0 ? new[] { processId } : Array.Empty<int>()));
                     }
                     catch
                     {
@@ -1210,8 +1248,42 @@ public sealed class AudioEngine : IAudioEngine
                 }
             }
 
+            // Group duplicate sessions from the same app (e.g. Discord/Chrome multi-process streams)
+            var grouped = new List<AudioSessionSnapshot>(result.Count);
+            foreach (var group in result.GroupBy(s =>
+                s.IsSystemSounds
+                    ? "__SYSTEM_SOUNDS__"
+                    : !string.IsNullOrWhiteSpace(s.ExecutablePath)
+                        ? s.ExecutablePath.ToLowerInvariant()
+                        : $"{s.ProcessName.ToLowerInvariant()}|{s.GroupingParam}"))
+            {
+                var items = group.ToList();
+                var primary = items.FirstOrDefault(x => x.State == AudioSessionVisualState.Active) ?? items[0];
+                if (items.Count == 1)
+                {
+                    grouped.Add(primary);
+                }
+                else
+                {
+                    var allInstanceIds = items.Select(x => x.InstanceId).Distinct(StringComparer.Ordinal).ToList();
+                    var allPids = items.Select(x => x.ProcessId).Where(p => p > 0).Distinct().ToList();
+                    bool anyActive = items.Any(x => x.State == AudioSessionVisualState.Active);
+                    bool allMuted = items.All(x => x.IsMuted);
+                    string? persisted = items.Select(x => x.PersistedDeviceId).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x));
+
+                    grouped.Add(primary with
+                    {
+                        State = anyActive ? AudioSessionVisualState.Active : primary.State,
+                        IsMuted = allMuted,
+                        PersistedDeviceId = persisted,
+                        GroupedInstanceIds = allInstanceIds,
+                        GroupedProcessIds = allPids
+                    });
+                }
+            }
+
             // Sort: Active sessions first, System Sounds last, otherwise alphabetical
-            result.Sort((a, b) =>
+            grouped.Sort((a, b) =>
             {
                 if (a.IsSystemSounds != b.IsSystemSounds)
                 {
@@ -1224,7 +1296,7 @@ public sealed class AudioEngine : IAudioEngine
                 return string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
             });
 
-            return result;
+            return grouped;
         }
 
         private static string? ReadStringProp(IPropertyStore store, PropertyKey key)

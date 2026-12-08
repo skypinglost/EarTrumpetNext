@@ -12,11 +12,11 @@
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="BorderThickness" Value="0"/>
-        <Setter Property="Width" Value="32"/>
-        <Setter Property="Height" Value="32"/>
+        <Setter Property="Width" Value="30"/>
+        <Setter Property="Height" Value="30"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="FontFamily" Value="{StaticResource IconFontFamily}"/>
-        <Setter Property="FontSize" Value="14"/>
+        <Setter Property="FontSize" Value="13"/>
         <Setter Property="HorizontalContentAlignment" Value="Center"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Template">
@@ -45,12 +45,12 @@
         </Setter>
     </Style>
 
-    <!-- Subtle Pill Button (for quick actions / default switch) -->
+    <!-- Subtle Pill Button -->
     <Style x:Key="PillButtonStyle" TargetType="Button">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="BorderThickness" Value="0"/>
-        <Setter Property="Padding" Value="8,4"/>
+        <Setter Property="Padding" Value="6,3"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
@@ -59,7 +59,7 @@
                 <ControlTemplate TargetType="Button">
                     <Border x:Name="Root"
                             Background="{TemplateBinding Background}"
-                            CornerRadius="6"
+                            CornerRadius="5"
                             Padding="{TemplateBinding Padding}"
                             SnapsToDevicePixels="True">
                         <ContentPresenter HorizontalAlignment="Left" VerticalAlignment="Center"/>
@@ -77,29 +77,29 @@
         </Setter>
     </Style>
 
-    <!-- Win11 VolumeSlider with integrated Peak Meter -->
+    <!-- Compact Win11 VolumeSlider with integrated Peak Meter -->
     <Style TargetType="{x:Type controls:VolumeSlider}">
-        <Setter Property="Height" Value="28"/>
+        <Setter Property="Height" Value="22"/>
         <Setter Property="VerticalAlignment" Value="Center"/>
         <Setter Property="IsMoveToPointEnabled" Value="True"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="{x:Type controls:VolumeSlider}">
-                    <Grid Background="Transparent" VerticalAlignment="Center" Height="28">
+                    <Grid Background="Transparent" VerticalAlignment="Center" Height="22">
                         <!-- Background Track -->
                         <Border Height="4"
                                 CornerRadius="2"
                                 Background="{DynamicResource SliderTrackBrush}"
                                 VerticalAlignment="Center"
-                                Margin="9,0"/>
+                                Margin="8,0"/>
 
                         <!-- Live Peak Meter Underlay -->
                         <Border Height="4"
                                 CornerRadius="2"
                                 Background="{DynamicResource PeakMeterBrush}"
                                 VerticalAlignment="Center"
-                                Margin="9,0"
+                                Margin="8,0"
                                 RenderTransformOrigin="0,0.5"
                                 Visibility="{TemplateBinding ShowPeakMeter, Converter={StaticResource BoolToVis}}">
                             <Border.RenderTransform>
@@ -107,16 +107,16 @@
                             </Border.RenderTransform>
                         </Border>
 
-                        <!-- Interactive Track + Accent Fill + Win11 Thumb -->
+                        <!-- Interactive Track + Accent Fill + Crisp Win11 Thumb -->
                         <Track x:Name="PART_Track" VerticalAlignment="Center">
                             <Track.DecreaseRepeatButton>
                                 <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
                                     <RepeatButton.Template>
                                         <ControlTemplate TargetType="RepeatButton">
-                                            <Grid Background="Transparent" Height="24">
+                                            <Grid Background="Transparent" Height="20">
                                                 <Border Height="4"
                                                         CornerRadius="2,0,0,2"
-                                                        Margin="9,0,0,0"
+                                                        Margin="8,0,0,0"
                                                         Background="{DynamicResource AccentBrush}"
                                                         VerticalAlignment="Center"/>
                                             </Grid>
@@ -128,38 +128,32 @@
                                 <RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
                                     <RepeatButton.Template>
                                         <ControlTemplate TargetType="RepeatButton">
-                                            <Border Background="Transparent" Height="24"/>
+                                            <Border Background="Transparent" Height="20"/>
                                         </ControlTemplate>
                                     </RepeatButton.Template>
                                 </RepeatButton>
                             </Track.IncreaseRepeatButton>
                             <Track.Thumb>
-                                <Thumb Width="18" Height="18" Focusable="False">
+                                <Thumb Width="16" Height="16" Focusable="False">
                                     <Thumb.Template>
                                         <ControlTemplate TargetType="Thumb">
                                             <Grid>
-                                                <Ellipse x:Name="OuterCircle"
-                                                         Width="18" Height="18"
+                                                <Ellipse Width="16" Height="16"
                                                          Fill="{DynamicResource ThumbOuterBrush}"
                                                          Stroke="{DynamicResource ThumbBorderBrush}"
                                                          StrokeThickness="1"/>
                                                 <Ellipse x:Name="InnerDot"
-                                                         Width="10" Height="10"
-                                                         Fill="{DynamicResource AccentBrush}"
-                                                         RenderTransformOrigin="0.5,0.5">
-                                                    <Ellipse.RenderTransform>
-                                                        <ScaleTransform x:Name="DotScale" ScaleX="1" ScaleY="1"/>
-                                                    </Ellipse.RenderTransform>
-                                                </Ellipse>
+                                                         Width="8" Height="8"
+                                                         Fill="{DynamicResource AccentBrush}"/>
                                             </Grid>
                                             <ControlTemplate.Triggers>
                                                 <Trigger Property="IsMouseOver" Value="True">
-                                                    <Setter TargetName="InnerDot" Property="Width" Value="12"/>
-                                                    <Setter TargetName="InnerDot" Property="Height" Value="12"/>
+                                                    <Setter TargetName="InnerDot" Property="Width" Value="10"/>
+                                                    <Setter TargetName="InnerDot" Property="Height" Value="10"/>
                                                 </Trigger>
                                                 <Trigger Property="IsDragging" Value="True">
-                                                    <Setter TargetName="InnerDot" Property="Width" Value="8"/>
-                                                    <Setter TargetName="InnerDot" Property="Height" Value="8"/>
+                                                    <Setter TargetName="InnerDot" Property="Width" Value="7"/>
+                                                    <Setter TargetName="InnerDot" Property="Height" Value="7"/>
                                                 </Trigger>
                                             </ControlTemplate.Triggers>
                                         </ControlTemplate>
@@ -206,7 +200,7 @@
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Padding" Value="4"/>
         <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}"/>
-        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="FontSize" Value="12.5"/>
         <Setter Property="HasDropShadow" Value="True"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -225,7 +219,7 @@
 
     <Style TargetType="MenuItem">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-        <Setter Property="Padding" Value="10,6"/>
+        <Setter Property="Padding" Value="8,6"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="MenuItem">
@@ -236,7 +230,7 @@
                             Margin="0,1">
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="20"/>
+                                <ColumnDefinition Width="18"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock x:Name="CheckGlyph"
@@ -261,7 +255,7 @@
                             <Setter TargetName="Root" Property="Background" Value="{DynamicResource SubtleButtonHoverBrush}"/>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
-                            <Setter Property="Opacity" Value="0.45"/>
+                            <Setter Property="Opacity" Value="0.5"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>

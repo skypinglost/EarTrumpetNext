@@ -152,8 +152,8 @@ public sealed class AudioDeviceViewModel : ObservableObject
         _settings = settings;
         _iconCache = iconCache;
 
-        // Default device starts expanded; secondary devices start expanded only if they have active sessions
-        _isExpanded = snapshot.IsDefaultMultimedia || snapshot.Sessions.Any(s => s.State == AudioSessionVisualState.Active && !s.IsSystemSounds);
+        // Only default device starts expanded so secondary / virtual devices stay compact and accessible
+        _isExpanded = snapshot.IsDefaultMultimedia;
 
         ToggleMuteCommand = new RelayCommand(() => IsMuted = !IsMuted);
         SetAsDefaultCommand = new RelayCommand(() =>
@@ -263,14 +263,16 @@ public sealed class AudioDeviceViewModel : ObservableObject
 
         foreach (var session in Sessions)
         {
-            if (peaks.SessionPeaks.TryGetValue(session.InstanceId, out float sPeak))
+            float maxPeak = 0f;
+            foreach (var instId in session.GroupedInstanceIds)
             {
-                session.PeakLevel = (IsMuted || session.IsMuted) ? 0 : sPeak * (session.VolumePercent / 100.0);
+                if (peaks.SessionPeaks.TryGetValue(instId, out float sPeak) && sPeak > maxPeak)
+                {
+                    maxPeak = sPeak;
+                }
             }
-            else
-            {
-                session.PeakLevel = 0;
-            }
+
+            session.PeakLevel = (IsMuted || session.IsMuted) ? 0 : maxPeak * (session.VolumePercent / 100.0);
         }
     }
 

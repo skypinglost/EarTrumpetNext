@@ -15,7 +15,7 @@ public partial class SettingsWindow : Window
         _settings = settings;
         _themeService = themeService;
 
-        SourceInitialized += (_, _) => _themeService.ApplyWindowChrome(this);
+        SourceInitialized += (_, _) => _themeService.ApplyWindowBackdrop(this);
         LoadState();
     }
 

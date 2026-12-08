@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Shell;
 using Microsoft.Win32;
 
 namespace EarTrumpetNext.App.Services;
@@ -18,11 +19,9 @@ public sealed class ThemeService : IDisposable
     private const int DwmwcpRound = 2;
     private const int DwmsbtTransientWindow = 3; // Win11 Acrylic
 
-    private ResourceDictionary? _currentThemeDict;
-
     public bool IsLightTheme { get; private set; }
     public bool IsTaskbarLightTheme { get; private set; }
-    public Color AccentColor { get; private set; } = Color.FromRgb(0x60, 0xCD, 0xFF);
+    public Color AccentColor { get; private set; } = Color.FromRgb(0x00, 0x67, 0xC0);
 
     public event EventHandler? ThemeChanged;
 
@@ -33,8 +32,9 @@ public sealed class ThemeService : IDisposable
 
     public void ApplyCurrentTheme()
     {
-        IsLightTheme = ReadRegistryBool(PersonalizeKey, "AppsUseLightTheme", defaultValue: false);
-        IsTaskbarLightTheme = ReadRegistryBool(PersonalizeKey, "SystemUsesLightTheme", defaultValue: false);
+        // Follow Windows shell / taskbar theme for tray flyouts (falls back to AppsUseLightTheme)
+        IsTaskbarLightTheme = ReadRegistryBool(PersonalizeKey, "SystemUsesLightTheme", defaultValue: true);
+        IsLightTheme = ReadRegistryBool(PersonalizeKey, "AppsUseLightTheme", defaultValue: IsTaskbarLightTheme);
         AccentColor = ReadSystemAccentColor(IsLightTheme);
 
         var app = Application.Current;
@@ -55,31 +55,38 @@ public sealed class ThemeService : IDisposable
         // Inject live Windows Accent Color
         newDict["AccentBrush"] = new SolidColorBrush(AccentColor);
         newDict["AccentHoverBrush"] = new SolidColorBrush(AdjustBrightness(AccentColor, IsLightTheme ? -0.10 : 0.10));
-        newDict["AccentSubtleBrush"] = new SolidColorBrush(Color.FromArgb(IsLightTheme ? (byte)0x22 : (byte)0x30, AccentColor.R, AccentColor.G, AccentColor.B));
+        newDict["AccentSubtleBrush"] = new SolidColorBrush(Color.FromArgb(IsLightTheme ? (byte)0x20 : (byte)0x30, AccentColor.R, AccentColor.G, AccentColor.B));
+        newDict["PeakMeterBrush"] = new SolidColorBrush(Color.FromArgb(IsLightTheme ? (byte)0x55 : (byte)0x66, AccentColor.R, AccentColor.G, AccentColor.B));
 
         var merged = app.Resources.MergedDictionaries;
-        if (_currentThemeDict != null)
+
+        // Remove ALL previously loaded Colors.*.xaml dictionaries so later entries can never shadow the new theme
+        for (int i = merged.Count - 1; i >= 0; i--)
         {
-            int idx = merged.IndexOf(_currentThemeDict);
-            if (idx >= 0)
+            var src = merged[i].Source?.OriginalString;
+            if (src != null && src.Contains("Colors.", StringComparison.OrdinalIgnoreCase))
             {
-                merged[idx] = newDict;
+                merged.RemoveAt(i);
             }
-            else
-            {
-                merged.Insert(0, newDict);
-            }
-        }
-        else
-        {
-            merged.Insert(0, newDict);
         }
 
-        _currentThemeDict = newDict;
+        merged.Insert(0, newDict);
         ThemeChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    public void ApplyWindowChrome(Window window)
+    public void ConfigureWindowChrome(Window window)
+    {
+        WindowChrome.SetWindowChrome(window, new WindowChrome
+        {
+            CaptionHeight = 0,
+            CornerRadius = new CornerRadius(0),
+            GlassFrameThickness = new Thickness(-1),
+            ResizeBorderThickness = new Thickness(0),
+            UseAeroCaptionButtons = false
+        });
+    }
+
+    public void ApplyWindowBackdrop(Window window)
     {
         var helper = new WindowInteropHelper(window);
         IntPtr hwnd = helper.Handle;
@@ -94,20 +101,30 @@ public sealed class ThemeService : IDisposable
         int corner = DwmwcpRound;
         DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref corner, sizeof(int));
 
-        // Subtle Win11 border color (0x00BBGGRR)
-        int borderColor = IsLightTheme ? 0x00D8D8D8 : 0x003D3D3D;
+        // Subtle Win11 hairline border (0x00BBGGRR)
+        int borderColor = IsLightTheme ? 0x00CFCFCF : 0x003F3F3F;
         DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref borderColor, sizeof(int));
 
-        // Win11 Acrylic backdrop (silently ignored on Win10)
+        // Extend DWM glass frame into full client area for native Win11 Acrylic
+        var margins = new Margins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+        DwmExtendFrameIntoClientArea(hwnd, ref margins);
+
         int backdrop = DwmsbtTransientWindow;
         int hr = DwmSetWindowAttribute(hwnd, DwmwaSystemBackdropType, ref backdrop, sizeof(int));
 
-        // If system backdrop succeeded, let WPF background be semi-transparent so Acrylic shines through
-        if (hr == 0 && window.Background is SolidColorBrush)
+        var hwndSource = HwndSource.FromHwnd(hwnd);
+        if (hr == 0)
         {
-            window.Background = new SolidColorBrush(IsLightTheme
-                ? Color.FromArgb(0xC8, 0xF9, 0xF9, 0xF9)
-                : Color.FromArgb(0xB8, 0x20, 0x20, 0x20));
+            if (hwndSource?.CompositionTarget != null)
+            {
+                hwndSource.CompositionTarget.BackgroundColor = Colors.Transparent;
+            }
+            window.Background = Brushes.Transparent;
+        }
+        else
+        {
+            // Fallback for Windows 10 without DWMWA_SYSTEMBACKDROP_TYPE
+            window.SetResourceReference(Window.BackgroundProperty, "WindowFallbackBackgroundBrush");
         }
     }
 
@@ -147,8 +164,7 @@ public sealed class ThemeService : IDisposable
                 byte g = (byte)((argb >> 8) & 0xFF);
                 byte b = (byte)(argb & 0xFF);
                 var raw = Color.FromRgb(r, g, b);
-                // Ensure good contrast on dark backgrounds
-                return isLight ? raw : EnsureLightAccent(raw);
+                return isLight ? EnsureDarkEnoughAccent(raw) : EnsureLightEnoughAccent(raw);
             }
         }
         catch
@@ -159,14 +175,16 @@ public sealed class ThemeService : IDisposable
         return isLight ? Color.FromRgb(0x00, 0x67, 0xC0) : Color.FromRgb(0x60, 0xCD, 0xFF);
     }
 
-    private static Color EnsureLightAccent(Color c)
+    private static Color EnsureLightEnoughAccent(Color c)
     {
         double luma = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
-        if (luma < 110)
-        {
-            return AdjustBrightness(c, 0.35);
-        }
-        return c;
+        return luma < 120 ? AdjustBrightness(c, 0.35) : c;
+    }
+
+    private static Color EnsureDarkEnoughAccent(Color c)
+    {
+        double luma = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
+        return luma > 165 ? AdjustBrightness(c, -0.35) : c;
     }
 
     private static Color AdjustBrightness(Color c, double delta)
@@ -187,8 +205,20 @@ public sealed class ThemeService : IDisposable
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Margins
+    {
+        public int Left;
+        public int Right;
+        public int Top;
+        public int Bottom;
+    }
+
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref Margins pMarInset);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetColorizationColor(out uint pcrColorization, [MarshalAs(UnmanagedType.Bool)] out bool pfOpaqueBlend);

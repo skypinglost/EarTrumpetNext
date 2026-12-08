@@ -33,6 +33,8 @@ public sealed class AudioSessionViewModel : ObservableObject
     public string InstanceId { get; }
     public string DeviceId { get; private set; }
     public int ProcessId { get; private set; }
+    public IReadOnlyList<string> GroupedInstanceIds { get; private set; } = Array.Empty<string>();
+    public IReadOnlyList<int> GroupedProcessIds { get; private set; } = Array.Empty<int>();
 
     public string DisplayName
     {
@@ -49,8 +51,16 @@ public sealed class AudioSessionViewModel : ObservableObject
     public ImageSource? Icon
     {
         get => _icon;
-        private set => SetProperty(ref _icon, value);
+        private set
+        {
+            if (SetProperty(ref _icon, value))
+            {
+                OnPropertyChanged(nameof(HasIcon));
+            }
+        }
     }
+
+    public bool HasIcon => Icon != null;
 
     public bool IsSystemSounds
     {
@@ -64,7 +74,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         }
     }
 
-    public bool CanRoute => !IsSystemSounds && ProcessId > 0;
+    public bool CanRoute => !IsSystemSounds && GroupedProcessIds.Count > 0;
 
     public bool IsActive
     {
@@ -98,7 +108,7 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(SpeakerGlyph));
                 if (!_suppressAudioPush)
                 {
-                    _ = _engine.SetSessionVolumeAsync(DeviceId, InstanceId, (float)(clamped / 100.0));
+                    _ = _engine.SetSessionVolumeAsync(DeviceId, GroupedInstanceIds, (float)(clamped / 100.0));
                     if (IsMuted && clamped > 0)
                     {
                         IsMuted = false;
@@ -116,13 +126,16 @@ public sealed class AudioSessionViewModel : ObservableObject
             if (SetProperty(ref _isMuted, value))
             {
                 OnPropertyChanged(nameof(SpeakerGlyph));
+                OnPropertyChanged(nameof(IconOpacity));
                 if (!_suppressAudioPush)
                 {
-                    _ = _engine.SetSessionMuteAsync(DeviceId, InstanceId, value);
+                    _ = _engine.SetSessionMuteAsync(DeviceId, GroupedInstanceIds, value);
                 }
             }
         }
     }
+
+    public double IconOpacity => IsMuted ? 0.38 : 1.0;
 
     public double PeakLevel
     {
@@ -167,7 +180,7 @@ public sealed class AudioSessionViewModel : ObservableObject
             }
 
             string? targetDeviceId = param as string;
-            _ = _engine.RouteProcessToDeviceAsync(ProcessId, targetDeviceId, _settings.Current.SyncCommunicationsDevice);
+            _ = _engine.RouteProcessesToDeviceAsync(GroupedProcessIds, targetDeviceId, _settings.Current.SyncCommunicationsDevice);
         });
 
         UpdateFrom(snapshot);
@@ -177,11 +190,14 @@ public sealed class AudioSessionViewModel : ObservableObject
     {
         DeviceId = snapshot.DeviceId;
         ProcessId = snapshot.ProcessId;
+        GroupedInstanceIds = snapshot.GroupedInstanceIds;
+        GroupedProcessIds = snapshot.GroupedProcessIds;
         DisplayName = snapshot.DisplayName;
         ProcessName = snapshot.ProcessName;
         IsSystemSounds = snapshot.IsSystemSounds;
         IsActive = snapshot.State == AudioSessionVisualState.Active;
         PersistedDeviceId = snapshot.PersistedDeviceId;
+        OnPropertyChanged(nameof(CanRoute));
 
         if (!string.Equals(_executablePath, snapshot.ExecutablePath, StringComparison.OrdinalIgnoreCase))
         {
@@ -205,6 +221,7 @@ public sealed class AudioSessionViewModel : ObservableObject
             {
                 _isMuted = snapshot.IsMuted;
                 OnPropertyChanged(nameof(IsMuted));
+                OnPropertyChanged(nameof(IconOpacity));
                 OnPropertyChanged(nameof(SpeakerGlyph));
             }
         }

@@ -28,7 +28,9 @@ public sealed record AudioSessionSnapshot(
     bool IsMuted,
     AudioSessionVisualState State,
     string? PersistedDeviceId,
-    Guid GroupingParam);
+    Guid GroupingParam,
+    IReadOnlyList<string> GroupedInstanceIds,
+    IReadOnlyList<int> GroupedProcessIds);
 
 public sealed record AudioDeviceSnapshot(
     string DeviceId,

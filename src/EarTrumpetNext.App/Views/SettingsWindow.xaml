@@ -6,13 +6,14 @@
         SizeToContent="Height"
         ResizeMode="NoResize"
         WindowStartupLocation="CenterScreen"
-        Background="{DynamicResource WindowBackgroundBrush}"
+        Background="{DynamicResource WindowFallbackBackgroundBrush}"
         Foreground="{DynamicResource TextPrimaryBrush}"
         FontFamily="{StaticResource AppFontFamily}"
         SnapsToDevicePixels="True"
         UseLayoutRounding="True">
 
-    <StackPanel Margin="20,16,20,20">
+    <Border Background="{DynamicResource SurfaceTintBrush}">
+        <StackPanel Margin="20,16,20,20">
         <TextBlock Text="常规设置"
                    FontSize="16"
                    FontWeight="SemiBold"
@@ -82,5 +83,6 @@
                    Foreground="{DynamicResource TextTertiaryBrush}"
                    TextWrapping="Wrap"
                    Margin="2,14,2,0"/>
-    </StackPanel>
+        </StackPanel>
+    </Border>
 </Window>
