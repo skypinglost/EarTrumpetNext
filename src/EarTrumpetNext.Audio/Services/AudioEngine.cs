@@ -1262,8 +1262,18 @@ public sealed class AudioEngine : IAudioEngine
 
         foreach (var kv in removedSnapshot)
         {
-            // Only evict if the device is still marked removed (not cleared by a later OnDeviceAdded / Active)
-            if (!_confirmedRemovedDeviceIds.ContainsKey(kv.Key))
+            // M1 / N5: Atomically consume matching removal evidence BEFORE evicting/disposing.
+            // If a concurrent OnDeviceAdded / Active cleared the marker, TryRemove fails and we must NOT evict.
+            bool consumed = _confirmedRemovedDeviceIds.TryRemove(kv);
+            if (!consumed)
+            {
+                if (_confirmedRemovedDeviceIds.TryGetValue(kv.Key, out long newerSeq) && newerSeq > kv.Value)
+                {
+                    consumed = _confirmedRemovedDeviceIds.TryRemove(new KeyValuePair<string, long>(kv.Key, newerSeq));
+                }
+            }
+
+            if (!consumed)
             {
                 continue;
             }
@@ -1274,9 +1284,6 @@ public sealed class AudioEngine : IAudioEngine
                 old.Dispose();
                 removedAnyTracked = true;
             }
-
-            // Only clear the marker when seq still matches snapshotSeq so newer removal events survive
-            _confirmedRemovedDeviceIds.TryRemove(kv);
         }
 
         if (evictedIds.Count == 0)
@@ -2082,6 +2089,8 @@ public sealed class AudioEngine : IAudioEngine
 
         private readonly AudioEngine _engine;
         private readonly Dictionary<string, AudioSessionSnapshot> _lastKnownRawSessions = new(StringComparer.Ordinal);
+        private readonly List<EndpointVolumeCallback> _staleVolumeCallbacks = new();
+        private readonly List<SessionManagerNotification> _staleSessionNotifications = new();
         private EndpointVolumeCallback? _volumeCallback;
         private SessionManagerNotification? _sessionNotification;
         private bool _volumeCallbackRegistered;
@@ -2094,8 +2103,10 @@ public sealed class AudioEngine : IAudioEngine
             !_sessionManagerFaulted &&
             EndpointVolume != null &&
             _volumeCallbackRegistered &&
+            _staleVolumeCallbacks.Count == 0 &&
             SessionManager != null &&
-            _sessionNotificationRegistered;
+            _sessionNotificationRegistered &&
+            _staleSessionNotifications.Count == 0;
 
         private TrackedDevice(string deviceId, long generation, IMMDevice device, AudioEngine engine)
         {
@@ -2219,11 +2230,65 @@ public sealed class AudioEngine : IAudioEngine
             return false;
         }
 
+        private static bool TryUnregisterVolumeCallback(IAudioEndpointVolume vol, EndpointVolumeCallback cb)
+        {
+            try
+            {
+                return vol.UnregisterControlChangeNotify(cb) == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void TryDrainStaleVolumeCallbacks(IAudioEndpointVolume vol)
+        {
+            for (int i = _staleVolumeCallbacks.Count - 1; i >= 0; i--)
+            {
+                if (TryUnregisterVolumeCallback(vol, _staleVolumeCallbacks[i]))
+                {
+                    _staleVolumeCallbacks.RemoveAt(i);
+                }
+            }
+        }
+
+        private static bool TryUnregisterSessionNotification(IAudioSessionManager2 sm, SessionManagerNotification notif)
+        {
+            try
+            {
+                return sm.UnregisterSessionNotification(notif) == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void TryDrainStaleSessionNotifications(IAudioSessionManager2 sm)
+        {
+            for (int i = _staleSessionNotifications.Count - 1; i >= 0; i--)
+            {
+                if (TryUnregisterSessionNotification(sm, _staleSessionNotifications[i]))
+                {
+                    _staleSessionNotifications.RemoveAt(i);
+                }
+            }
+        }
+
         /// <summary>
         /// F4: Repair faulted or missing interfaces in-place without destroying healthy Sessions or SessionManager.
         /// </summary>
         public void TryRepairFaultedInterfaces(IMMDevice? freshDevice = null)
         {
+            if (EndpointVolume != null && _staleVolumeCallbacks.Count > 0)
+            {
+                TryDrainStaleVolumeCallbacks(EndpointVolume);
+            }
+            if (SessionManager != null && _staleSessionNotifications.Count > 0)
+            {
+                TryDrainStaleSessionNotifications(SessionManager);
+            }
             // 1. Repair IAudioEndpointVolume in-place; probe GetMasterVolumeLevelScalar/GetMute before swapping
             if (_endpointVolumeFaulted || EndpointVolume == null || !_volumeCallbackRegistered)
             {
@@ -2274,33 +2339,51 @@ public sealed class AudioEngine : IAudioEngine
                             bool partiallyUseful = EndpointVolume == null && (probeVolHr == 0 || probeMuteHr == 0);
                             if (fullyRecovered || partiallyUseful)
                             {
-                                // N3: Unregister old callback BEFORE registering new callback so same-RCW reuse
-                                // never unregisters the newly attached callback; always release old ownership share.
+                                // N3 / M2: Unregister old callback BEFORE registering new callback; if unregister fails,
+                                // retain the credential for retry and avoid registering a duplicate on the same RCW.
                                 var oldVol = EndpointVolume;
                                 var oldCb = _volumeCallback;
+                                bool oldCbUnregistered = true;
                                 if (oldVol != null && oldCb != null)
                                 {
-                                    try { oldVol.UnregisterControlChangeNotify(oldCb); } catch { }
+                                    oldCbUnregistered = TryUnregisterVolumeCallback(oldVol, oldCb);
                                 }
-                                _volumeCallback = null;
-                                _volumeCallbackRegistered = false;
 
-                                var newCb = new EndpointVolumeCallback(_engine);
-                                bool newCbRegistered = false;
-                                try
+                                TryDrainStaleVolumeCallbacks(newVol);
+
+                                EndpointVolumeCallback? nextCb;
+                                bool nextCbRegistered;
+                                if (!oldCbUnregistered && oldCb != null && ReferenceEquals(oldVol, newVol))
                                 {
-                                    if (newVol.RegisterControlChangeNotify(newCb) == 0)
-                                    {
-                                        newCbRegistered = true;
-                                    }
-                                    else
-                                    {
-                                        newCb = null;
-                                    }
+                                    // Same RCW still holds oldCb; keep it active without registering a duplicate
+                                    nextCb = oldCb;
+                                    nextCbRegistered = true;
                                 }
-                                catch
+                                else
                                 {
-                                    newCb = null;
+                                    if (!oldCbUnregistered && oldCb != null && !TryUnregisterVolumeCallback(newVol, oldCb))
+                                    {
+                                        _staleVolumeCallbacks.Add(oldCb);
+                                    }
+
+                                    var candidateCb = new EndpointVolumeCallback(_engine);
+                                    nextCbRegistered = false;
+                                    try
+                                    {
+                                        if (newVol.RegisterControlChangeNotify(candidateCb) == 0)
+                                        {
+                                            nextCbRegistered = true;
+                                        }
+                                        else
+                                        {
+                                            candidateCb = null;
+                                        }
+                                    }
+                                    catch
+                                    {
+                                        candidateCb = null;
+                                    }
+                                    nextCb = candidateCb;
                                 }
 
                                 if (oldVol != null)
@@ -2309,8 +2392,8 @@ public sealed class AudioEngine : IAudioEngine
                                 }
 
                                 EndpointVolume = newVol;
-                                _volumeCallback = newCb;
-                                _volumeCallbackRegistered = newCbRegistered;
+                                _volumeCallback = nextCb;
+                                _volumeCallbackRegistered = nextCbRegistered;
                                 _endpointVolumeFaulted = !fullyRecovered;
                             }
                             else
@@ -2388,33 +2471,50 @@ public sealed class AudioEngine : IAudioEngine
                         {
                             _engine.ReleaseComObjectRaw(probeEnum);
 
-                            // N3: Unregister old notification BEFORE registering new notification, and
-                            // always balance old SessionManager's COM ownership share even on same RCW.
+                            // N3 / M2: Unregister old notification BEFORE registering new notification; if unregister fails,
+                            // retain the credential for retry and avoid registering a duplicate on the same RCW.
                             var oldSm = SessionManager;
                             var oldNotif = _sessionNotification;
+                            bool oldNotifUnregistered = true;
                             if (oldSm != null && oldNotif != null)
                             {
-                                try { oldSm.UnregisterSessionNotification(oldNotif); } catch { }
+                                oldNotifUnregistered = TryUnregisterSessionNotification(oldSm, oldNotif);
                             }
-                            _sessionNotification = null;
-                            _sessionNotificationRegistered = false;
 
-                            var newNotif = new SessionManagerNotification(_engine, DeviceId, Generation);
-                            bool newNotifRegistered = false;
-                            try
+                            TryDrainStaleSessionNotifications(newSm);
+
+                            SessionManagerNotification? nextNotif;
+                            bool nextNotifRegistered;
+                            if (!oldNotifUnregistered && oldNotif != null && ReferenceEquals(oldSm, newSm))
                             {
-                                if (newSm.RegisterSessionNotification(newNotif) == 0)
-                                {
-                                    newNotifRegistered = true;
-                                }
-                                else
-                                {
-                                    newNotif = null;
-                                }
+                                nextNotif = oldNotif;
+                                nextNotifRegistered = true;
                             }
-                            catch
+                            else
                             {
-                                newNotif = null;
+                                if (!oldNotifUnregistered && oldNotif != null && !TryUnregisterSessionNotification(newSm, oldNotif))
+                                {
+                                    _staleSessionNotifications.Add(oldNotif);
+                                }
+
+                                var candidateNotif = new SessionManagerNotification(_engine, DeviceId, Generation);
+                                nextNotifRegistered = false;
+                                try
+                                {
+                                    if (newSm.RegisterSessionNotification(candidateNotif) == 0)
+                                    {
+                                        nextNotifRegistered = true;
+                                    }
+                                    else
+                                    {
+                                        candidateNotif = null;
+                                    }
+                                }
+                                catch
+                                {
+                                    candidateNotif = null;
+                                }
+                                nextNotif = candidateNotif;
                             }
 
                             if (oldSm != null)
@@ -2423,8 +2523,8 @@ public sealed class AudioEngine : IAudioEngine
                             }
 
                             SessionManager = newSm;
-                            _sessionNotification = newNotif;
-                            _sessionNotificationRegistered = newNotifRegistered;
+                            _sessionNotification = nextNotif;
+                            _sessionNotificationRegistered = nextNotifRegistered;
                             _sessionManagerFaulted = false;
                         }
                         else
@@ -2666,7 +2766,9 @@ public sealed class AudioEngine : IAudioEngine
 
                                     if (buildResult.Status != SessionBuildStatus.Success)
                                     {
-                                        completeEnumeration = false;
+                                        // M4: Session instanceId was already enumerated into seenInstanceIds;
+                                        // schedule an identity re-probe without marking the whole enumeration incomplete,
+                                        // so other disappeared sessions can still be pruned cleanly.
                                         transientRetryDelayMs = MinDelay(transientRetryDelayMs, 250);
                                     }
                                 }
@@ -3022,9 +3124,9 @@ public sealed class AudioEngine : IAudioEngine
                     {
                         State = (AudioSessionVisualState)state,
                         Volume = fallbackVolAvailable ? fallbackVolume : prevTrusted.Volume,
-                        IsVolumeAvailable = fallbackVolAvailable || prevTrusted.IsVolumeAvailable,
+                        IsVolumeAvailable = fallbackVolAvailable,
                         IsMuted = fallbackMuteAvailable ? fallbackMuted : prevTrusted.IsMuted,
-                        IsMuteAvailable = fallbackMuteAvailable || prevTrusted.IsMuteAvailable
+                        IsMuteAvailable = fallbackMuteAvailable
                     };
 
                     return new SessionBuildResult(
@@ -3162,33 +3264,29 @@ public sealed class AudioEngine : IAudioEngine
             Sessions.Clear();
             _lastKnownRawSessions.Clear();
 
-            if (EndpointVolume != null && _volumeCallback != null)
+            if (EndpointVolume != null)
             {
-                try
+                TryDrainStaleVolumeCallbacks(EndpointVolume);
+                if (_volumeCallback != null)
                 {
-                    EndpointVolume.UnregisterControlChangeNotify(_volumeCallback);
+                    TryUnregisterVolumeCallback(EndpointVolume, _volumeCallback);
+                    _volumeCallback = null;
+                    _volumeCallbackRegistered = false;
                 }
-                catch
-                {
-                    // Ignore
-                }
-                _volumeCallback = null;
-                _volumeCallbackRegistered = false;
             }
+            _staleVolumeCallbacks.Clear();
 
-            if (SessionManager != null && _sessionNotification != null)
+            if (SessionManager != null)
             {
-                try
+                TryDrainStaleSessionNotifications(SessionManager);
+                if (_sessionNotification != null)
                 {
-                    SessionManager.UnregisterSessionNotification(_sessionNotification);
+                    TryUnregisterSessionNotification(SessionManager, _sessionNotification);
+                    _sessionNotification = null;
+                    _sessionNotificationRegistered = false;
                 }
-                catch
-                {
-                    // Ignore
-                }
-                _sessionNotification = null;
-                _sessionNotificationRegistered = false;
             }
+            _staleSessionNotifications.Clear();
 
             if (EndpointVolume != null)
             {

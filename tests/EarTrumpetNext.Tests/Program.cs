@@ -57,6 +57,10 @@ internal static class Program
         Run("N5: Explicit device removal is consumed even when EnumAudioEndpoints fails", TestN5ExplicitRemovalConsumedOnFullEnumFailure);
         Run("N6: Saving unrelated setting after initial startup registry read failure never writes registry", TestN6UnrelatedSaveAfterRegistryReadFailureDoesNotWriteStartup);
         Run("N7: New device with initial endpoint activation failure schedules repair and recovers", TestN7InitialActivationFailureSchedulesRepair);
+        Run("M1: Re-activated device is not evicted by stale removal marker during EnumAudioEndpoints failure", TestM1ReactivatedDeviceNotEvictedOnEnumFailure);
+        Run("M2: Failed callback unregister avoids duplicate subscription and retains credential for retry", TestM2FailedUnregisterAvoidsDuplicatesAndRetries);
+        Run("M3: Transient GetProcessId + GetMute failure reports IsMuteAvailable=false instead of stale true", TestM3TransientPidAndMuteFailureDoesNotReportAvailable);
+        Run("M4: Single session GetProcessId failure does not block pruning of other disappeared sessions", TestM4SinglePidFailureDoesNotBlockUnrelatedPruning);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -1547,6 +1551,181 @@ internal static class Program
         }
     }
 
+    private static void TestM1ReactivatedDeviceNotEvictedOnEnumFailure()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        var devA = new FakeMMDevice("dev-A");
+        var devB = new FakeMMDevice("dev-B");
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-A",
+            DefaultCommunicationsDeviceId = "dev-A"
+        };
+        enumerator.Devices.Add(devA);
+        enumerator.Devices.Add(devB);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertEqual(2, engine.CurrentState.Devices.Count, "Initially 2 devices");
+
+            // Device A removed, then immediately re-added before full enum failure pass runs
+            enumerator.EnumAudioEndpointsHResult = eFail;
+            enumerator.NotifyDeviceRemoved("dev-A");
+            enumerator.NotifyDeviceAdded("dev-A");
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            AssertTrue(engine.CurrentState.Devices.Any(d => d.DeviceId == "dev-A"),
+                "Re-activated dev-A must NOT be evicted during EnumAudioEndpoints failure");
+            AssertTrue(engine.CurrentState.Devices.Any(d => d.DeviceId == "dev-B"),
+                "dev-B must remain in snapshot");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestM2FailedUnregisterAvoidsDuplicatesAndRetries()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        var sharedVol = new FakeAudioEndpointVolume { Volume = 0.6f };
+        var dev = new FakeMMDevice("dev-1", endpointVolume: sharedVol)
+        {
+            EndpointVolumeFactory = () => sharedVol
+        };
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertEqual(1, sharedVol.ActiveCallbackCount, "Initially 1 registered callback");
+
+            // Fault endpoint volume and make Unregister fail during same-RCW repair
+            sharedVol.GetMasterVolumeLevelScalarHResult = eFail;
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            sharedVol.GetMasterVolumeLevelScalarHResult = 0;
+            sharedVol.UnregisterControlChangeNotifyHResult = eFail;
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            AssertEqual(1, sharedVol.ActiveCallbackCount,
+                "Failed unregister on same RCW must NOT register a duplicate callback");
+            AssertEqual(1, sharedVol.RegisterCount,
+                "RegisterControlChangeNotify should not be called a second time when old callback remains active on same RCW");
+
+            // Allow unregister to succeed on Dispose
+            sharedVol.UnregisterControlChangeNotifyHResult = 0;
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        AssertEqual(0, sharedVol.ActiveCallbackCount, "All callbacks must be cleanly unregistered on Dispose");
+    }
+
+    private static void TestM3TransientPidAndMuteFailureDoesNotReportAvailable()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        var sessionA = new FakeAudioSessionControl("inst-A", 999_601, "AppA", Guid.NewGuid(), volume: 0.6f, muted: true);
+        var sm = new FakeAudioSessionManager2();
+        sm.SetSessions(sessionA);
+
+        var dev = new FakeMMDevice("dev-1", sessionManager: sm);
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            var initial = engine.CurrentState.Devices[0].Sessions.Single();
+            AssertTrue(initial.IsMuted && initial.IsMuteAvailable && initial.IsVolumeAvailable,
+                "Initial session should be muted with available volume and mute");
+
+            // Both GetProcessId and GetMute fail transiently in the same pass
+            sessionA.GetProcessIdHResult = eFail;
+            sessionA.GetMuteHResult = eFail;
+            sessionA.GetMasterVolumeHResult = eFail;
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            var degraded = engine.CurrentState.Devices[0].Sessions.Single();
+            AssertEqual("inst-A", degraded.InstanceId, "Identity should be preserved");
+            AssertTrue(!degraded.IsMuteAvailable, "Failed GetMute must report IsMuteAvailable=false, not stale true");
+            AssertTrue(!degraded.IsVolumeAvailable, "Failed GetMasterVolume must report IsVolumeAvailable=false, not stale true");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestM4SinglePidFailureDoesNotBlockUnrelatedPruning()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        var sessionA = new FakeAudioSessionControl("inst-A", 999_701, "AppA", Guid.NewGuid());
+        var sessionB = new FakeAudioSessionControl("inst-B", 999_702, "AppB", Guid.NewGuid());
+        var sm = new FakeAudioSessionManager2();
+        sm.SetSessions(sessionA, sessionB);
+
+        var dev = new FakeMMDevice("dev-1", sessionManager: sm);
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertEqual(2, engine.CurrentState.Devices[0].Sessions.Count, "Initially A and B");
+
+            // Session A has transient GetProcessId failure, while unrelated session B disappears from enumerator
+            sessionA.GetProcessIdHResult = eFail;
+            sm.SetSessions(sessionA);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            var sessions = engine.CurrentState.Devices[0].Sessions;
+            AssertEqual(1, sessions.Count, "Disappeared session B must still be pruned despite A's PID read failure");
+            AssertEqual("inst-A", sessions[0].InstanceId, "Session A must remain");
+            AssertEqual(1, sessionB.UnregisterCount, "Pruned session B must be unregistered");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);
 
     private static SettingsService CreateTempSettings(out string tempDir, out string settingsPath)
@@ -1670,6 +1849,11 @@ internal static class Program
         public void NotifyDeviceRemoved(string deviceId)
         {
             Volatile.Read(ref _registeredClient)?.OnDeviceRemoved(deviceId);
+        }
+
+        public void NotifyDeviceAdded(string deviceId)
+        {
+            Volatile.Read(ref _registeredClient)?.OnDeviceAdded(deviceId);
         }
 
         public int EnumAudioEndpoints(EDataFlow dataFlow, DeviceState dwStateMask, out IMMDeviceCollection ppDevices)
@@ -1830,13 +2014,42 @@ internal static class Program
 
     private sealed class FakeAudioEndpointVolume : IAudioEndpointVolume
     {
+        private readonly HashSet<IAudioEndpointVolumeCallback> _callbacks = new();
+        private int _registerCount;
+
         public volatile float Volume = 0.75f;
         public volatile bool Muted;
         public volatile int GetMasterVolumeLevelScalarHResult;
         public int GetMuteHResult { get; set; }
+        public volatile int UnregisterControlChangeNotifyHResult;
 
-        public int RegisterControlChangeNotify(IAudioEndpointVolumeCallback pNotify) => 0;
-        public int UnregisterControlChangeNotify(IAudioEndpointVolumeCallback pNotify) => 0;
+        public int RegisterCount => Volatile.Read(ref _registerCount);
+        public int ActiveCallbackCount { get { lock (_callbacks) return _callbacks.Count; } }
+
+        public int RegisterControlChangeNotify(IAudioEndpointVolumeCallback pNotify)
+        {
+            Interlocked.Increment(ref _registerCount);
+            lock (_callbacks)
+            {
+                _callbacks.Add(pNotify);
+            }
+            return 0;
+        }
+
+        public int UnregisterControlChangeNotify(IAudioEndpointVolumeCallback pNotify)
+        {
+            int hr = UnregisterControlChangeNotifyHResult;
+            if (hr != 0)
+            {
+                return hr;
+            }
+
+            lock (_callbacks)
+            {
+                _callbacks.Remove(pNotify);
+            }
+            return 0;
+        }
         public int GetChannelCount(out uint pnChannelCount) { pnChannelCount = 2; return 0; }
         public int SetMasterVolumeLevel(float fLevelDB, ref Guid pguidEventContext) => 0;
         public int SetMasterVolumeLevelScalar(float fLevel, ref Guid pguidEventContext) { Volume = fLevel; return 0; }
@@ -1963,6 +2176,8 @@ internal static class Program
         public AudioSessionState State { get; set; } = AudioSessionState.Active;
         public volatile int GetStateHResult;
         public volatile int GetProcessIdHResult;
+        public volatile int GetMasterVolumeHResult;
+        public volatile int GetMuteHResult;
         public volatile float Volume;
         public volatile bool Muted;
 
@@ -2033,9 +2248,9 @@ internal static class Program
         public int SetDuckingPreference(bool optOut) => 0;
 
         public int SetMasterVolume(float fLevel, ref Guid eventContext) { Volume = fLevel; return 0; }
-        public int GetMasterVolume(out float pfLevel) { pfLevel = Volume; return 0; }
+        public int GetMasterVolume(out float pfLevel) { pfLevel = Volume; return GetMasterVolumeHResult; }
         public int SetMute(bool bMute, ref Guid eventContext) { Muted = bMute; return 0; }
-        public int GetMute(out bool pbMute) { pbMute = Muted; return 0; }
+        public int GetMute(out bool pbMute) { pbMute = Muted; return GetMuteHResult; }
     }
 
     private sealed class FakeAudioPolicyConfigBridge : IAudioPolicyConfigBridge
