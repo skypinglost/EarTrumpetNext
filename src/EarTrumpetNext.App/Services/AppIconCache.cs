@@ -20,6 +20,17 @@ public sealed class AppIconCache
     private readonly ConcurrentDictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<ImageSource?>> _inFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _concurrencyGate = new(4, 4);
+    private readonly Func<string, ImageSource?> _iconLoader;
+
+    public AppIconCache()
+        : this(LoadIcon)
+    {
+    }
+
+    internal AppIconCache(Func<string, ImageSource?> iconLoader)
+    {
+        _iconLoader = iconLoader ?? LoadIcon;
+    }
 
     public ImageSource? TryGetCachedIcon(string? executablePath)
     {
@@ -91,7 +102,7 @@ public sealed class AppIconCache
             await _concurrencyGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                var icon = await Task.Run(() => LoadIcon(path)).ConfigureAwait(false);
+                var icon = await Task.Run(() => _iconLoader(path)).ConfigureAwait(false);
                 EvictIfNeeded();
                 var now = DateTime.UtcNow;
                 _cache[path] = new CacheEntry(icon, now, now.Ticks);

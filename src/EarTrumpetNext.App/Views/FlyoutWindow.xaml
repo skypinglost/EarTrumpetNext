@@ -5,7 +5,6 @@
         xmlns:vm="clr-namespace:EarTrumpetNext.App.ViewModels"
         Title="EarTrumpetNext"
         Width="372"
-        MinHeight="140"
         MaxHeight="720"
         SizeToContent="Height"
         WindowStyle="None"
@@ -240,7 +239,7 @@
                                                                         HorizontalAlignment="Right"
                                                                         VerticalAlignment="Bottom"
                                                                         Margin="0,0,-2,-2"
-                                                                        Visibility="{Binding IsMuted, Converter={StaticResource BoolToVis}}">
+                                                                        Visibility="{Binding ShowMutedIndicator, Converter={StaticResource BoolToVis}}">
                                                                     <TextBlock Text="&#xE711;"
                                                                                FontFamily="{StaticResource IconFontFamily}"
                                                                                FontSize="6.5"
@@ -261,6 +260,17 @@
                                                                            TextTrimming="CharacterEllipsis"
                                                                            MaxWidth="185"
                                                                            VerticalAlignment="Center"/>
+                                                                <Border Background="{DynamicResource AccentSubtleBrush}"
+                                                                        CornerRadius="3"
+                                                                        Padding="4,0.5"
+                                                                        Margin="5,0,0,0"
+                                                                        VerticalAlignment="Center"
+                                                                        Visibility="{Binding HasMixedVolume, Converter={StaticResource BoolToVis}}">
+                                                                    <TextBlock Text="多音量"
+                                                                               FontSize="9.5"
+                                                                               FontWeight="SemiBold"
+                                                                               Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                                                </Border>
                                                                 <Border Background="{DynamicResource AccentSubtleBrush}"
                                                                         CornerRadius="3"
                                                                         Padding="4,0.5"

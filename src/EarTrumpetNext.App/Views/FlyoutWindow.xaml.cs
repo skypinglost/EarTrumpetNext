@@ -5,6 +5,7 @@ using System.Windows.Input;
 using System.Windows.Threading;
 using EarTrumpetNext.App.Services;
 using EarTrumpetNext.App.ViewModels;
+using Microsoft.Win32;
 
 namespace EarTrumpetNext.App.Views;
 
@@ -36,7 +37,8 @@ public partial class FlyoutWindow : Window
         };
         Deactivated += OnWindowDeactivated;
         _themeService.ThemeChanged += OnThemeChanged;
-        Closed += (_, _) => _themeService.ThemeChanged -= OnThemeChanged;
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        Closed += OnWindowClosed;
     }
 
     public void AllowCloseForShutdown()
@@ -59,6 +61,28 @@ public partial class FlyoutWindow : Window
     private void OnThemeChanged(object? sender, EventArgs e)
     {
         _themeService.ApplyWindowBackdrop(this);
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (Dispatcher.HasShutdownStarted)
+        {
+            return;
+        }
+
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            if (IsVisible)
+            {
+                FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
+            }
+        });
+    }
+
+    private void OnWindowClosed(object? sender, EventArgs e)
+    {
+        _themeService.ThemeChanged -= OnThemeChanged;
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
     }
 
     /// <summary>

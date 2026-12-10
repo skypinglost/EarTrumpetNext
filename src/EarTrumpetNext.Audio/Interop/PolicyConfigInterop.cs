@@ -50,11 +50,21 @@ internal readonly record struct PersistedRouteQueryResult(
     string? DeviceId,
     int HResult);
 
+internal interface IAudioPolicyConfigBridge : IDisposable
+{
+    bool IsSupported { get; }
+    int InitHResult { get; }
+
+    int SetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, string? mmDeviceId);
+    PersistedRouteQueryResult GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role);
+    int ClearAllPersistedEndpoints();
+}
+
 /// <summary>
 /// Safe vtable wrapper over Windows.Media.Internal.AudioPolicyConfig for per-app audio endpoint routing
 /// on Windows 10 (1803+) and Windows 11.
 /// </summary>
-internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
+internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
 {
     private const string ActivatableClassId = "Windows.Media.Internal.AudioPolicyConfig";
     private const string DevInterfaceRenderGuid = "{e6327cad-dcec-4949-ae8a-991e976a79d2}";

@@ -59,7 +59,8 @@ public partial class SettingsWindow : Window
         _settings.Current.SyncCommunicationsDevice = SyncCommsCheck.IsChecked == true;
         _settings.Current.ShowPeakMeters = PeakMetersCheck.IsChecked == true;
         _settings.Current.ShowInactiveSessions = ShowInactiveCheck.IsChecked == true;
-        _settings.Save();
+        bool saved = _settings.Save();
+        UpdateSaveStatus(saved);
         // Reflect true persisted state (e.g. if startup registry write failed)
         LoadState();
     }
@@ -67,7 +68,22 @@ public partial class SettingsWindow : Window
     private void OnClearHiddenClick(object sender, RoutedEventArgs e)
     {
         _settings.Current.HiddenDeviceIds.Clear();
-        _settings.Save();
+        bool saved = _settings.Save();
+        UpdateSaveStatus(saved);
         LoadState();
+    }
+
+    private void UpdateSaveStatus(bool saved)
+    {
+        if (saved)
+        {
+            StatusMessageText.Text = string.Empty;
+            StatusBanner.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            StatusMessageText.Text = "保存设置或更新开机自启失败，请检查权限或磁盘空间。";
+            StatusBanner.Visibility = Visibility.Visible;
+        }
     }
 }

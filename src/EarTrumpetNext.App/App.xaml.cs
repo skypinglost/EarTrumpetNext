@@ -26,9 +26,11 @@ public partial class App : Application
     private ContextMenu? _trayContextMenu;
     private bool _isShuttingDown;
 
-    // R7: Coalesce tray state updates so burst snapshots never flood the Dispatcher
-    private AudioStateSnapshot? _pendingTraySnapshot;
+    // R7 / F9: Coalesce tray updates via single in-flight UI dispatch reading latest engine state
     private int _trayUpdateScheduled;
+    private int _trayForceRedrawPending;
+    private long _lastTraySnapshotVersion = -1;
+    private bool _trayInitialized;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -60,26 +62,35 @@ public partial class App : Application
         _trayIconService.MiddleClicked += (_, _) => ToggleDefaultDeviceMute();
         _trayIconService.RightClicked += (_, _) => Dispatcher.BeginInvoke(ShowTrayContextMenu);
 
-        var initialDefault = GetDefaultDevice(_audioEngine.CurrentState);
-        _trayIconService.Initialize(
-            initialDefault?.Volume ?? 0f,
-            initialDefault?.IsMuted ?? true,
-            _themeService.IsTaskbarLightTheme,
-            FormatTrayTooltip(initialDefault));
+        // F9: Subscribe before initial tray initialization so no state/theme change can slip through
+        _audioEngine.StateChanged += OnAudioEngineStateChanged;
+        _themeService.ThemeChanged += OnThemeServiceChanged;
 
-        _audioEngine.StateChanged += (_, snapshot) => ScheduleTrayUpdate(snapshot);
-        _themeService.ThemeChanged += (_, _) =>
-        {
-            if (_audioEngine != null)
-            {
-                ScheduleTrayUpdate(_audioEngine.CurrentState);
-            }
-        };
+        InitializeOrUpdateTrayFromLatest(forceRedraw: true);
     }
 
-    private void ScheduleTrayUpdate(AudioStateSnapshot snapshot)
+    private void OnAudioEngineStateChanged(object? sender, AudioStateSnapshot snapshot)
     {
-        Interlocked.Exchange(ref _pendingTraySnapshot, snapshot);
+        ScheduleTrayUpdate(forceRedraw: false);
+    }
+
+    private void OnThemeServiceChanged(object? sender, EventArgs e)
+    {
+        ScheduleTrayUpdate(forceRedraw: true);
+    }
+
+    private void ScheduleTrayUpdate(bool forceRedraw)
+    {
+        if (_isShuttingDown)
+        {
+            return;
+        }
+
+        if (forceRedraw)
+        {
+            Interlocked.Exchange(ref _trayForceRedrawPending, 1);
+        }
+
         if (Interlocked.Exchange(ref _trayUpdateScheduled, 1) != 0)
         {
             return;
@@ -88,29 +99,56 @@ public partial class App : Application
         _ = Dispatcher.BeginInvoke(() =>
         {
             Interlocked.Exchange(ref _trayUpdateScheduled, 0);
-            var latest = Interlocked.Exchange(ref _pendingTraySnapshot, null);
-            if (latest != null)
-            {
-                UpdateTrayFromState(latest);
-            }
+            bool force = Interlocked.Exchange(ref _trayForceRedrawPending, 0) != 0;
+            InitializeOrUpdateTrayFromLatest(force);
         });
     }
 
-    private void UpdateTrayFromState(AudioStateSnapshot snapshot)
+    private void InitializeOrUpdateTrayFromLatest(bool forceRedraw)
     {
-        if (_trayIconService == null || _themeService == null)
+        if (_isShuttingDown || _audioEngine == null || _trayIconService == null || _themeService == null)
         {
             return;
         }
 
+        var snapshot = _audioEngine.CurrentState;
+        if (!ShouldApplyTraySnapshot(snapshot.Version, _lastTraySnapshotVersion, forceRedraw))
+        {
+            return;
+        }
+
+        if (snapshot.Version > _lastTraySnapshotVersion)
+        {
+            _lastTraySnapshotVersion = snapshot.Version;
+        }
+
         var def = GetDefaultDevice(snapshot);
-        bool effectiveMuted = def == null || !def.IsVolumeAvailable || def.IsMuted;
+        bool effectiveMuted = def == null || !def.IsVolumeAvailable || (def.IsMuteAvailable && def.IsMuted);
         float effectiveVol = (def != null && def.IsVolumeAvailable) ? def.Volume : 0f;
-        _trayIconService.UpdateState(
-            effectiveVol,
-            effectiveMuted,
-            _themeService.IsTaskbarLightTheme,
-            FormatTrayTooltip(def));
+        string tooltip = FormatTrayTooltip(def);
+
+        if (!_trayInitialized)
+        {
+            _trayInitialized = true;
+            _trayIconService.Initialize(
+                effectiveVol,
+                effectiveMuted,
+                _themeService.IsTaskbarLightTheme,
+                tooltip);
+        }
+        else
+        {
+            _trayIconService.UpdateState(
+                effectiveVol,
+                effectiveMuted,
+                _themeService.IsTaskbarLightTheme,
+                tooltip);
+        }
+    }
+
+    internal static bool ShouldApplyTraySnapshot(long incomingVersion, long lastAppliedVersion, bool forceRedraw)
+    {
+        return forceRedraw || incomingVersion >= lastAppliedVersion;
     }
 
     private void ToggleDefaultDeviceMute()
@@ -121,8 +159,8 @@ public partial class App : Application
         }
 
         var def = GetDefaultDevice(_audioEngine.CurrentState);
-        // R13: Do not blindly toggle mute when endpoint volume state is unavailable
-        if (def != null && def.IsVolumeAvailable)
+        // R13 / F9: Do not blindly toggle mute when endpoint volume or mute state is unavailable
+        if (def != null && def.IsVolumeAvailable && def.IsMuteAvailable)
         {
             _ = _audioEngine.SetDeviceMuteAsync(def.DeviceId, !def.IsMuted);
         }
@@ -214,7 +252,7 @@ public partial class App : Application
         }
 
         int pct = (int)Math.Round(device.Volume * 100f);
-        string state = device.IsMuted ? "已静音" : $"{pct}%";
+        string state = (device.IsMuteAvailable && device.IsMuted) ? "已静音" : $"{pct}%";
         return $"{device.FriendlyName}: {state}";
     }
 
@@ -226,6 +264,15 @@ public partial class App : Application
         }
 
         _isShuttingDown = true;
+
+        if (_audioEngine != null)
+        {
+            _audioEngine.StateChanged -= OnAudioEngineStateChanged;
+        }
+        if (_themeService != null)
+        {
+            _themeService.ThemeChanged -= OnThemeServiceChanged;
+        }
 
         _trayIconService?.Dispose();
         _trayIconService = null;
@@ -262,6 +309,16 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _isShuttingDown = true;
+        if (_audioEngine != null)
+        {
+            _audioEngine.StateChanged -= OnAudioEngineStateChanged;
+        }
+        if (_themeService != null)
+        {
+            _themeService.ThemeChanged -= OnThemeServiceChanged;
+        }
+
         _trayIconService?.Dispose();
         _flyoutWindow?.AllowCloseForShutdown();
         _flyoutViewModel?.Dispose();

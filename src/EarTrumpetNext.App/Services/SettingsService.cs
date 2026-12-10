@@ -18,6 +18,9 @@ public sealed class SettingsService
     private const string RunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppRegistryValueName = "EarTrumpetNext";
 
+    internal delegate bool StartupRegistryReader(out bool enabled);
+    internal delegate bool StartupRegistryWriter(bool enable);
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true
@@ -26,7 +29,10 @@ public sealed class SettingsService
     private readonly string _settingsPath;
     private readonly string _backupPath;
     private readonly bool _enableRegistrySync;
+    private readonly StartupRegistryReader _readStartupRegistry;
+    private readonly StartupRegistryWriter _writeStartupRegistry;
     private bool _lastAppliedStartupState;
+    private bool _hasKnownStartupState;
     private bool _mainFileValidOnDisk;
 
     public AppSettings Current { get; private set; } = new();
@@ -44,10 +50,21 @@ public sealed class SettingsService
     }
 
     internal SettingsService(string settingsPath, bool enableRegistrySync)
+        : this(settingsPath, enableRegistrySync, TryReadStartupRegistryDefault, ApplyStartupRegistryDefault)
+    {
+    }
+
+    internal SettingsService(
+        string settingsPath,
+        bool enableRegistrySync,
+        StartupRegistryReader? readStartupRegistry,
+        StartupRegistryWriter? writeStartupRegistry)
     {
         _settingsPath = settingsPath;
         _backupPath = settingsPath + ".bak";
         _enableRegistrySync = enableRegistrySync;
+        _readStartupRegistry = readStartupRegistry ?? TryReadStartupRegistryDefault;
+        _writeStartupRegistry = writeStartupRegistry ?? ApplyStartupRegistryDefault;
 
         try
         {
@@ -83,27 +100,76 @@ public sealed class SettingsService
 
         if (_enableRegistrySync)
         {
-            bool actualStartup = ReadStartupRegistry();
-            Current.StartWithWindows = actualStartup;
-            _lastAppliedStartupState = actualStartup;
+            if (TryReadStartupRegistry(out bool actualStartup))
+            {
+                Current.StartWithWindows = actualStartup;
+                _lastAppliedStartupState = actualStartup;
+                _hasKnownStartupState = true;
+            }
+            else
+            {
+                _lastAppliedStartupState = Current.StartWithWindows;
+                _hasKnownStartupState = false;
+            }
         }
         else
         {
             _lastAppliedStartupState = Current.StartWithWindows;
+            _hasKnownStartupState = true;
         }
     }
 
     public bool Save()
     {
         bool registryOk = true;
-        // Only touch the Run registry key when StartWithWindows actually changed
-        if (_enableRegistrySync && Current.StartWithWindows != _lastAppliedStartupState)
+        if (_enableRegistrySync)
         {
-            registryOk = ApplyStartupRegistry(Current.StartWithWindows);
-            // R11: Always reflect actual registry value after write attempt (even on failure / external change)
-            bool actual = ReadStartupRegistry();
-            Current.StartWithWindows = actual;
-            _lastAppliedStartupState = actual;
+            bool requestedStartup = Current.StartWithWindows;
+            bool needWrite = !_hasKnownStartupState || requestedStartup != _lastAppliedStartupState;
+
+            if (!needWrite)
+            {
+                // F11: Also verify registry state in case it was changed externally
+                if (TryReadStartupRegistry(out bool currentRegistryState))
+                {
+                    if (currentRegistryState != requestedStartup)
+                    {
+                        needWrite = true;
+                    }
+                    else
+                    {
+                        _lastAppliedStartupState = currentRegistryState;
+                        _hasKnownStartupState = true;
+                    }
+                }
+                else
+                {
+                    _hasKnownStartupState = false;
+                    registryOk = false;
+                }
+            }
+
+            if (needWrite)
+            {
+                bool writeOk = _writeStartupRegistry(requestedStartup);
+                if (TryReadStartupRegistry(out bool actual))
+                {
+                    Current.StartWithWindows = actual;
+                    _lastAppliedStartupState = actual;
+                    _hasKnownStartupState = true;
+                    registryOk = writeOk && actual == requestedStartup;
+                }
+                else
+                {
+                    // F11: Read-back failed — do NOT silently overwrite StartWithWindows with false and claim success
+                    if (!writeOk && _hasKnownStartupState)
+                    {
+                        Current.StartWithWindows = _lastAppliedStartupState;
+                    }
+                    _hasKnownStartupState = false;
+                    registryOk = false;
+                }
+            }
         }
 
         bool diskOk = false;
@@ -193,32 +259,43 @@ public sealed class SettingsService
         }
     }
 
-    private static bool ReadStartupRegistry()
+    internal bool TryReadStartupRegistry(out bool enabled) => _readStartupRegistry(out enabled);
+
+    internal static bool TryReadStartupRegistryDefault(out bool enabled)
     {
+        enabled = false;
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunRegistryKey, false);
-            if (key?.GetValue(AppRegistryValueName) is not string value || string.IsNullOrWhiteSpace(value))
+            if (key == null)
             {
-                return false;
+                return true;
+            }
+
+            if (key.GetValue(AppRegistryValueName) is not string value || string.IsNullOrWhiteSpace(value))
+            {
+                return true;
             }
 
             string? currentExe = Environment.ProcessPath;
             if (string.IsNullOrWhiteSpace(currentExe))
             {
+                enabled = true;
                 return true;
             }
 
             string trimmed = value.Trim().Trim('"');
-            return string.Equals(trimmed, currentExe, StringComparison.OrdinalIgnoreCase);
+            enabled = string.Equals(trimmed, currentExe, StringComparison.OrdinalIgnoreCase);
+            return true;
         }
         catch
         {
+            enabled = false;
             return false;
         }
     }
 
-    private static bool ApplyStartupRegistry(bool enable)
+    internal static bool ApplyStartupRegistryDefault(bool enable)
     {
         try
         {

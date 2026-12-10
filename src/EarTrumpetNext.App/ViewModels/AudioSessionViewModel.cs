@@ -15,6 +15,12 @@ public sealed class RouteTargetItem(string? deviceId, string displayName, bool i
 
 public sealed class AudioSessionViewModel : ObservableObject
 {
+    private readonly record struct PendingSessionVolumePush(
+        IReadOnlyList<string> TargetInstanceIds,
+        string DeviceId,
+        float Volume,
+        long Sequence);
+
     private readonly IAudioEngine _engine;
     private readonly SettingsService _settings;
     private readonly AppIconCache _iconCache;
@@ -23,9 +29,12 @@ public sealed class AudioSessionViewModel : ObservableObject
     private string _displayName = string.Empty;
     private string _processName = string.Empty;
     private string? _executablePath;
+    private string? _inFlightIconPath;
     private ImageSource? _icon;
     private double _volumePercent;
     private bool _isMuted;
+    private bool _isVolumeAvailable = true;
+    private bool _isMuteAvailable = true;
     private double _peakLevel;
     private bool _isActive;
     private string? _persistedDeviceId;
@@ -37,7 +46,10 @@ public sealed class AudioSessionViewModel : ObservableObject
     private bool _suppressAudioPush;
     private int _iconRequestVersion;
     private bool _volumePushInFlight;
-    private float? _pendingVolumeToPush;
+    private PendingSessionVolumePush? _pendingVolumeToPush;
+    private long _volumePushSequence;
+    private long _lastCompletedVolumePushSequence;
+    private double? _lastSnapshotVolumePercent;
 
     public string GroupKey { get; }
     public string InstanceId { get; private set; }
@@ -136,6 +148,36 @@ public sealed class AudioSessionViewModel : ObservableObject
         private set => SetProperty(ref _hasMixedMute, value);
     }
 
+    public bool IsVolumeAvailable
+    {
+        get => _isVolumeAvailable;
+        private set
+        {
+            if (SetProperty(ref _isVolumeAvailable, value))
+            {
+                OnPropertyChanged(nameof(VolumeText));
+                OnPropertyChanged(nameof(SpeakerGlyph));
+            }
+        }
+    }
+
+    public bool IsMuteAvailable
+    {
+        get => _isMuteAvailable;
+        private set
+        {
+            if (SetProperty(ref _isMuteAvailable, value))
+            {
+                OnPropertyChanged(nameof(SpeakerGlyph));
+                OnPropertyChanged(nameof(IconOpacity));
+                OnPropertyChanged(nameof(ShowMutedIndicator));
+                ToggleMuteCommand?.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool ShowMutedIndicator => IsMuteAvailable && IsMuted;
+
     public double VolumePercent
     {
         get => _volumePercent;
@@ -149,7 +191,7 @@ public sealed class AudioSessionViewModel : ObservableObject
                 if (!_suppressAudioPush)
                 {
                     QueueVolumePush((float)(clamped / 100.0));
-                    if (IsMuted && clamped > 0)
+                    if (IsMuteAvailable && IsMuted && clamped > 0)
                     {
                         IsMuted = false;
                     }
@@ -167,6 +209,7 @@ public sealed class AudioSessionViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(SpeakerGlyph));
                 OnPropertyChanged(nameof(IconOpacity));
+                OnPropertyChanged(nameof(ShowMutedIndicator));
                 if (!_suppressAudioPush)
                 {
                     _ = PushMuteAsync(value);
@@ -175,7 +218,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         }
     }
 
-    public double IconOpacity => IsMuted ? 0.38 : 1.0;
+    public double IconOpacity => (IsMuteAvailable && IsMuted) ? 0.38 : 1.0;
 
     public double PeakLevel
     {
@@ -183,18 +226,25 @@ public sealed class AudioSessionViewModel : ObservableObject
         set => SetProperty(ref _peakLevel, Math.Clamp(value, 0.0, 1.0));
     }
 
-    public string VolumeText => ((int)Math.Round(VolumePercent)).ToString();
+    public string VolumeText => IsVolumeAvailable ? ((int)Math.Round(VolumePercent)).ToString() : "--";
 
     public string SpeakerGlyph
     {
         get
         {
-            if (IsMuted || VolumePercent <= 0.1) return "\uE74F";
+            if (IsMuteAvailable && IsMuted) return "\uE74F";
+            if (!IsVolumeAvailable) return "\uE992";
+            if (VolumePercent <= 0.1) return IsMuteAvailable ? "\uE74F" : "\uE992";
             if (VolumePercent < 34) return "\uE993";
             if (VolumePercent < 67) return "\uE994";
             return "\uE995";
         }
     }
+
+    private bool HasActiveVolumePush =>
+        _volumePushInFlight ||
+        _pendingVolumeToPush.HasValue ||
+        _lastCompletedVolumePushSequence < _volumePushSequence;
 
     public RelayCommand ToggleMuteCommand { get; }
     public RelayCommand RouteToDeviceCommand { get; }
@@ -216,7 +266,16 @@ public sealed class AudioSessionViewModel : ObservableObject
         _iconCache = iconCache;
         _reportTransientError = reportTransientError;
 
-        ToggleMuteCommand = new RelayCommand(() => IsMuted = !IsMuted);
+        ToggleMuteCommand = new RelayCommand(
+            () =>
+            {
+                if (!IsMuteAvailable)
+                {
+                    return;
+                }
+                IsMuted = !IsMuted;
+            },
+            () => IsMuteAvailable);
         RouteToDeviceCommand = new RelayCommand(param =>
         {
             if (!CanRoute)
@@ -246,6 +305,8 @@ public sealed class AudioSessionViewModel : ObservableObject
         PersistedDeviceId = snapshot.PersistedDeviceId;
         HasMixedVolume = snapshot.HasMixedVolume;
         HasMixedMute = snapshot.HasMixedMute;
+        IsVolumeAvailable = snapshot.IsVolumeAvailable;
+        IsMuteAvailable = snapshot.IsMuteAvailable;
 
         if (_isRoutingSupported != isRoutingSupported)
         {
@@ -256,19 +317,31 @@ public sealed class AudioSessionViewModel : ObservableObject
         if (!string.Equals(_executablePath, snapshot.ExecutablePath, StringComparison.OrdinalIgnoreCase))
         {
             _executablePath = snapshot.ExecutablePath;
+            _inFlightIconPath = null;
             LoadIconAsync(_executablePath);
         }
-        else if (Icon == null && !string.IsNullOrWhiteSpace(_executablePath) && _iconCache.ShouldRetryLoad(_executablePath))
+        else if (Icon == null && !string.IsNullOrWhiteSpace(_executablePath))
         {
-            // R10: Allow retrying previously failed icon loads after FailureRetryTtl expires
-            LoadIconAsync(_executablePath);
+            var cached = _iconCache.TryGetCachedIcon(_executablePath);
+            if (cached != null)
+            {
+                Icon = cached;
+            }
+            else if (!string.Equals(_inFlightIconPath, _executablePath, StringComparison.OrdinalIgnoreCase) &&
+                     _iconCache.ShouldRetryLoad(_executablePath))
+            {
+                // R10 / F12: Retry previously failed loads without attaching duplicate waiters while in-flight
+                LoadIconAsync(_executablePath);
+            }
         }
+
+        double newVol = Math.Round(snapshot.Volume * 100.0);
+        _lastSnapshotVolumePercent = newVol;
 
         _suppressAudioPush = true;
         try
         {
-            double newVol = Math.Round(snapshot.Volume * 100.0);
-            if (Math.Abs(_volumePercent - newVol) >= 1.0)
+            if (!HasActiveVolumePush && Math.Abs(_volumePercent - newVol) >= 1.0)
             {
                 _volumePercent = newVol;
                 OnPropertyChanged(nameof(VolumePercent));
@@ -281,6 +354,7 @@ public sealed class AudioSessionViewModel : ObservableObject
                 _isMuted = snapshot.IsMuted;
                 OnPropertyChanged(nameof(IsMuted));
                 OnPropertyChanged(nameof(IconOpacity));
+                OnPropertyChanged(nameof(ShowMutedIndicator));
                 OnPropertyChanged(nameof(SpeakerGlyph));
             }
         }
@@ -295,6 +369,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         int version = ++_iconRequestVersion;
         if (string.IsNullOrWhiteSpace(path))
         {
+            _inFlightIconPath = null;
             Icon = null;
             return;
         }
@@ -302,10 +377,12 @@ public sealed class AudioSessionViewModel : ObservableObject
         var cached = _iconCache.TryGetCachedIcon(path);
         if (cached != null)
         {
+            _inFlightIconPath = null;
             Icon = cached;
             return;
         }
 
+        _inFlightIconPath = path;
         try
         {
             var loaded = await _iconCache.GetIconAsync(path);
@@ -332,11 +409,24 @@ public sealed class AudioSessionViewModel : ObservableObject
         {
             // Ignore icon load failures
         }
+        finally
+        {
+            if (version == _iconRequestVersion &&
+                string.Equals(_inFlightIconPath, path, StringComparison.OrdinalIgnoreCase))
+            {
+                _inFlightIconPath = null;
+            }
+        }
     }
 
     private void QueueVolumePush(float volume)
     {
-        _pendingVolumeToPush = volume;
+        long sequence = ++_volumePushSequence;
+        var capturedInstanceIds = GroupedInstanceIds.Count == 0
+            ? Array.Empty<string>()
+            : GroupedInstanceIds.ToArray();
+        _pendingVolumeToPush = new PendingSessionVolumePush(capturedInstanceIds, DeviceId, volume, sequence);
+
         if (_volumePushInFlight)
         {
             return;
@@ -348,22 +438,70 @@ public sealed class AudioSessionViewModel : ObservableObject
     private async Task DrainVolumePushAsync()
     {
         _volumePushInFlight = true;
+        bool lastWriteFailed = false;
         try
         {
             while (_pendingVolumeToPush.HasValue)
             {
-                float target = _pendingVolumeToPush.Value;
+                var pending = _pendingVolumeToPush.Value;
                 _pendingVolumeToPush = null;
-                var result = await _engine.SetSessionVolumeAsync(DeviceId, GroupedInstanceIds, target);
-                if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+                lastWriteFailed = false;
+
+                try
                 {
-                    _reportTransientError(result.Message);
+                    var result = await _engine.SetSessionVolumeAsync(
+                        pending.DeviceId,
+                        pending.TargetInstanceIds,
+                        pending.Volume);
+                    if (!result.Succeeded)
+                    {
+                        lastWriteFailed = true;
+                        if (!string.IsNullOrWhiteSpace(result.Message))
+                        {
+                            _reportTransientError(result.Message);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lastWriteFailed = true;
+                    _reportTransientError(ex.Message);
+                }
+                finally
+                {
+                    if (pending.Sequence > _lastCompletedVolumePushSequence)
+                    {
+                        _lastCompletedVolumePushSequence = pending.Sequence;
+                    }
                 }
             }
         }
         finally
         {
             _volumePushInFlight = false;
+            if (lastWriteFailed && !HasActiveVolumePush && _lastSnapshotVolumePercent.HasValue)
+            {
+                ApplySnapshotVolume(_lastSnapshotVolumePercent.Value);
+            }
+        }
+    }
+
+    private void ApplySnapshotVolume(double volumePercent)
+    {
+        _suppressAudioPush = true;
+        try
+        {
+            if (Math.Abs(_volumePercent - volumePercent) >= 1.0)
+            {
+                _volumePercent = volumePercent;
+                OnPropertyChanged(nameof(VolumePercent));
+                OnPropertyChanged(nameof(VolumeText));
+                OnPropertyChanged(nameof(SpeakerGlyph));
+            }
+        }
+        finally
+        {
+            _suppressAudioPush = false;
         }
     }
 

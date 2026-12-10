@@ -56,37 +56,81 @@ internal static class SessionGroupingHelper
 
             if (items.Count == 1)
             {
-                grouped.Add(primary with { GroupKey = groupKey });
+                var singlePids = (!primary.IsMultiProcessSession && !primary.IsSystemSounds)
+                    ? primary.GroupedProcessIds.Where(p => p > 0).Distinct().ToList()
+                    : (IReadOnlyList<int>)Array.Empty<int>();
+                grouped.Add(primary with
+                {
+                    GroupKey = groupKey,
+                    IsMuted = primary.IsMuteAvailable && primary.IsMuted,
+                    GroupedProcessIds = singlePids
+                });
                 continue;
             }
 
             var allInstanceIds = items.Select(x => x.InstanceId).Distinct(StringComparer.Ordinal).ToList();
-            var allPids = items.Select(x => x.ProcessId).Where(p => p > 0).Distinct().ToList();
+            // F6: Aggregate only from already-filtered GroupedProcessIds and never re-include multi-process sessions
+            var allPids = items
+                .Where(x => !x.IsMultiProcessSession && !x.IsSystemSounds)
+                .SelectMany(x => x.GroupedProcessIds)
+                .Where(p => p > 0)
+                .Distinct()
+                .ToList();
             bool anyActive = items.Any(x => x.State == AudioSessionVisualState.Active);
 
-            // Only aggregate volume/mute over members whose getter succeeded (fallback to all if none)
+            // F8: Aggregate volume/mixed-volume strictly over members with IsVolumeAvailable
             var volumeMembers = items.Where(x => x.IsVolumeAvailable).ToList();
-            if (volumeMembers.Count == 0)
+            bool isVolumeAvailable = volumeMembers.Count > 0;
+            float aggregateVolume;
+            bool hasMixedVolume;
+            if (isVolumeAvailable)
             {
-                volumeMembers = items;
+                float minVol = volumeMembers.Min(x => x.Volume);
+                float maxVol = volumeMembers.Max(x => x.Volume);
+                hasMixedVolume = (maxVol - minVol) > 0.015f;
+
+                // Volume display: prefer max active unmuted (or mute-unknown) volume, then max active, then max overall
+                aggregateVolume = volumeMembers
+                    .Where(x => x.State == AudioSessionVisualState.Active && !(x.IsMuteAvailable && x.IsMuted))
+                    .Select(x => (float?)x.Volume)
+                    .Max()
+                    ?? volumeMembers.Where(x => x.State == AudioSessionVisualState.Active).Select(x => (float?)x.Volume).Max()
+                    ?? maxVol;
+            }
+            else
+            {
+                aggregateVolume = primary.Volume;
+                hasMixedVolume = false;
             }
 
-            // Never report muted if any member is still unmuted
-            bool allMuted = volumeMembers.All(x => x.IsMuted);
-            bool anyMuted = volumeMembers.Any(x => x.IsMuted);
-            bool hasMixedMute = anyMuted && !allMuted;
+            // F8: Aggregate mute/mixed-mute strictly over members with IsMuteAvailable
+            var muteMembers = items.Where(x => x.IsMuteAvailable).ToList();
+            bool isMuteAvailable = muteMembers.Count > 0;
+            bool isMuted;
+            bool hasMixedMute;
+            if (!isMuteAvailable)
+            {
+                isMuted = false;
+                hasMixedMute = false;
+            }
+            else
+            {
+                bool hasUnreadableMute = muteMembers.Count < items.Count;
+                bool allReadableMuted = muteMembers.All(x => x.IsMuted);
+                bool anyReadableMuted = muteMembers.Any(x => x.IsMuted);
 
-            float minVol = volumeMembers.Min(x => x.Volume);
-            float maxVol = volumeMembers.Max(x => x.Volume);
-            bool hasMixedVolume = (maxVol - minVol) > 0.015f;
-
-            // Volume display: prefer max active unmuted volume, then max active, then max overall
-            float aggregateVolume = volumeMembers
-                .Where(x => x.State == AudioSessionVisualState.Active && !x.IsMuted)
-                .Select(x => (float?)x.Volume)
-                .Max()
-                ?? volumeMembers.Where(x => x.State == AudioSessionVisualState.Active).Select(x => (float?)x.Volume).Max()
-                ?? maxVol;
+                if (!hasUnreadableMute)
+                {
+                    isMuted = allReadableMuted;
+                    hasMixedMute = anyReadableMuted && !allReadableMuted;
+                }
+                else
+                {
+                    // Never treat unknown/unreadable members as muted
+                    isMuted = false;
+                    hasMixedMute = anyReadableMuted;
+                }
+            }
 
             var (routeState, persistedDeviceId) = AggregateRouteState(items);
 
@@ -95,14 +139,16 @@ internal static class SessionGroupingHelper
                 GroupKey = groupKey,
                 Volume = Math.Clamp(aggregateVolume, 0f, 1f),
                 State = anyActive ? AudioSessionVisualState.Active : primary.State,
-                IsMuted = allMuted,
+                IsMuted = isMuted,
                 HasMixedVolume = hasMixedVolume,
                 HasMixedMute = hasMixedMute,
                 RouteState = routeState,
                 PersistedDeviceId = persistedDeviceId,
                 GroupedInstanceIds = allInstanceIds,
                 GroupedProcessIds = allPids,
-                IsVolumeAvailable = items.Any(x => x.IsVolumeAvailable)
+                IsMultiProcessSession = items.All(x => x.IsMultiProcessSession),
+                IsVolumeAvailable = isVolumeAvailable,
+                IsMuteAvailable = isMuteAvailable
             });
         }
 

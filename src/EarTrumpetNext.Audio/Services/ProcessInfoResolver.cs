@@ -19,6 +19,12 @@ internal sealed class ProcessInfoResolver
     private const int ErrorInsufficientBuffer = 122;
 
     private readonly ConcurrentDictionary<int, ResolvedProcessInfo> _cache = new();
+    private readonly Func<int, long>? _processCreationTimeProvider;
+
+    public ProcessInfoResolver(Func<int, long>? processCreationTimeProvider = null)
+    {
+        _processCreationTimeProvider = processCreationTimeProvider;
+    }
 
     public ResolvedProcessInfo Resolve(int processId, string? sessionDisplayName, bool isSystemSounds)
     {
@@ -38,10 +44,12 @@ internal sealed class ProcessInfoResolver
 
         // Query lightweight process creation time + path/package in a single OpenProcess call
         // when not cached or when validating against PID reuse.
-        long liveCreationTime = TryGetProcessCreationTime(processId);
+        long liveCreationTime = _processCreationTimeProvider != null
+            ? _processCreationTimeProvider(processId)
+            : TryGetProcessCreationTime(processId);
 
         if (_cache.TryGetValue(processId, out var cached) &&
-            (liveCreationTime == 0 || cached.CreationTimeUtcTicks == liveCreationTime))
+            cached.CreationTimeUtcTicks == liveCreationTime)
         {
             if (!string.IsNullOrWhiteSpace(resolvedSessionName) &&
                 !string.Equals(cached.DisplayName, resolvedSessionName, StringComparison.Ordinal))
@@ -52,11 +60,10 @@ internal sealed class ProcessInfoResolver
             return cached;
         }
 
-        var (exePath, packageFamilyName, creationTime) = QueryProcessIdentity(processId);
-        if (creationTime == 0)
-        {
-            creationTime = liveCreationTime;
-        }
+        var (exePath, packageFamilyName, queriedCreationTime) = QueryProcessIdentity(processId);
+        long creationTime = _processCreationTimeProvider != null
+            ? liveCreationTime
+            : (queriedCreationTime != 0 ? queriedCreationTime : liveCreationTime);
 
         string processName = string.Empty;
         string? fileDescription = null;
@@ -125,9 +132,37 @@ internal sealed class ProcessInfoResolver
         return null;
     }
 
+    internal static IntPtr TryOpenProcessQueryHandle(int processId)
+    {
+        if (processId <= 0)
+        {
+            return IntPtr.Zero;
+        }
+
+        return OpenProcess(ProcessQueryLimitedInformation, false, (uint)processId);
+    }
+
+    internal static long TryGetProcessCreationTimeFromHandle(IntPtr processHandle)
+    {
+        if (processHandle == IntPtr.Zero)
+        {
+            return 0;
+        }
+
+        return GetProcessTimes(processHandle, out long creation, out _, out _, out _) ? creation : 0;
+    }
+
+    internal static void CloseProcessHandle(IntPtr processHandle)
+    {
+        if (processHandle != IntPtr.Zero)
+        {
+            CloseHandle(processHandle);
+        }
+    }
+
     internal static long TryGetProcessCreationTime(int processId)
     {
-        IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)processId);
+        IntPtr handle = TryOpenProcessQueryHandle(processId);
         if (handle == IntPtr.Zero)
         {
             return 0;
@@ -135,15 +170,11 @@ internal sealed class ProcessInfoResolver
 
         try
         {
-            if (GetProcessTimes(handle, out long creation, out _, out _, out _))
-            {
-                return creation;
-            }
-            return 0;
+            return TryGetProcessCreationTimeFromHandle(handle);
         }
         finally
         {
-            CloseHandle(handle);
+            CloseProcessHandle(handle);
         }
     }
 

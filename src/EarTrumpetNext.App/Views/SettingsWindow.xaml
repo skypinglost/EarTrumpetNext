@@ -78,6 +78,20 @@
             </Grid>
         </Border>
 
+        <Border x:Name="StatusBanner"
+                Background="{DynamicResource AccentSubtleBrush}"
+                BorderBrush="{DynamicResource MutedBadgeBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,7"
+                Margin="0,12,0,0"
+                Visibility="Collapsed">
+            <TextBlock x:Name="StatusMessageText"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource TextPrimaryBrush}"
+                       TextWrapping="Wrap"/>
+        </Border>
+
         <TextBlock Text="提示：右键点击托盘图标可快速刷新引擎或退出；在混音器中悬停滑块可用鼠标滚轮微调音量。"
                    FontSize="11"
                    Foreground="{DynamicResource TextTertiaryBrush}"

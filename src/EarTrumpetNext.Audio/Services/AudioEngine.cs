@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using EarTrumpetNext.Audio.Interop;
@@ -14,6 +15,10 @@ public sealed class AudioEngine : IAudioEngine
 {
     private const int DebounceMs = 75;
     private const int PeakIntervalMs = 33; // ~30 fps when flyout is open
+    private const int UnregisteredSessionPollMs = 1500;
+    private const int MaxConsecutiveSessionStateFailures = 3;
+    private const int BaseReconnectDelayMs = 400;
+    private const int MaxReconnectDelayMs = 10000;
     private const int EFail = unchecked((int)0x80004005);
     private const int ENotImpl = unchecked((int)0x80004001);
     private const int EInvalidArg = unchecked((int)0x80070057);
@@ -28,18 +33,28 @@ public sealed class AudioEngine : IAudioEngine
         SingleWriter = false
     });
 
-    private readonly ProcessInfoResolver _processResolver = new();
+    private readonly ProcessInfoResolver _processResolver;
+    private readonly Func<IMMDeviceEnumerator>? _enumeratorFactory;
+    private readonly IAudioPolicyConfigBridge? _injectedPolicyConfigBridge;
+    private readonly Func<int, long>? _processCreationTimeProvider;
+    private readonly Action<int>? _onReconnectScheduled;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly TaskCompletionSource _workerExitedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _timerLock = new();
+    private readonly object _lifecycleLock = new();
+    private readonly ConcurrentDictionary<string, byte> _confirmedRemovedDeviceIds = new(StringComparer.OrdinalIgnoreCase);
 
     private Thread? _workerThread;
+    private Task? _startTask;
+    private Task? _disposeTask;
+    private bool _workerStarted;
+    private int _shutdownCtsRefCount = 1;
     private Timer? _debounceTimer;
+    private long _debounceDueTick;
     private Timer? _peakTimer;
     private Timer? _reconnectTimer;
 
     private volatile bool _peakMeteringEnabled;
-    private volatile bool _started;
     private volatile bool _disposed;
     private long _snapshotVersion;
     private long _deviceGenerationCounter;
@@ -51,7 +66,7 @@ public sealed class AudioEngine : IAudioEngine
     private IMMDeviceEnumerator? _enumerator;
     private EndpointNotificationClient? _notificationClient;
     private IPolicyConfig? _policyConfig;
-    private AudioPolicyConfigBridge? _policyConfigBridge;
+    private IAudioPolicyConfigBridge? _policyConfigBridge;
     private readonly Dictionary<string, TrackedDevice> _trackedDevices = new(StringComparer.OrdinalIgnoreCase);
 
     private AudioStateSnapshot _currentState = new(
@@ -65,6 +80,24 @@ public sealed class AudioEngine : IAudioEngine
         IsPerAppRoutingSupported: false,
         PerAppRoutingInitHResult: 0);
 
+    public AudioEngine()
+        : this(null, null, null, null)
+    {
+    }
+
+    internal AudioEngine(
+        Func<IMMDeviceEnumerator>? enumeratorFactory = null,
+        IAudioPolicyConfigBridge? policyConfigBridge = null,
+        Func<int, long>? processCreationTimeProvider = null,
+        Action<int>? onReconnectScheduled = null)
+    {
+        _enumeratorFactory = enumeratorFactory;
+        _injectedPolicyConfigBridge = policyConfigBridge;
+        _processCreationTimeProvider = processCreationTimeProvider;
+        _onReconnectScheduled = onReconnectScheduled;
+        _processResolver = new ProcessInfoResolver(processCreationTimeProvider);
+    }
+
     public AudioStateSnapshot CurrentState => Volatile.Read(ref _currentState);
 
     public event EventHandler<AudioStateSnapshot>? StateChanged;
@@ -72,23 +105,51 @@ public sealed class AudioEngine : IAudioEngine
 
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
-        if (_started || _disposed)
+        Task startTask;
+        lock (_lifecycleLock)
         {
-            return Task.CompletedTask;
+            if (_disposed)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (_startTask != null)
+            {
+                startTask = _startTask;
+            }
+            else
+            {
+                var readyTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _startTask = readyTcs.Task;
+                _workerStarted = true;
+                Interlocked.Increment(ref _shutdownCtsRefCount);
+
+                var thread = new Thread(() => WorkerLoop(readyTcs))
+                {
+                    Name = "EarTrumpetNext.AudioWorker",
+                    IsBackground = true
+                };
+                thread.SetApartmentState(ApartmentState.MTA);
+                _workerThread = thread;
+
+                try
+                {
+                    thread.Start();
+                }
+                catch
+                {
+                    _workerThread = null;
+                    _workerStarted = false;
+                    _startTask = null;
+                    ReleaseShutdownCtsRef();
+                    throw;
+                }
+
+                startTask = readyTcs.Task;
+            }
         }
 
-        _started = true;
-        var readyTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        _workerThread = new Thread(() => WorkerLoop(readyTcs))
-        {
-            Name = "EarTrumpetNext.AudioWorker",
-            IsBackground = true
-        };
-        _workerThread.SetApartmentState(ApartmentState.MTA);
-        _workerThread.Start();
-
-        return readyTcs.Task.WaitAsync(cancellationToken);
+        return startTask.WaitAsync(cancellationToken);
     }
 
     public Task RefreshAsync()
@@ -166,7 +227,7 @@ public sealed class AudioEngine : IAudioEngine
             {
                 var updated = state.Devices.Select(d =>
                     string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)
-                        ? d with { IsMuted = isMuted, IsVolumeAvailable = true }
+                        ? d with { IsMuted = isMuted, IsMuteAvailable = true }
                         : d).ToList();
                 return state with { Devices = updated };
             });
@@ -295,7 +356,7 @@ public sealed class AudioEngine : IAudioEngine
 
                         var updatedSessions = d.Sessions.Select(s =>
                             IsExactGroupMatch(s, idSet)
-                                ? s with { Volume = clamped, HasMixedVolume = false }
+                                ? s with { Volume = clamped, HasMixedVolume = false, IsVolumeAvailable = true }
                                 : s).ToList();
 
                         return d with { Sessions = updatedSessions };
@@ -393,7 +454,7 @@ public sealed class AudioEngine : IAudioEngine
 
                         var updatedSessions = d.Sessions.Select(s =>
                             IsExactGroupMatch(s, idSet)
-                                ? s with { IsMuted = isMuted, HasMixedMute = false }
+                                ? s with { IsMuted = isMuted, HasMixedMute = false, IsMuteAvailable = true }
                                 : s).ToList();
 
                         return d with { Sessions = updatedSessions };
@@ -428,15 +489,27 @@ public sealed class AudioEngine : IAudioEngine
         bool includeCommunications = true,
         IReadOnlyList<string>? expectedInstanceIds = null)
     {
-        var validPids = processIds.Where(p => p > 0).Distinct().ToList();
+        if (processIds.Count == 0)
+        {
+            return Task.FromResult(AudioCommandResult.Fail(EInvalidArg, "未指定有效的目标进程"));
+        }
+
+        // F3: Count ALL distinct requested targets (including invalid PIDs <= 0) in the denominator
+        var distinctRequestedPids = processIds.Distinct().ToList();
+        var validPids = distinctRequestedPids.Where(p => p > 0).ToList();
         if (validPids.Count == 0)
         {
             return Task.FromResult(AudioCommandResult.Fail(EInvalidArg, "未指定有效的目标进程"));
         }
 
+        // F3: Require valid expectedInstanceIds to prevent blind PID routing / PID reuse attacks
         var expectedSet = expectedInstanceIds is { Count: > 0 }
-            ? new HashSet<string>(expectedInstanceIds, StringComparer.Ordinal)
+            ? new HashSet<string>(expectedInstanceIds.Where(id => !string.IsNullOrWhiteSpace(id)), StringComparer.Ordinal)
             : null;
+        if (expectedSet == null || expectedSet.Count == 0)
+        {
+            return Task.FromResult(AudioCommandResult.Fail(EInvalidArg, "缺少会话实例标识，拒绝执行应用路由"));
+        }
 
         return EnqueueAsync(() =>
         {
@@ -452,83 +525,164 @@ public sealed class AudioEngine : IAudioEngine
                 return AudioCommandResult.Fail(ErrorNotFoundHr, "目标输出设备已离线或不可用");
             }
 
-            // R4: Guard against stale menus / PID reuse by checking live session instance + process creation time.
-            // Also count ALL originally requested PIDs in totalCalls so filtered/stale PIDs report Partial/Fail instead of Ok.
-            List<int> verifiedPids;
-            if (expectedSet != null)
+            // F3 & F6: Guard against stale menus, PID reuse, unknown creation time, and multi-process sessions.
+            var livePidCreationTimes = new Dictionary<int, long>();
+            var disqualifiedPids = new HashSet<int>();
+            foreach (var device in _trackedDevices.Values)
             {
-                var livePidCreationTimes = new Dictionary<int, long>();
-                foreach (var device in _trackedDevices.Values)
+                foreach (var (instId, session) in device.Sessions)
                 {
-                    foreach (var (instId, session) in device.Sessions)
-                    {
-                        if (!expectedSet.Contains(instId))
-                        {
-                            continue;
-                        }
-
-                        int pidHr = session.Control.GetProcessId(out uint livePid);
-                        if (pidHr >= 0 && livePid > 0)
-                        {
-                            int pidInt = unchecked((int)livePid);
-                            livePidCreationTimes[pidInt] = session.ProcessCreationTimeUtcTicks;
-                        }
-                    }
-                }
-
-                verifiedPids = new List<int>(validPids.Count);
-                foreach (int pid in validPids)
-                {
-                    if (!livePidCreationTimes.TryGetValue(pid, out long expectedCreation))
+                    if (!expectedSet.Contains(instId))
                     {
                         continue;
                     }
 
-                    if (expectedCreation != 0)
+                    if (session.IsDisconnected || session.IsMultiProcessSession)
                     {
-                        long currentCreation = ProcessInfoResolver.TryGetProcessCreationTime(pid);
-                        if (currentCreation != 0 && currentCreation != expectedCreation)
-                        {
-                            // PID was recycled by a different process
-                            continue;
-                        }
+                        continue;
                     }
 
-                    verifiedPids.Add(pid);
-                }
+                    int stateHr = session.Control.GetState(out var sessionState);
+                    if ((stateHr == 0 && sessionState == AudioSessionState.Expired) ||
+                        (stateHr != 0 && IsDefiniteSessionTerminationError(stateHr)))
+                    {
+                        continue;
+                    }
 
-                if (verifiedPids.Count == 0)
-                {
-                    ScheduleDebouncedRefresh(50);
-                    return AudioCommandResult.Fail(ErrorNotFoundHr, "目标应用会话已退出或进程已变更，未执行路由");
+                    int pidHr = session.Control.GetProcessId(out uint livePid);
+                    // F6: Multi-process sessions (AUDCLNT_S_NO_SINGLE_PROCESS) must never enter single-PID routing
+                    if (pidHr == AudclntSNoSingleProcess)
+                    {
+                        session.IsMultiProcessSession = true;
+                        continue;
+                    }
+
+                    if (pidHr < 0 || livePid == 0)
+                    {
+                        continue;
+                    }
+
+                    int pidInt = unchecked((int)livePid);
+                    if (session.IsProcessIdentityCompromised)
+                    {
+                        disqualifiedPids.Add(pidInt);
+                        continue;
+                    }
+
+                    long pinnedCreation = session.ProcessCreationTimeUtcTicks;
+                    if (pinnedCreation == 0)
+                    {
+                        continue;
+                    }
+
+                    if (livePidCreationTimes.TryGetValue(pidInt, out long existingCreation) &&
+                        existingCreation != pinnedCreation)
+                    {
+                        disqualifiedPids.Add(pidInt);
+                        continue;
+                    }
+
+                    livePidCreationTimes[pidInt] = pinnedCreation;
                 }
             }
-            else
+
+            var verifiedTargets = new List<(int Pid, long ExpectedCreation)>(validPids.Count);
+            foreach (int pid in validPids)
             {
-                verifiedPids = validPids;
+                if (disqualifiedPids.Contains(pid) ||
+                    !livePidCreationTimes.TryGetValue(pid, out long expectedCreation) ||
+                    expectedCreation == 0)
+                {
+                    continue;
+                }
+
+                long currentCreation = GetCurrentProcessCreationTime(pid);
+                if (currentCreation == 0 || currentCreation != expectedCreation)
+                {
+                    // Creation time unreadable or PID was recycled by a different process
+                    continue;
+                }
+
+                verifiedTargets.Add((pid, expectedCreation));
+            }
+
+            if (verifiedTargets.Count == 0)
+            {
+                ScheduleDebouncedRefresh(50);
+                return AudioCommandResult.Fail(ErrorNotFoundHr, "目标应用会话已退出、身份无法验证或进程已变更，未执行路由");
             }
 
             var roles = includeCommunications
                 ? new[] { ERole.Console, ERole.Multimedia, ERole.Communications }
                 : new[] { ERole.Console, ERole.Multimedia };
 
-            int totalCalls = validPids.Count * roles.Length;
+            int totalCalls = distinctRequestedPids.Count * roles.Length;
             int succeededCalls = 0;
-            int lastErrorHr = verifiedPids.Count < validPids.Count ? ErrorNotFoundHr : 0;
+            int lastErrorHr = verifiedTargets.Count < validPids.Count
+                ? ErrorNotFoundHr
+                : (validPids.Count < distinctRequestedPids.Count ? EInvalidArg : 0);
 
-            foreach (int processId in verifiedPids)
+            foreach (var (processId, expectedCreation) in verifiedTargets)
             {
                 uint pid = (uint)processId;
-                foreach (var role in roles)
+                if (_processCreationTimeProvider != null)
                 {
-                    int hr = _policyConfigBridge.SetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, role, targetDeviceId);
-                    if (hr == 0)
+                    foreach (var role in roles)
                     {
-                        succeededCalls++;
+                        long liveCreation = _processCreationTimeProvider(processId);
+                        if (liveCreation == 0 || liveCreation != expectedCreation)
+                        {
+                            lastErrorHr = ErrorNotFoundHr;
+                            break;
+                        }
+
+                        int hr = _policyConfigBridge.SetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, role, targetDeviceId);
+                        if (hr == 0)
+                        {
+                            succeededCalls++;
+                        }
+                        else
+                        {
+                            lastErrorHr = hr;
+                        }
                     }
-                    else
+                }
+                else
+                {
+                    // F3: Hold PROCESS_QUERY_LIMITED_INFORMATION handle across all role writes so the kernel
+                    // cannot recycle this PID during the write window.
+                    IntPtr processHandle = ProcessInfoResolver.TryOpenProcessQueryHandle(processId);
+                    if (processHandle == IntPtr.Zero)
                     {
-                        lastErrorHr = hr;
+                        lastErrorHr = ErrorNotFoundHr;
+                        continue;
+                    }
+
+                    try
+                    {
+                        foreach (var role in roles)
+                        {
+                            long liveCreation = ProcessInfoResolver.TryGetProcessCreationTimeFromHandle(processHandle);
+                            if (liveCreation == 0 || liveCreation != expectedCreation)
+                            {
+                                lastErrorHr = ErrorNotFoundHr;
+                                break;
+                            }
+
+                            int hr = _policyConfigBridge.SetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, role, targetDeviceId);
+                            if (hr == 0)
+                            {
+                                succeededCalls++;
+                            }
+                            else
+                            {
+                                lastErrorHr = hr;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ProcessInfoResolver.CloseProcessHandle(processHandle);
                     }
                 }
             }
@@ -548,6 +702,13 @@ public sealed class AudioEngine : IAudioEngine
 
             return AudioCommandResult.Fail(lastErrorHr, $"应用路由失败 (0x{lastErrorHr:X8})");
         });
+    }
+
+    private long GetCurrentProcessCreationTime(int processId)
+    {
+        return _processCreationTimeProvider != null
+            ? _processCreationTimeProvider(processId)
+            : ProcessInfoResolver.TryGetProcessCreationTime(processId);
     }
 
     public void SetPeakMeteringEnabled(bool enabled)
@@ -576,60 +737,74 @@ public sealed class AudioEngine : IAudioEngine
     {
         try
         {
-            InitializeComEngine();
-            RebuildAllDevicesAndPublish();
-        }
-        catch (Exception ex)
-        {
-            PublishErrorState($"音频引擎初始化失败: {ex.Message}");
-            ScheduleReconnect();
+            try
+            {
+                if (!_shutdownCts.IsCancellationRequested)
+                {
+                    InitializeComEngine();
+                    if (_enumerator != null && !_shutdownCts.IsCancellationRequested)
+                    {
+                        RebuildAllDevicesAndPublish();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!_shutdownCts.IsCancellationRequested)
+                {
+                    PublishErrorState($"音频引擎初始化失败: {ex.Message}");
+                    ScheduleReconnect();
+                }
+            }
+            finally
+            {
+                readyTcs.TrySetResult();
+            }
+
+            var reader = _workQueue.Reader;
+            try
+            {
+                while (!_shutdownCts.IsCancellationRequested)
+                {
+                    if (!reader.WaitToReadAsync(_shutdownCts.Token).AsTask().GetAwaiter().GetResult())
+                    {
+                        break;
+                    }
+
+                    while (reader.TryRead(out var item))
+                    {
+                        if (_shutdownCts.IsCancellationRequested)
+                        {
+                            item.Cancel?.Invoke();
+                            continue;
+                        }
+
+                        try
+                        {
+                            item.Execute();
+                        }
+                        catch (COMException comEx) when (IsFatalAudioError(comEx.HResult))
+                        {
+                            TriggerRecovery($"音频服务连接中断 (0x{comEx.HResult:X8})");
+                        }
+                        catch
+                        {
+                            // Swallow transient per-item exceptions so the worker thread never dies
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Normal shutdown
+            }
         }
         finally
         {
             readyTcs.TrySetResult();
-        }
-
-        var reader = _workQueue.Reader;
-        try
-        {
-            while (!_shutdownCts.IsCancellationRequested)
-            {
-                if (!reader.WaitToReadAsync(_shutdownCts.Token).AsTask().GetAwaiter().GetResult())
-                {
-                    break;
-                }
-
-                while (reader.TryRead(out var item))
-                {
-                    if (_shutdownCts.IsCancellationRequested)
-                    {
-                        item.Cancel?.Invoke();
-                        continue;
-                    }
-
-                    try
-                    {
-                        item.Execute();
-                    }
-                    catch (COMException comEx) when (IsFatalAudioError(comEx.HResult))
-                    {
-                        TriggerRecovery($"音频服务连接中断 (0x{comEx.HResult:X8})");
-                    }
-                    catch
-                    {
-                        // Swallow transient per-item exceptions so the worker thread never dies
-                    }
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // Normal shutdown
-        }
-        finally
-        {
             DrainAndCancelWorkQueue();
             TeardownComEngine();
+            ReleaseShutdownCtsRef();
             _workerExitedTcs.TrySetResult();
         }
     }
@@ -701,24 +876,74 @@ public sealed class AudioEngine : IAudioEngine
     {
         TeardownComEngine();
 
-        var enumeratorType = Type.GetTypeFromCLSID(CoreAudioGuids.ClsidMMDeviceEnumerator)
-            ?? throw new InvalidOperationException("无法获取 MMDeviceEnumerator CLSID");
-
-        _enumerator = (IMMDeviceEnumerator)(Activator.CreateInstance(enumeratorType)
-            ?? throw new InvalidOperationException("无法创建 MMDeviceEnumerator 实例"));
-
-        _notificationClient = new EndpointNotificationClient(this);
-        int regHr = _enumerator.RegisterEndpointNotificationCallback(_notificationClient);
-        if (regHr != 0)
+        if (_enumeratorFactory != null)
         {
-            _notificationClient = null;
-            // R5: Autonomously schedule retry if global endpoint notification registration fails
-            ScheduleReconnect();
+            _enumerator = _enumeratorFactory()
+                ?? throw new InvalidOperationException("无法创建 MMDeviceEnumerator 实例");
+        }
+        else
+        {
+            var enumeratorType = Type.GetTypeFromCLSID(CoreAudioGuids.ClsidMMDeviceEnumerator)
+                ?? throw new InvalidOperationException("无法获取 MMDeviceEnumerator CLSID");
+
+            _enumerator = (IMMDeviceEnumerator)(Activator.CreateInstance(enumeratorType)
+                ?? throw new InvalidOperationException("无法创建 MMDeviceEnumerator 实例"));
         }
 
         TryCreatePolicyConfig();
-        _policyConfigBridge = new AudioPolicyConfigBridge();
-        _reconnectAttempt = 0;
+        _policyConfigBridge = _injectedPolicyConfigBridge ?? new AudioPolicyConfigBridge();
+
+        // F5: Only reset _reconnectAttempt when endpoint notification registration actually succeeds.
+        if (TryRegisterEndpointNotifications(out int regHr))
+        {
+            Interlocked.Exchange(ref _reconnectAttempt, 0);
+        }
+        else if (IsFatalAudioError(regHr))
+        {
+            TriggerRecovery($"注册全局音频通知失败 (0x{regHr:X8})");
+        }
+        else
+        {
+            // Non-fatal failure: keep existing _enumerator working and retry registration with exponential backoff
+            ScheduleReconnect();
+        }
+    }
+
+    private bool TryRegisterEndpointNotifications(out int hr)
+    {
+        if (_enumerator == null)
+        {
+            hr = EFail;
+            return false;
+        }
+
+        if (_notificationClient != null)
+        {
+            hr = 0;
+            return true;
+        }
+
+        var client = new EndpointNotificationClient(this);
+        try
+        {
+            hr = _enumerator.RegisterEndpointNotificationCallback(client);
+            if (hr == 0)
+            {
+                _notificationClient = client;
+                return true;
+            }
+        }
+        catch (COMException comEx)
+        {
+            hr = comEx.HResult;
+        }
+        catch (Exception ex)
+        {
+            hr = ex.HResult != 0 ? ex.HResult : EFail;
+        }
+
+        _notificationClient = null;
+        return false;
     }
 
     private void TryCreatePolicyConfig()
@@ -744,6 +969,7 @@ public sealed class AudioEngine : IAudioEngine
             device.Dispose();
         }
         _trackedDevices.Clear();
+        _confirmedRemovedDeviceIds.Clear();
 
         if (_enumerator != null && _notificationClient != null)
         {
@@ -761,8 +987,27 @@ public sealed class AudioEngine : IAudioEngine
         ReleaseComObject(ref _enumerator);
         ReleaseComObject(ref _policyConfig);
 
-        _policyConfigBridge?.Dispose();
+        if (_policyConfigBridge != null && !ReferenceEquals(_policyConfigBridge, _injectedPolicyConfigBridge))
+        {
+            _policyConfigBridge.Dispose();
+        }
         _policyConfigBridge = null;
+    }
+
+    internal void MarkDeviceRemovedOrInactive(string? deviceId)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceId))
+        {
+            _confirmedRemovedDeviceIds[deviceId] = 0;
+        }
+    }
+
+    internal void ClearDeviceRemovedMarker(string? deviceId)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceId))
+        {
+            _confirmedRemovedDeviceIds.TryRemove(deviceId, out _);
+        }
     }
 
     private void RebuildAllDevicesAndPublish()
@@ -779,6 +1024,9 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
+        // F7: Snapshot confirmed-removed IDs recorded prior to this enumeration
+        var preEnumRemovedIds = _confirmedRemovedDeviceIds.Keys.ToList();
+
         string? defaultMultimediaId = GetDefaultDeviceId(ERole.Multimedia);
         string? defaultCommsId = GetDefaultDeviceId(ERole.Communications);
 
@@ -791,7 +1039,7 @@ public sealed class AudioEngine : IAudioEngine
             }
             else
             {
-                ScheduleDebouncedRefresh(250);
+                ScheduleDebouncedRefresh(250, preserveEarlier: true);
             }
             return;
         }
@@ -850,36 +1098,19 @@ public sealed class AudioEngine : IAudioEngine
                         }
                         else if (!tracked.IsHealthy)
                         {
-                            // R5 / H06: Previous partial activation or runtime fault occurred.
-                            // Only replace if replacement strictly improves health, OR old device had a runtime fault
-                            // and replacement is at least as capable (prevents churning sessions on equal-score partial states).
-                            long gen = Interlocked.Increment(ref _deviceGenerationCounter);
-                            var replacement = TrackedDevice.Create(deviceId, gen, mmDevice, this);
-                            ownsMmDevice = false;
-
-                            bool shouldReplace = replacement.HealthScore > tracked.HealthScore ||
-                                (tracked.IsRuntimeFaulted && replacement.HealthScore >= tracked.HealthScore);
-
-                            if (shouldReplace)
-                            {
-                                _trackedDevices[deviceId] = replacement;
-                                tracked.Dispose();
-                                tracked = replacement;
-                            }
-                            else
-                            {
-                                replacement.Dispose();
-                            }
-
+                            // F4: Repair faulted/missing interfaces in-place without destroying healthy Sessions
+                            tracked.TryRepairFaultedInterfaces(mmDevice);
                             if (!tracked.IsHealthy)
                             {
-                                ScheduleDebouncedRefresh(500);
+                                ScheduleDebouncedRefresh(500, preserveEarlier: true);
                             }
                         }
 
                         var snapshot = tracked.BuildSnapshot(
-                            isDefaultMultimedia: string.Equals(deviceId, defaultMultimediaId, StringComparison.OrdinalIgnoreCase),
-                            isDefaultCommunications: string.Equals(deviceId, defaultCommsId, StringComparison.OrdinalIgnoreCase),
+                            isDefaultMultimedia: !string.IsNullOrWhiteSpace(defaultMultimediaId) &&
+                                string.Equals(deviceId, defaultMultimediaId, StringComparison.OrdinalIgnoreCase),
+                            isDefaultCommunications: !string.IsNullOrWhiteSpace(defaultCommsId) &&
+                                string.Equals(deviceId, defaultCommsId, StringComparison.OrdinalIgnoreCase),
                             _processResolver,
                             _policyConfigBridge,
                             activePids);
@@ -902,7 +1133,7 @@ public sealed class AudioEngine : IAudioEngine
                     {
                         if (ownsMmDevice)
                         {
-                            try { Marshal.ReleaseComObject(mmDevice); } catch { }
+                            ReleaseComObjectRaw(mmDevice);
                         }
                     }
                 }
@@ -910,11 +1141,33 @@ public sealed class AudioEngine : IAudioEngine
         }
         finally
         {
-            try { Marshal.ReleaseComObject(collection); } catch { }
+            ReleaseComObjectRaw(collection);
         }
 
-        // M02 / R3: Only prune missing devices when enumeration was complete.
-        // If incomplete, merge last known snapshots for unread tracked devices so UI rows never vanish.
+        // F7: Consume explicit device removal / inactive evidence even when enumeration was incomplete
+        foreach (var removedId in _confirmedRemovedDeviceIds.Keys.ToList())
+        {
+            if (!seenDeviceIds.Contains(removedId))
+            {
+                if (_trackedDevices.Remove(removedId, out var old))
+                {
+                    old.Dispose();
+                }
+                _confirmedRemovedDeviceIds.TryRemove(removedId, out _);
+            }
+        }
+
+        // Clear stale removal markers that existed before enumeration for devices observed Active now
+        foreach (var preId in preEnumRemovedIds)
+        {
+            if (seenDeviceIds.Contains(preId))
+            {
+                _confirmedRemovedDeviceIds.TryRemove(preId, out _);
+            }
+        }
+
+        // M02 / R3 / F7: Only prune unseen devices without explicit removal evidence when enumeration was complete.
+        // If incomplete, merge last known snapshots for unread tracked devices AND recompute default flags.
         if (completeEnumeration)
         {
             var removedIds = _trackedDevices.Keys.Where(id => !seenDeviceIds.Contains(id)).ToList();
@@ -930,14 +1183,22 @@ public sealed class AudioEngine : IAudioEngine
         }
         else
         {
-            ScheduleDebouncedRefresh(250);
+            ScheduleDebouncedRefresh(250, preserveEarlier: true);
             var previousState = Volatile.Read(ref _currentState);
             var capturedIds = new HashSet<string>(deviceSnapshots.Select(d => d.DeviceId), StringComparer.OrdinalIgnoreCase);
             foreach (var prevDevice in previousState.Devices)
             {
                 if (_trackedDevices.ContainsKey(prevDevice.DeviceId) && !capturedIds.Contains(prevDevice.DeviceId))
                 {
-                    deviceSnapshots.Add(prevDevice);
+                    // F7: Recompute default flags from this pass's confirmed default IDs to prevent dual defaults
+                    var carriedOver = prevDevice with
+                    {
+                        IsDefaultMultimedia = !string.IsNullOrWhiteSpace(defaultMultimediaId) &&
+                            string.Equals(prevDevice.DeviceId, defaultMultimediaId, StringComparison.OrdinalIgnoreCase),
+                        IsDefaultCommunications = !string.IsNullOrWhiteSpace(defaultCommsId) &&
+                            string.Equals(prevDevice.DeviceId, defaultCommsId, StringComparison.OrdinalIgnoreCase)
+                    };
+                    deviceSnapshots.Add(carriedOver);
                     capturedIds.Add(prevDevice.DeviceId);
                 }
             }
@@ -1050,7 +1311,7 @@ public sealed class AudioEngine : IAudioEngine
         }
         finally
         {
-            Marshal.ReleaseComObject(device);
+            ReleaseComObjectRaw(device);
         }
     }
 
@@ -1107,7 +1368,7 @@ public sealed class AudioEngine : IAudioEngine
         PeaksUpdated?.Invoke(this, new AudioPeakSnapshot(devicePeaks, sessionPeaks));
     }
 
-    internal void ScheduleDebouncedRefresh(int delayMs = DebounceMs)
+    internal void ScheduleDebouncedRefresh(int delayMs = DebounceMs, bool preserveEarlier = false)
     {
         if (_disposed)
         {
@@ -1121,8 +1382,20 @@ public sealed class AudioEngine : IAudioEngine
                 return;
             }
 
+            long now = Environment.TickCount64;
+            long targetDue = now + delayMs;
+            if (preserveEarlier && _debounceDueTick > now && _debounceDueTick <= targetDue)
+            {
+                return;
+            }
+
             _debounceTimer ??= new Timer(_ =>
             {
+                lock (_timerLock)
+                {
+                    _debounceDueTick = 0;
+                }
+
                 if (!_disposed && Interlocked.Exchange(ref _refreshQueued, 1) == 0)
                 {
                     if (!_workQueue.Writer.TryWrite(new WorkItem(RebuildAllDevicesAndPublish, () => Interlocked.Exchange(ref _refreshQueued, 0))))
@@ -1132,6 +1405,7 @@ public sealed class AudioEngine : IAudioEngine
                 }
             }, null, Timeout.Infinite, Timeout.Infinite);
 
+            _debounceDueTick = targetDue;
             _debounceTimer.Change(delayMs, Timeout.Infinite);
         }
     }
@@ -1162,11 +1436,16 @@ public sealed class AudioEngine : IAudioEngine
         ScheduleReconnect();
     }
 
+    private static int ComputeReconnectDelayMs(int attempt)
+    {
+        int shift = Math.Clamp(attempt - 1, 0, 10);
+        long delay = (long)BaseReconnectDelayMs << shift;
+        return (int)Math.Min(MaxReconnectDelayMs, delay);
+    }
+
     private void ScheduleReconnect()
     {
-        int attempt = Interlocked.Increment(ref _reconnectAttempt);
-        int delayMs = Math.Min(3000, 400 * attempt);
-
+        int delayMs;
         lock (_timerLock)
         {
             if (_disposed)
@@ -1174,29 +1453,67 @@ public sealed class AudioEngine : IAudioEngine
                 return;
             }
 
+            int attempt = Interlocked.Increment(ref _reconnectAttempt);
+            delayMs = ComputeReconnectDelayMs(attempt);
+
             _reconnectTimer ??= new Timer(_ =>
             {
                 if (!_disposed)
                 {
                     _workQueue.Writer.TryWrite(new WorkItem(
-                        Execute: () =>
-                        {
-                            try
-                            {
-                                InitializeComEngine();
-                                RebuildAllDevicesAndPublish();
-                            }
-                            catch (Exception ex)
-                            {
-                                PublishErrorState($"正在重连音频服务... ({ex.Message})");
-                                ScheduleReconnect();
-                            }
-                        },
+                        Execute: ExecuteReconnectOrNotificationRetry,
                         Cancel: null));
                 }
             }, null, Timeout.Infinite, Timeout.Infinite);
 
             _reconnectTimer.Change(delayMs, Timeout.Infinite);
+        }
+
+        _onReconnectScheduled?.Invoke(delayMs);
+    }
+
+    private void ExecuteReconnectOrNotificationRetry()
+    {
+        // F5: Prefer lightweight notification re-registration on existing _enumerator without tearing down devices/sessions
+        if (_enumerator != null && _notificationClient == null)
+        {
+            if (TryRegisterEndpointNotifications(out int regHr))
+            {
+                Interlocked.Exchange(ref _reconnectAttempt, 0);
+                RebuildAllDevicesAndPublish();
+                return;
+            }
+
+            if (IsFatalAudioError(regHr))
+            {
+                TriggerRecovery($"全局音频通知注册中断 (0x{regHr:X8})");
+            }
+            else
+            {
+                ScheduleReconnect();
+            }
+
+            return;
+        }
+
+        if (_enumerator != null)
+        {
+            Interlocked.Exchange(ref _reconnectAttempt, 0);
+            return;
+        }
+
+        try
+        {
+            InitializeComEngine();
+            if (_enumerator != null)
+            {
+                RebuildAllDevicesAndPublish();
+            }
+        }
+        catch (Exception ex)
+        {
+            PublishErrorState($"正在重连音频服务... ({ex.Message})");
+            ScheduleReconnect();
         }
     }
 
@@ -1274,6 +1591,20 @@ public sealed class AudioEngine : IAudioEngine
             0x800706BE;   // RPC_S_CALL_FAILED
     }
 
+    internal static bool IsDefiniteSessionTerminationError(int hr)
+    {
+        return unchecked((uint)hr) is
+            0x88890004 or // AUDCLNT_E_DEVICE_INVALIDATED
+            0x88890017 or // AUDCLNT_E_SERVICE_NOT_RUNNING
+            0x88890026 or // AUDCLNT_E_RESOURCES_INVALIDATED
+            0x80070006 or // E_HANDLE
+            0x80010108 or // RPC_E_DISCONNECTED
+            0x800706BA or // RPC_S_SERVER_UNAVAILABLE
+            0x800706BE or // RPC_S_CALL_FAILED
+            0x800401FD or // CO_E_OBJNOTCONNECTED
+            0x80070490;   // HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+    }
+
     private static void ReleaseComObject<T>(ref T? obj) where T : class
     {
         if (obj != null)
@@ -1303,18 +1634,41 @@ public sealed class AudioEngine : IAudioEngine
         }
     }
 
-    public async ValueTask DisposeAsync()
+    private void ReleaseShutdownCtsRef()
     {
-        if (_disposed)
+        if (Interlocked.Decrement(ref _shutdownCtsRefCount) == 0)
         {
-            return;
+            _shutdownCts.Dispose();
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Task disposeTask;
+        lock (_lifecycleLock)
+        {
+            if (_disposeTask != null)
+            {
+                disposeTask = _disposeTask;
+            }
+            else
+            {
+                _disposed = true;
+                _peakMeteringEnabled = false;
+                bool workerWasStarted = _workerStarted;
+                _disposeTask = DisposeCoreAsync(workerWasStarted);
+                disposeTask = _disposeTask;
+            }
         }
 
-        _disposed = true;
-        _peakMeteringEnabled = false;
+        return new ValueTask(disposeTask);
+    }
 
+    private async Task DisposeCoreAsync(bool workerWasStarted)
+    {
         lock (_timerLock)
         {
+            _debounceDueTick = 0;
             _debounceTimer?.Dispose();
             _peakTimer?.Dispose();
             _reconnectTimer?.Dispose();
@@ -1324,26 +1678,29 @@ public sealed class AudioEngine : IAudioEngine
         }
 
         _workQueue.Writer.TryComplete();
-        _shutdownCts.Cancel();
+        try
+        {
+            _shutdownCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Defensive guard; ref-counted ownership ensures CTS stays alive until ReleaseShutdownCtsRef
+        }
 
-        bool workerExited = true;
-        if (_workerThread == null)
+        if (!workerWasStarted)
         {
             // R6: Commands enqueued before StartAsync must still be settled on DisposeAsync
             DrainAndCancelWorkQueue();
             _workerExitedTcs.TrySetResult();
         }
-        else if (_workerThread.IsAlive)
+        else
         {
-            var completed = await Task.WhenAny(_workerExitedTcs.Task, Task.Delay(TimeSpan.FromSeconds(2.5))).ConfigureAwait(false);
-            workerExited = completed == _workerExitedTcs.Task;
+            await Task.WhenAny(_workerExitedTcs.Task, Task.Delay(TimeSpan.FromSeconds(2.5))).ConfigureAwait(false);
         }
 
-        // Only dispose CTS if worker has exited; otherwise a slow COM call may still read IsCancellationRequested
-        if (workerExited)
-        {
-            _shutdownCts.Dispose();
-        }
+        // F10: Ref-counted unique owner disposal — disposes now if worker exited (or never started),
+        // otherwise WorkerLoop's finally block becomes the unique owner and disposes upon exit.
+        ReleaseShutdownCtsRef();
     }
 
     // -------------------------------------------------------------------------
@@ -1354,18 +1711,29 @@ public sealed class AudioEngine : IAudioEngine
     {
         public int OnDeviceStateChanged(string pwstrDeviceId, DeviceState dwNewState)
         {
+            if (dwNewState == DeviceState.Active)
+            {
+                engine.ClearDeviceRemovedMarker(pwstrDeviceId);
+            }
+            else
+            {
+                engine.MarkDeviceRemovedOrInactive(pwstrDeviceId);
+            }
+
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
 
         public int OnDeviceAdded(string pwstrDeviceId)
         {
+            engine.ClearDeviceRemovedMarker(pwstrDeviceId);
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
 
         public int OnDeviceRemoved(string pwstrDeviceId)
         {
+            engine.MarkDeviceRemovedOrInactive(pwstrDeviceId);
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
@@ -1484,8 +1852,15 @@ public sealed class AudioEngine : IAudioEngine
         public ISimpleAudioVolume? SimpleVolume { get; }
         public IAudioMeterInformation? MeterInfo { get; }
         public bool IsNotificationCreated { get; }
+        public bool NeedsStatePolling { get; }
         public volatile bool IsDisconnected;
-        public long ProcessCreationTimeUtcTicks { get; set; }
+        public int ConsecutiveStateReadFailures { get; set; }
+        public bool IsMultiProcessSession { get; set; }
+
+        private long _pinnedProcessCreationTimeUtcTicks;
+        public long ProcessCreationTimeUtcTicks => _pinnedProcessCreationTimeUtcTicks;
+        public bool IsProcessIdentityCompromised { get; private set; }
+
         private SessionEventsCallback? _events;
 
         public TrackedSession(IAudioSessionControl2 control, AudioEngine engine, bool isNotificationCreated = false)
@@ -1500,11 +1875,32 @@ public sealed class AudioEngine : IAudioEngine
                 if (control.RegisterAudioSessionNotification(_events) != 0)
                 {
                     _events = null;
+                    NeedsStatePolling = true;
                 }
             }
             catch
             {
                 _events = null;
+                NeedsStatePolling = true;
+            }
+        }
+
+        public void RecordObservedProcessCreationTime(long creationTimeTicks)
+        {
+            if (creationTimeTicks == 0)
+            {
+                return;
+            }
+
+            if (_pinnedProcessCreationTimeUtcTicks == 0)
+            {
+                // F3: Pin the first reliably observed non-zero creation time
+                _pinnedProcessCreationTimeUtcTicks = creationTimeTicks;
+            }
+            else if (_pinnedProcessCreationTimeUtcTicks != creationTimeTicks)
+            {
+                // F3: Subsequent refresh saw a different process creation time -> identity compromised
+                IsProcessIdentityCompromised = true;
             }
         }
 
@@ -1538,28 +1934,21 @@ public sealed class AudioEngine : IAudioEngine
         public Dictionary<string, TrackedSession> Sessions { get; } = new(StringComparer.Ordinal);
 
         private readonly AudioEngine _engine;
+        private readonly Dictionary<string, AudioSessionSnapshot> _lastKnownRawSessions = new(StringComparer.Ordinal);
         private EndpointVolumeCallback? _volumeCallback;
         private SessionManagerNotification? _sessionNotification;
         private bool _volumeCallbackRegistered;
         private bool _sessionNotificationRegistered;
-        private bool _runtimeFaulted;
-        private List<AudioSessionSnapshot> _lastKnownSessions = new();
-
-        public bool IsRuntimeFaulted => _runtimeFaulted;
+        private bool _endpointVolumeFaulted;
+        private bool _sessionManagerFaulted;
 
         public bool IsHealthy =>
-            !_runtimeFaulted &&
+            !_endpointVolumeFaulted &&
+            !_sessionManagerFaulted &&
             EndpointVolume != null &&
             _volumeCallbackRegistered &&
             SessionManager != null &&
             _sessionNotificationRegistered;
-
-        public int HealthScore =>
-            (EndpointVolume != null ? 2 : 0) +
-            (_volumeCallbackRegistered ? 1 : 0) +
-            (SessionManager != null ? 2 : 0) +
-            (_sessionNotificationRegistered ? 1 : 0) +
-            (MeterInfo != null ? 1 : 0);
 
         private TrackedDevice(string deviceId, long generation, IMMDevice device, AudioEngine engine)
         {
@@ -1629,11 +2018,261 @@ public sealed class AudioEngine : IAudioEngine
             }
         }
 
+        private bool TryActivateInterface(Guid iid, IMMDevice? freshDevice, out object? obj)
+        {
+            obj = null;
+            try
+            {
+                if (Device.Activate(ref iid, ClsCtx.All, IntPtr.Zero, out obj) == 0 && obj != null)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                obj = null;
+            }
+
+            if (freshDevice != null && !ReferenceEquals(freshDevice, Device))
+            {
+                try
+                {
+                    if (freshDevice.Activate(ref iid, ClsCtx.All, IntPtr.Zero, out obj) == 0 && obj != null)
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    obj = null;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// F4: Repair faulted or missing interfaces in-place without destroying healthy Sessions or SessionManager.
+        /// </summary>
+        public void TryRepairFaultedInterfaces(IMMDevice? freshDevice = null)
+        {
+            // 1. Repair IAudioEndpointVolume in-place; probe GetMasterVolumeLevelScalar/GetMute before swapping
+            if (_endpointVolumeFaulted || EndpointVolume == null || !_volumeCallbackRegistered)
+            {
+                bool callbackOnlyRepaired = false;
+                if (!_endpointVolumeFaulted && EndpointVolume != null && !_volumeCallbackRegistered)
+                {
+                    var cb = new EndpointVolumeCallback(_engine);
+                    try
+                    {
+                        if (EndpointVolume.RegisterControlChangeNotify(cb) == 0)
+                        {
+                            _volumeCallback = cb;
+                            _volumeCallbackRegistered = true;
+                            callbackOnlyRepaired = true;
+                        }
+                    }
+                    catch
+                    {
+                        // Fall through to full EndpointVolume re-activation
+                    }
+                }
+
+                if (!callbackOnlyRepaired)
+                {
+                    if (TryActivateInterface(CoreAudioGuids.IidIAudioEndpointVolume, freshDevice, out var volObj))
+                    {
+                        if (volObj is IAudioEndpointVolume newVol)
+                        {
+                            int probeVolHr;
+                            int probeMuteHr;
+                            try
+                            {
+                                probeVolHr = newVol.GetMasterVolumeLevelScalar(out _);
+                                probeMuteHr = newVol.GetMute(out _);
+                            }
+                            catch (COMException comEx)
+                            {
+                                probeVolHr = comEx.HResult;
+                                probeMuteHr = comEx.HResult;
+                            }
+                            catch
+                            {
+                                probeVolHr = EFail;
+                                probeMuteHr = EFail;
+                            }
+
+                            bool fullyRecovered = probeVolHr == 0 && probeMuteHr == 0;
+                            bool partiallyUseful = EndpointVolume == null && (probeVolHr == 0 || probeMuteHr == 0);
+                            if (fullyRecovered || partiallyUseful)
+                            {
+                                var newCb = new EndpointVolumeCallback(_engine);
+                                bool newCbRegistered = false;
+                                try
+                                {
+                                    if (newVol.RegisterControlChangeNotify(newCb) == 0)
+                                    {
+                                        newCbRegistered = true;
+                                    }
+                                    else
+                                    {
+                                        newCb = null;
+                                    }
+                                }
+                                catch
+                                {
+                                    newCb = null;
+                                }
+
+                                var oldVol = EndpointVolume;
+                                var oldCb = _volumeCallback;
+                                if (oldVol != null && oldCb != null)
+                                {
+                                    try { oldVol.UnregisterControlChangeNotify(oldCb); } catch { }
+                                }
+                                if (oldVol != null && !ReferenceEquals(oldVol, newVol))
+                                {
+                                    ReleaseComObjectRaw(oldVol);
+                                }
+
+                                EndpointVolume = newVol;
+                                _volumeCallback = newCb;
+                                _volumeCallbackRegistered = newCbRegistered;
+                                _endpointVolumeFaulted = !fullyRecovered;
+                            }
+                            else if (!ReferenceEquals(newVol, EndpointVolume))
+                            {
+                                ReleaseComObjectRaw(newVol);
+                            }
+                        }
+                        else if (volObj != null && !ReferenceEquals(volObj, EndpointVolume))
+                        {
+                            ReleaseComObjectRaw(volObj);
+                        }
+                    }
+                }
+            }
+
+            // 2. Repair IAudioMeterInformation in-place if missing
+            if (MeterInfo == null &&
+                TryActivateInterface(CoreAudioGuids.IidIAudioMeterInformation, freshDevice, out var meterObj))
+            {
+                if (meterObj is IAudioMeterInformation meter)
+                {
+                    MeterInfo = meter;
+                }
+                else
+                {
+                    ReleaseComObjectRaw(meterObj);
+                }
+            }
+
+            // 3. Only repair IAudioSessionManager2 if SessionManager itself is faulted/missing/unregistered;
+            // never destroy existing Sessions dictionary!
+            if (_sessionManagerFaulted || SessionManager == null || !_sessionNotificationRegistered)
+            {
+                bool notifOnlyRepaired = false;
+                if (!_sessionManagerFaulted && SessionManager != null && !_sessionNotificationRegistered)
+                {
+                    var notif = new SessionManagerNotification(_engine, DeviceId, Generation);
+                    try
+                    {
+                        if (SessionManager.RegisterSessionNotification(notif) == 0)
+                        {
+                            _sessionNotification = notif;
+                            _sessionNotificationRegistered = true;
+                            notifOnlyRepaired = true;
+                        }
+                    }
+                    catch
+                    {
+                        // Fall through to SessionManager re-activation
+                    }
+                }
+
+                if (!notifOnlyRepaired &&
+                    TryActivateInterface(CoreAudioGuids.IidIAudioSessionManager2, freshDevice, out var smObj))
+                {
+                    if (smObj is IAudioSessionManager2 newSm)
+                    {
+                        int probeHr;
+                        IAudioSessionEnumerator? probeEnum = null;
+                        try
+                        {
+                            probeHr = newSm.GetSessionEnumerator(out probeEnum);
+                        }
+                        catch (COMException comEx)
+                        {
+                            probeHr = comEx.HResult;
+                        }
+                        catch
+                        {
+                            probeHr = EFail;
+                        }
+
+                        if (probeHr == 0 && probeEnum != null)
+                        {
+                            ReleaseComObjectRaw(probeEnum);
+
+                            var newNotif = new SessionManagerNotification(_engine, DeviceId, Generation);
+                            bool newNotifRegistered = false;
+                            try
+                            {
+                                if (newSm.RegisterSessionNotification(newNotif) == 0)
+                                {
+                                    newNotifRegistered = true;
+                                }
+                                else
+                                {
+                                    newNotif = null;
+                                }
+                            }
+                            catch
+                            {
+                                newNotif = null;
+                            }
+
+                            var oldSm = SessionManager;
+                            var oldNotif = _sessionNotification;
+                            if (oldSm != null && oldNotif != null)
+                            {
+                                try { oldSm.UnregisterSessionNotification(oldNotif); } catch { }
+                            }
+                            if (oldSm != null && !ReferenceEquals(oldSm, newSm))
+                            {
+                                ReleaseComObjectRaw(oldSm);
+                            }
+
+                            SessionManager = newSm;
+                            _sessionNotification = newNotif;
+                            _sessionNotificationRegistered = newNotifRegistered;
+                            _sessionManagerFaulted = false;
+                        }
+                        else
+                        {
+                            if (probeEnum != null)
+                            {
+                                ReleaseComObjectRaw(probeEnum);
+                            }
+                            if (!ReferenceEquals(newSm, SessionManager))
+                            {
+                                ReleaseComObjectRaw(newSm);
+                            }
+                        }
+                    }
+                    else if (smObj != null && !ReferenceEquals(smObj, SessionManager))
+                    {
+                        ReleaseComObjectRaw(smObj);
+                    }
+                }
+            }
+        }
+
         public AudioDeviceSnapshot? BuildSnapshot(
             bool isDefaultMultimedia,
             bool isDefaultCommunications,
             ProcessInfoResolver processResolver,
-            AudioPolicyConfigBridge? policyBridge,
+            IAudioPolicyConfigBridge? policyBridge,
             HashSet<int> activePids)
         {
             string friendlyName = DeviceId;
@@ -1656,24 +2295,37 @@ public sealed class AudioEngine : IAudioEngine
                 }
             }
 
+            // F8: Track volume and mute availability independently
             float volume = 0f;
             bool isMuted = false;
             bool volumeAvailable = false;
+            bool muteAvailable = false;
             if (EndpointVolume != null)
             {
                 int volHr = EndpointVolume.GetMasterVolumeLevelScalar(out float readVol);
                 int muteHr = EndpointVolume.GetMute(out bool readMute);
-                if (volHr == 0 && muteHr == 0)
+                if (volHr == 0)
                 {
                     volume = Math.Clamp(readVol, 0f, 1f);
-                    isMuted = readMute;
                     volumeAvailable = true;
+                }
+
+                if (muteHr == 0)
+                {
+                    isMuted = readMute;
+                    muteAvailable = true;
+                }
+
+                if (volHr == 0 && muteHr == 0)
+                {
+                    _endpointVolumeFaulted = false;
                 }
                 else
                 {
-                    // R5: Mark runtime fault so next refresh can rebuild the endpoint interfaces
-                    _runtimeFaulted = true;
-                    _engine.ScheduleDebouncedRefresh(300);
+                    // F4: Only mark endpoint volume faulted so next refresh repairs EndpointVolume in-place
+                    // without destroying healthy Sessions
+                    _endpointVolumeFaulted = true;
+                    _engine.ScheduleDebouncedRefresh(300, preserveEarlier: true);
                 }
             }
 
@@ -1691,17 +2343,20 @@ public sealed class AudioEngine : IAudioEngine
                 IsDefaultCommunications: isDefaultCommunications,
                 IsActive: true,
                 Sessions: sessionSnapshots,
-                IsVolumeAvailable: volumeAvailable);
+                IsVolumeAvailable: volumeAvailable,
+                IsMuteAvailable: muteAvailable);
         }
 
         private List<AudioSessionSnapshot> RefreshSessions(
             ProcessInfoResolver processResolver,
-            AudioPolicyConfigBridge? policyBridge,
+            IAudioPolicyConfigBridge? policyBridge,
             HashSet<int> activePids)
         {
-            var rawSnapshots = new List<AudioSessionSnapshot>();
+            var currentPassRawSnapshots = new Dictionary<string, AudioSessionSnapshot>(StringComparer.Ordinal);
             var seenInstanceIds = new HashSet<string>(StringComparer.Ordinal);
+            var confirmedTerminatedIds = new HashSet<string>(StringComparer.Ordinal);
             bool completeEnumeration = false;
+            int? transientRetryDelayMs = null;
 
             if (SessionManager != null)
             {
@@ -1712,6 +2367,7 @@ public sealed class AudioEngine : IAudioEngine
                     {
                         if (enumerator.GetCount(out int count) == 0)
                         {
+                            _sessionManagerFaulted = false;
                             completeEnumeration = true;
                             for (int i = 0; i < count; i++)
                             {
@@ -1721,43 +2377,80 @@ public sealed class AudioEngine : IAudioEngine
                                     continue;
                                 }
 
+                                // F1: Non-IAudioSessionControl2 also marks enumeration incomplete so we don't drop rows
                                 if (rawSession is not IAudioSessionControl2 control2)
                                 {
+                                    completeEnumeration = false;
                                     ReleaseComObjectRaw(rawSession);
                                     continue;
                                 }
 
                                 bool ownsControl = true;
+                                string? currentInstanceId = null;
                                 try
                                 {
                                     int stateHr = control2.GetState(out var state);
+                                    int instHr = control2.GetSessionInstanceIdentifier(out string instanceId);
+                                    bool hasId = instHr == 0 && !string.IsNullOrWhiteSpace(instanceId);
+                                    if (hasId)
+                                    {
+                                        currentInstanceId = instanceId;
+                                    }
+
                                     if (stateHr != 0)
                                     {
-                                        // R3: Read failure is NOT Expired; mark incomplete so healthy trackers aren't pruned
-                                        completeEnumeration = false;
+                                        if (IsDefiniteSessionTerminationError(stateHr))
+                                        {
+                                            if (hasId)
+                                            {
+                                                confirmedTerminatedIds.Add(instanceId);
+                                            }
+                                            else
+                                            {
+                                                completeEnumeration = false;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            // Transient read failure is NOT Expired; keep last known raw snapshot
+                                            completeEnumeration = false;
+                                        }
                                         continue;
                                     }
 
                                     if (state == AudioSessionState.Expired)
                                     {
+                                        if (hasId)
+                                        {
+                                            confirmedTerminatedIds.Add(instanceId);
+                                        }
                                         continue;
                                     }
 
-                                    int instHr = control2.GetSessionInstanceIdentifier(out string instanceId);
-                                    if (instHr != 0 || string.IsNullOrWhiteSpace(instanceId))
+                                    if (!hasId)
                                     {
                                         completeEnumeration = false;
                                         continue;
                                     }
 
-                                    seenInstanceIds.Add(instanceId);
+                                    if (Sessions.TryGetValue(instanceId, out var trackedSession))
+                                    {
+                                        if (trackedSession.IsDisconnected)
+                                        {
+                                            confirmedTerminatedIds.Add(instanceId);
+                                            continue;
+                                        }
 
-                                    if (!Sessions.TryGetValue(instanceId, out var trackedSession))
+                                        trackedSession.ConsecutiveStateReadFailures = 0;
+                                    }
+                                    else
                                     {
                                         trackedSession = new TrackedSession(control2, _engine);
                                         ownsControl = false;
                                         Sessions[instanceId] = trackedSession;
                                     }
+
+                                    seenInstanceIds.Add(instanceId);
 
                                     var snap = BuildSingleSessionSnapshot(
                                         instanceId,
@@ -1768,7 +2461,23 @@ public sealed class AudioEngine : IAudioEngine
                                         activePids);
                                     if (snap != null)
                                     {
-                                        rawSnapshots.Add(snap);
+                                        currentPassRawSnapshots[instanceId] = snap;
+                                        _lastKnownRawSessions[instanceId] = snap;
+                                    }
+                                    else
+                                    {
+                                        completeEnumeration = false;
+                                    }
+                                }
+                                catch (COMException comEx) when (IsDefiniteSessionTerminationError(comEx.HResult))
+                                {
+                                    if (!string.IsNullOrWhiteSpace(currentInstanceId))
+                                    {
+                                        confirmedTerminatedIds.Add(currentInstanceId);
+                                    }
+                                    else
+                                    {
+                                        completeEnumeration = false;
                                     }
                                 }
                                 catch
@@ -1792,49 +2501,151 @@ public sealed class AudioEngine : IAudioEngine
                 }
                 else
                 {
-                    _runtimeFaulted = true;
-                    _engine.ScheduleDebouncedRefresh(300);
+                    _sessionManagerFaulted = true;
+                    _engine.ScheduleDebouncedRefresh(300, preserveEarlier: true);
                 }
             }
 
-            // R2 / H05: Keep notification-created sessions alive for as long as their COM control reports
-            // non-Expired and non-Disconnected (no arbitrary 600ms cutoff).
+            // F1 & F2: Inspect tracked sessions not seen in this pass's enumeration
             var keepNotificationSessions = new HashSet<string>(StringComparer.Ordinal);
             foreach (var (instId, trackedSession) in Sessions)
             {
-                if (seenInstanceIds.Contains(instId))
+                if (seenInstanceIds.Contains(instId) || confirmedTerminatedIds.Contains(instId))
                 {
                     continue;
                 }
 
-                if (trackedSession.IsNotificationCreated && !trackedSession.IsDisconnected)
+                if (trackedSession.IsDisconnected)
                 {
+                    // F2: Confirmed disconnected -> immediately schedule independent cleanup even if incomplete
+                    confirmedTerminatedIds.Add(instId);
+                    continue;
+                }
+
+                if (trackedSession.IsNotificationCreated)
+                {
+                    // F2: Probe notification-created session individually
                     try
                     {
-                        if (trackedSession.Control.GetState(out var state) == 0 && state != AudioSessionState.Expired)
+                        int stateHr = trackedSession.Control.GetState(out var state);
+                        if (stateHr == 0)
                         {
-                            keepNotificationSessions.Add(instId);
-                            var snap = BuildSingleSessionSnapshot(
-                                instId,
-                                trackedSession,
-                                state,
-                                processResolver,
-                                policyBridge,
-                                activePids);
-                            if (snap != null)
+                            if (state == AudioSessionState.Expired)
                             {
-                                rawSnapshots.Add(snap);
+                                confirmedTerminatedIds.Add(instId);
+                            }
+                            else
+                            {
+                                trackedSession.ConsecutiveStateReadFailures = 0;
+                                keepNotificationSessions.Add(instId);
+                                var snap = BuildSingleSessionSnapshot(
+                                    instId,
+                                    trackedSession,
+                                    state,
+                                    processResolver,
+                                    policyBridge,
+                                    activePids);
+                                if (snap != null)
+                                {
+                                    currentPassRawSnapshots[instId] = snap;
+                                    _lastKnownRawSessions[instId] = snap;
+                                }
+                                else if (_lastKnownRawSessions.TryGetValue(instId, out var prevSnap))
+                                {
+                                    currentPassRawSnapshots[instId] = prevSnap;
+                                    transientRetryDelayMs = MinDelay(transientRetryDelayMs, 250);
+                                }
                             }
                         }
+                        else if (IsDefiniteSessionTerminationError(stateHr))
+                        {
+                            confirmedTerminatedIds.Add(instId);
+                        }
+                        else
+                        {
+                            HandleTransientNotificationStateFailure(
+                                instId,
+                                trackedSession,
+                                keepNotificationSessions,
+                                confirmedTerminatedIds,
+                                currentPassRawSnapshots,
+                                activePids,
+                                ref transientRetryDelayMs);
+                        }
+                    }
+                    catch (COMException comEx) when (IsDefiniteSessionTerminationError(comEx.HResult))
+                    {
+                        confirmedTerminatedIds.Add(instId);
                     }
                     catch
                     {
-                        // Control is dead; allow stale cleanup to dispose it
+                        HandleTransientNotificationStateFailure(
+                            instId,
+                            trackedSession,
+                            keepNotificationSessions,
+                            confirmedTerminatedIds,
+                            currentPassRawSnapshots,
+                            activePids,
+                            ref transientRetryDelayMs);
+                    }
+                }
+                else if (!completeEnumeration)
+                {
+                    // F1: For unread regular sessions during incomplete enumeration, check for confirmed termination;
+                    // otherwise preserve last known raw snapshot so no group loses members.
+                    try
+                    {
+                        int stateHr = trackedSession.Control.GetState(out var state);
+                        if (stateHr == 0 && state == AudioSessionState.Expired)
+                        {
+                            confirmedTerminatedIds.Add(instId);
+                        }
+                        else if (stateHr != 0 && IsDefiniteSessionTerminationError(stateHr))
+                        {
+                            confirmedTerminatedIds.Add(instId);
+                        }
+                        else if (_lastKnownRawSessions.TryGetValue(instId, out var prevSnap))
+                        {
+                            var mergedSnap = stateHr == 0
+                                ? prevSnap with { State = (AudioSessionVisualState)state }
+                                : prevSnap;
+                            currentPassRawSnapshots[instId] = mergedSnap;
+                            if (mergedSnap.ProcessId > 0)
+                            {
+                                activePids.Add(mergedSnap.ProcessId);
+                            }
+                        }
+                    }
+                    catch (COMException comEx) when (IsDefiniteSessionTerminationError(comEx.HResult))
+                    {
+                        confirmedTerminatedIds.Add(instId);
+                    }
+                    catch
+                    {
+                        if (_lastKnownRawSessions.TryGetValue(instId, out var prevSnap))
+                        {
+                            currentPassRawSnapshots[instId] = prevSnap;
+                            if (prevSnap.ProcessId > 0)
+                            {
+                                activePids.Add(prevSnap.ProcessId);
+                            }
+                        }
                     }
                 }
             }
 
-            // R3 / M02: Only prune missing sessions when enumeration completed cleanly
+            // F1 & F2: Always immediately clean up confirmed terminated sessions (even if completeEnumeration == false)
+            foreach (var terminatedId in confirmedTerminatedIds)
+            {
+                _lastKnownRawSessions.Remove(terminatedId);
+                currentPassRawSnapshots.Remove(terminatedId);
+                if (Sessions.Remove(terminatedId, out var deadSession))
+                {
+                    deadSession.Dispose();
+                }
+            }
+
+            // Prune missing sessions when enumeration completed cleanly; otherwise merge remaining raw snapshots
             if (completeEnumeration)
             {
                 var staleIds = Sessions.Keys
@@ -1842,34 +2653,94 @@ public sealed class AudioEngine : IAudioEngine
                     .ToList();
                 foreach (var staleId in staleIds)
                 {
+                    _lastKnownRawSessions.Remove(staleId);
                     if (Sessions.Remove(staleId, out var old))
                     {
                         old.Dispose();
                     }
                 }
 
-                var grouped = SessionGroupingHelper.GroupAndSort(rawSnapshots);
-                _lastKnownSessions = grouped;
-                return grouped;
+                var orphanRawIds = _lastKnownRawSessions.Keys
+                    .Where(id => !Sessions.ContainsKey(id))
+                    .ToList();
+                foreach (var orphanId in orphanRawIds)
+                {
+                    _lastKnownRawSessions.Remove(orphanId);
+                }
             }
-
-            // Incomplete enumeration: if nothing could be read, preserve last known session list
-            if (rawSnapshots.Count == 0 && _lastKnownSessions.Count > 0)
+            else
             {
-                return _lastKnownSessions;
+                // F1: Preserve unread raw snapshots from _lastKnownRawSessions for merging before GroupAndSort
+                foreach (var (instId, prevSnap) in _lastKnownRawSessions)
+                {
+                    if (!currentPassRawSnapshots.ContainsKey(instId) &&
+                        !confirmedTerminatedIds.Contains(instId) &&
+                        Sessions.ContainsKey(instId))
+                    {
+                        currentPassRawSnapshots[instId] = prevSnap;
+                        if (prevSnap.ProcessId > 0)
+                        {
+                            activePids.Add(prevSnap.ProcessId);
+                        }
+                    }
+                }
+
+                transientRetryDelayMs = MinDelay(transientRetryDelayMs, 250);
             }
 
-            var partialGrouped = SessionGroupingHelper.GroupAndSort(rawSnapshots);
-            _lastKnownSessions = partialGrouped;
-            return partialGrouped;
+            if (transientRetryDelayMs.HasValue)
+            {
+                _engine.ScheduleDebouncedRefresh(transientRetryDelayMs.Value, preserveEarlier: true);
+            }
+
+            // F2: If any active session failed RegisterAudioSessionNotification, schedule low-frequency GetState poll
+            if (Sessions.Values.Any(s => s.NeedsStatePolling))
+            {
+                _engine.ScheduleDebouncedRefresh(UnregisteredSessionPollMs, preserveEarlier: true);
+            }
+
+            return SessionGroupingHelper.GroupAndSort(currentPassRawSnapshots.Values);
         }
+
+        private void HandleTransientNotificationStateFailure(
+            string instId,
+            TrackedSession trackedSession,
+            HashSet<string> keepNotificationSessions,
+            HashSet<string> confirmedTerminatedIds,
+            Dictionary<string, AudioSessionSnapshot> currentPassRawSnapshots,
+            HashSet<int> activePids,
+            ref int? transientRetryDelayMs)
+        {
+            trackedSession.ConsecutiveStateReadFailures++;
+            if (trackedSession.ConsecutiveStateReadFailures >= MaxConsecutiveSessionStateFailures)
+            {
+                confirmedTerminatedIds.Add(instId);
+                return;
+            }
+
+            keepNotificationSessions.Add(instId);
+            if (_lastKnownRawSessions.TryGetValue(instId, out var prevSnap))
+            {
+                currentPassRawSnapshots[instId] = prevSnap;
+                if (prevSnap.ProcessId > 0)
+                {
+                    activePids.Add(prevSnap.ProcessId);
+                }
+            }
+
+            int backoffMs = Math.Min(2000, 250 * (1 << (trackedSession.ConsecutiveStateReadFailures - 1)));
+            transientRetryDelayMs = MinDelay(transientRetryDelayMs, backoffMs);
+        }
+
+        private static int MinDelay(int? current, int candidate) =>
+            current.HasValue ? Math.Min(current.Value, candidate) : candidate;
 
         private AudioSessionSnapshot? BuildSingleSessionSnapshot(
             string instanceId,
             TrackedSession trackedSession,
             AudioSessionState state,
             ProcessInfoResolver processResolver,
-            AudioPolicyConfigBridge? policyBridge,
+            IAudioPolicyConfigBridge? policyBridge,
             HashSet<int> activePids)
         {
             var ctrl = trackedSession.Control;
@@ -1880,8 +2751,10 @@ public sealed class AudioEngine : IAudioEngine
             ctrl.GetGroupingParam(out Guid groupingParam);
             bool isSystemSounds = ctrl.IsSystemSoundsSession() == 0;
 
-            // R9: AUDCLNT_S_NO_SINGLE_PROCESS (0x0889000D) is a positive success code with initial PID.
+            // R9 / F6: AUDCLNT_S_NO_SINGLE_PROCESS (0x0889000D) is a positive success code with initial PID.
             bool isMultiProcess = pidHr == AudclntSNoSingleProcess;
+            trackedSession.IsMultiProcessSession = isMultiProcess;
+
             int processId = pidHr >= 0 ? unchecked((int)pid) : 0;
             if (processId > 0)
             {
@@ -1889,23 +2762,28 @@ public sealed class AudioEngine : IAudioEngine
             }
 
             var procInfo = processResolver.Resolve(processId, rawDisplayName, isSystemSounds);
-            if (procInfo.CreationTimeUtcTicks != 0)
-            {
-                trackedSession.ProcessCreationTimeUtcTicks = procInfo.CreationTimeUtcTicks;
-            }
+            // F3: Pin first reliably observed creation time; never overwrite on later refresh
+            trackedSession.RecordObservedProcessCreationTime(procInfo.CreationTimeUtcTicks);
 
+            // F8: Track volume and mute availability independently
             float sVolume = 1f;
             bool sMuted = false;
             bool sVolAvailable = false;
+            bool sMuteAvailable = false;
             if (trackedSession.SimpleVolume != null)
             {
                 int volHr = trackedSession.SimpleVolume.GetMasterVolume(out float readVol);
                 int muteHr = trackedSession.SimpleVolume.GetMute(out bool readMute);
-                if (volHr == 0 && muteHr == 0)
+                if (volHr == 0)
                 {
                     sVolume = Math.Clamp(readVol, 0f, 1f);
-                    sMuted = readMute;
                     sVolAvailable = true;
+                }
+
+                if (muteHr == 0)
+                {
+                    sMuted = readMute;
+                    sMuteAvailable = true;
                 }
             }
 
@@ -1934,14 +2812,15 @@ public sealed class AudioEngine : IAudioEngine
                 PersistedDeviceId: persistedDeviceId,
                 GroupingParam: groupingParam,
                 GroupedInstanceIds: new[] { instanceId },
-                GroupedProcessIds: (processId > 0 && !isMultiProcess) ? new[] { processId } : Array.Empty<int>(),
+                GroupedProcessIds: (!isSystemSounds && !isMultiProcess && processId > 0) ? new[] { processId } : Array.Empty<int>(),
                 GroupKey: string.Empty,
                 RouteState: routeState,
                 HasMixedVolume: false,
                 HasMixedMute: false,
                 PackageFamilyName: procInfo.PackageFamilyName,
                 IsMultiProcessSession: isMultiProcess,
-                IsVolumeAvailable: sVolAvailable);
+                IsVolumeAvailable: sVolAvailable,
+                IsMuteAvailable: sMuteAvailable);
         }
 
         private static string? ReadStringProp(IPropertyStore store, PropertyKey key)
@@ -1964,6 +2843,7 @@ public sealed class AudioEngine : IAudioEngine
                 session.Dispose();
             }
             Sessions.Clear();
+            _lastKnownRawSessions.Clear();
 
             if (EndpointVolume != null && _volumeCallback != null)
             {

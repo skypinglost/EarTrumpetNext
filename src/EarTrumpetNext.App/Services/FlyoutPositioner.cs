@@ -11,11 +11,32 @@ public static class FlyoutPositioner
     private const int MdtEffectiveDpi = 0;
     private const double MarginDip = 12.0;
     private const double DefaultMaxHeightDip = 720.0;
+    private const double DefaultMinHeightDip = 140.0;
     private const double DefaultWidthDip = 372.0;
 
     private const uint SwpNoSize = 0x0001;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
+
+    internal static (double Width, double MaxHeight, double MinHeight, double MarginX, double MarginY) ComputeLayoutBounds(
+        double workWidthDip,
+        double workHeightDip)
+    {
+        double safeWorkWidth = double.IsFinite(workWidthDip) ? Math.Max(1.0, workWidthDip) : DefaultWidthDip;
+        double safeWorkHeight = double.IsFinite(workHeightDip) ? Math.Max(1.0, workHeightDip) : DefaultMaxHeightDip;
+
+        double marginX = Math.Min(MarginDip, Math.Max(0.0, safeWorkWidth * 0.05));
+        double marginY = Math.Min(MarginDip, Math.Max(0.0, safeWorkHeight * 0.05));
+
+        double availableWidth = Math.Max(1.0, safeWorkWidth - (marginX * 2.0));
+        double availableHeight = Math.Max(1.0, safeWorkHeight - (marginY * 2.0));
+
+        double width = Math.Min(safeWorkWidth, Math.Min(DefaultWidthDip, availableWidth));
+        double maxHeight = Math.Min(safeWorkHeight, Math.Min(DefaultMaxHeightDip, availableHeight));
+        double minHeight = Math.Min(DefaultMinHeightDip, maxHeight);
+
+        return (width, maxHeight, minHeight, marginX, marginY);
+    }
 
     public static IntPtr CaptureAnchorMonitor()
     {
@@ -54,37 +75,60 @@ public static class FlyoutPositioner
             scaleY = dpiY / 96.0;
         }
 
-        // Clamp both MaxWidth and MaxHeight to usable work area so tiny/high-DPI screens never overflow
-        double workWidthDip = Math.Max(160.0, (mi.RcWork.Right - mi.RcWork.Left) / scaleX);
-        double workHeightDip = Math.Max(160.0, (mi.RcWork.Bottom - mi.RcWork.Top) / scaleY);
-
-        double desiredWidth = Math.Min(DefaultWidthDip, Math.Max(200.0, workWidthDip - (MarginDip * 2.0)));
-        double desiredMaxHeight = Math.Min(DefaultMaxHeightDip, Math.Max(140.0, workHeightDip - (MarginDip * 2.0)));
+        // F13: Clamp Width, MinHeight, MaxHeight, and dynamic margins to usable work area so tiny/high-DPI screens never clip
+        double workWidthDip = Math.Max(1.0, (mi.RcWork.Right - mi.RcWork.Left) / scaleX);
+        double workHeightDip = Math.Max(1.0, (mi.RcWork.Bottom - mi.RcWork.Top) / scaleY);
+        var bounds = ComputeLayoutBounds(workWidthDip, workHeightDip);
 
         bool layoutChanged = false;
-        if (Math.Abs(window.Width - desiredWidth) > 1.0)
+        if (Math.Abs(window.Width - bounds.Width) > 1.0)
         {
-            window.Width = desiredWidth;
+            window.Width = bounds.Width;
             layoutChanged = true;
         }
-        if (Math.Abs(window.MaxHeight - desiredMaxHeight) > 1.0)
+
+        if (bounds.MinHeight < window.MinHeight)
         {
-            window.MaxHeight = desiredMaxHeight;
-            layoutChanged = true;
+            if (Math.Abs(window.MinHeight - bounds.MinHeight) > 1.0)
+            {
+                window.MinHeight = bounds.MinHeight;
+                layoutChanged = true;
+            }
+            if (Math.Abs(window.MaxHeight - bounds.MaxHeight) > 1.0)
+            {
+                window.MaxHeight = bounds.MaxHeight;
+                layoutChanged = true;
+            }
         }
+        else
+        {
+            if (Math.Abs(window.MaxHeight - bounds.MaxHeight) > 1.0)
+            {
+                window.MaxHeight = bounds.MaxHeight;
+                layoutChanged = true;
+            }
+            if (Math.Abs(window.MinHeight - bounds.MinHeight) > 1.0)
+            {
+                window.MinHeight = bounds.MinHeight;
+                layoutChanged = true;
+            }
+        }
+
         if (layoutChanged)
         {
             window.UpdateLayout();
         }
 
-        int marginPxX = (int)Math.Round(MarginDip * scaleX);
-        int marginPxY = (int)Math.Round(MarginDip * scaleY);
+        int marginPxX = (int)Math.Round(bounds.MarginX * scaleX);
+        int marginPxY = (int)Math.Round(bounds.MarginY * scaleY);
 
         double winWidthDip = window.ActualWidth > 0 ? window.ActualWidth : window.Width;
-        double winHeightDip = window.ActualHeight > 0 ? window.ActualHeight : Math.Min(window.MaxHeight, 480);
+        double winHeightDip = window.ActualHeight > 0 ? window.ActualHeight : Math.Min(bounds.MaxHeight, 480);
 
-        int winWidthPx = (int)Math.Round(Math.Min(winWidthDip, desiredWidth) * scaleX);
-        int winHeightPx = (int)Math.Round(Math.Min(winHeightDip, window.MaxHeight) * scaleY);
+        int workWidthPx = Math.Max(1, mi.RcWork.Right - mi.RcWork.Left);
+        int workHeightPx = Math.Max(1, mi.RcWork.Bottom - mi.RcWork.Top);
+        int winWidthPx = Math.Min(workWidthPx, (int)Math.Round(Math.Min(winWidthDip, bounds.Width) * scaleX));
+        int winHeightPx = Math.Min(workHeightPx, (int)Math.Round(Math.Min(winHeightDip, bounds.MaxHeight) * scaleY));
 
         int xPx = mi.RcWork.Right - winWidthPx - marginPxX;
         int yPx = mi.RcWork.Bottom - winHeightPx - marginPxY;
@@ -99,9 +143,20 @@ public static class FlyoutPositioner
         }
 
         int minX = mi.RcWork.Left + marginPxX;
-        int maxX = Math.Max(minX, mi.RcWork.Right - winWidthPx - marginPxX);
+        int maxX = mi.RcWork.Right - winWidthPx - marginPxX;
+        if (maxX < minX)
+        {
+            minX = mi.RcWork.Left;
+            maxX = Math.Max(minX, mi.RcWork.Right - winWidthPx);
+        }
+
         int minY = mi.RcWork.Top + marginPxY;
-        int maxY = Math.Max(minY, mi.RcWork.Bottom - winHeightPx - marginPxY);
+        int maxY = mi.RcWork.Bottom - winHeightPx - marginPxY;
+        if (maxY < minY)
+        {
+            minY = mi.RcWork.Top;
+            maxY = Math.Max(minY, mi.RcWork.Bottom - winHeightPx);
+        }
 
         xPx = Math.Clamp(xPx, minX, maxX);
         yPx = Math.Clamp(yPx, minY, maxY);

@@ -7,6 +7,8 @@ namespace EarTrumpetNext.App.ViewModels;
 
 public sealed class AudioDeviceViewModel : ObservableObject
 {
+    private readonly record struct PendingDeviceVolumePush(float Volume, long Sequence);
+
     private readonly IAudioEngine _engine;
     private readonly SettingsService _settings;
     private readonly AppIconCache _iconCache;
@@ -18,6 +20,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
     private double _volumePercent;
     private bool _isMuted;
     private bool _isVolumeAvailable = true;
+    private bool _isMuteAvailable = true;
     private double _peakLevel;
     private bool _isDefaultMultimedia;
     private bool _isDefaultCommunications;
@@ -25,7 +28,10 @@ public sealed class AudioDeviceViewModel : ObservableObject
     private bool _isHidden;
     private bool _suppressAudioPush;
     private bool _volumePushInFlight;
-    private float? _pendingVolumeToPush;
+    private PendingDeviceVolumePush? _pendingVolumeToPush;
+    private long _volumePushSequence;
+    private long _lastCompletedVolumePushSequence;
+    private double? _lastSnapshotVolumePercent;
 
     public string DeviceId { get; }
 
@@ -85,6 +91,20 @@ public sealed class AudioDeviceViewModel : ObservableObject
             if (SetProperty(ref _isVolumeAvailable, value))
             {
                 OnPropertyChanged(nameof(VolumeText));
+                OnPropertyChanged(nameof(SpeakerGlyph));
+            }
+        }
+    }
+
+    public bool IsMuteAvailable
+    {
+        get => _isMuteAvailable;
+        private set
+        {
+            if (SetProperty(ref _isMuteAvailable, value))
+            {
+                OnPropertyChanged(nameof(SpeakerGlyph));
+                ToggleMuteCommand?.RaiseCanExecuteChanged();
             }
         }
     }
@@ -104,7 +124,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 if (!_suppressAudioPush)
                 {
                     QueueVolumePush((float)(clamped / 100.0));
-                    if (IsMuted && clamped > 0)
+                    if (IsMuteAvailable && IsMuted && clamped > 0)
                     {
                         IsMuted = false;
                     }
@@ -141,12 +161,19 @@ public sealed class AudioDeviceViewModel : ObservableObject
     {
         get
         {
-            if (IsMuted || VolumePercent <= 0.1) return "\uE74F";
+            if (IsMuteAvailable && IsMuted) return "\uE74F";
+            if (!IsVolumeAvailable) return "\uE992";
+            if (VolumePercent <= 0.1) return IsMuteAvailable ? "\uE74F" : "\uE992";
             if (VolumePercent < 34) return "\uE993";
             if (VolumePercent < 67) return "\uE994";
             return "\uE995";
         }
     }
+
+    private bool HasActiveVolumePush =>
+        _volumePushInFlight ||
+        _pendingVolumeToPush.HasValue ||
+        _lastCompletedVolumePushSequence < _volumePushSequence;
 
     public ObservableCollection<AudioSessionViewModel> Sessions { get; } = new();
 
@@ -174,7 +201,16 @@ public sealed class AudioDeviceViewModel : ObservableObject
         // Only default device starts expanded so secondary / virtual devices stay compact and accessible
         _isExpanded = snapshot.IsDefaultMultimedia;
 
-        ToggleMuteCommand = new RelayCommand(() => IsMuted = !IsMuted);
+        ToggleMuteCommand = new RelayCommand(
+            () =>
+            {
+                if (!IsMuteAvailable)
+                {
+                    return;
+                }
+                IsMuted = !IsMuted;
+            },
+            () => IsMuteAvailable);
         SetAsDefaultCommand = new RelayCommand(() => _ = PushSetDefaultAsync());
         ToggleExpandCommand = new RelayCommand(() => IsExpanded = !IsExpanded);
         ToggleHiddenCommand = new RelayCommand(() =>
@@ -192,12 +228,15 @@ public sealed class AudioDeviceViewModel : ObservableObject
         IsDefaultCommunications = snapshot.IsDefaultCommunications;
         IsHidden = _settings.IsDeviceHidden(DeviceId);
         IsVolumeAvailable = snapshot.IsVolumeAvailable;
+        IsMuteAvailable = snapshot.IsMuteAvailable;
+
+        double newVol = Math.Round(snapshot.Volume * 100.0);
+        _lastSnapshotVolumePercent = newVol;
 
         _suppressAudioPush = true;
         try
         {
-            double newVol = Math.Round(snapshot.Volume * 100.0);
-            if (Math.Abs(_volumePercent - newVol) >= 1.0)
+            if (!HasActiveVolumePush && Math.Abs(_volumePercent - newVol) >= 1.0)
             {
                 _volumePercent = newVol;
                 OnPropertyChanged(nameof(VolumePercent));
@@ -282,9 +321,10 @@ public sealed class AudioDeviceViewModel : ObservableObject
 
     public void ApplyPeaks(AudioPeakSnapshot peaks)
     {
+        bool deviceKnownMuted = IsMuteAvailable && IsMuted;
         if (peaks.DevicePeaks.TryGetValue(DeviceId, out float devPeak))
         {
-            PeakLevel = IsMuted ? 0 : devPeak * (VolumePercent / 100.0);
+            PeakLevel = deviceKnownMuted ? 0 : devPeak * (VolumePercent / 100.0);
         }
         else
         {
@@ -302,7 +342,8 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 }
             }
 
-            session.PeakLevel = (IsMuted || session.IsMuted) ? 0 : maxPeak * (session.VolumePercent / 100.0);
+            bool sessionKnownMuted = session.IsMuteAvailable && session.IsMuted;
+            session.PeakLevel = (deviceKnownMuted || sessionKnownMuted) ? 0 : maxPeak * (session.VolumePercent / 100.0);
         }
     }
 
@@ -317,7 +358,8 @@ public sealed class AudioDeviceViewModel : ObservableObject
 
     private void QueueVolumePush(float volume)
     {
-        _pendingVolumeToPush = volume;
+        long sequence = ++_volumePushSequence;
+        _pendingVolumeToPush = new PendingDeviceVolumePush(volume, sequence);
         if (_volumePushInFlight)
         {
             return;
@@ -329,22 +371,67 @@ public sealed class AudioDeviceViewModel : ObservableObject
     private async Task DrainVolumePushAsync()
     {
         _volumePushInFlight = true;
+        bool lastWriteFailed = false;
         try
         {
             while (_pendingVolumeToPush.HasValue)
             {
-                float target = _pendingVolumeToPush.Value;
+                var pending = _pendingVolumeToPush.Value;
                 _pendingVolumeToPush = null;
-                var result = await _engine.SetDeviceVolumeAsync(DeviceId, target);
-                if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+                lastWriteFailed = false;
+
+                try
                 {
-                    _reportTransientError(result.Message);
+                    var result = await _engine.SetDeviceVolumeAsync(DeviceId, pending.Volume);
+                    if (!result.Succeeded)
+                    {
+                        lastWriteFailed = true;
+                        if (!string.IsNullOrWhiteSpace(result.Message))
+                        {
+                            _reportTransientError(result.Message);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lastWriteFailed = true;
+                    _reportTransientError(ex.Message);
+                }
+                finally
+                {
+                    if (pending.Sequence > _lastCompletedVolumePushSequence)
+                    {
+                        _lastCompletedVolumePushSequence = pending.Sequence;
+                    }
                 }
             }
         }
         finally
         {
             _volumePushInFlight = false;
+            if (lastWriteFailed && !HasActiveVolumePush && _lastSnapshotVolumePercent.HasValue)
+            {
+                ApplySnapshotVolume(_lastSnapshotVolumePercent.Value);
+            }
+        }
+    }
+
+    private void ApplySnapshotVolume(double volumePercent)
+    {
+        _suppressAudioPush = true;
+        try
+        {
+            if (Math.Abs(_volumePercent - volumePercent) >= 1.0)
+            {
+                _volumePercent = volumePercent;
+                OnPropertyChanged(nameof(VolumePercent));
+                OnPropertyChanged(nameof(VolumeText));
+                OnPropertyChanged(nameof(SpeakerGlyph));
+            }
+        }
+        finally
+        {
+            _suppressAudioPush = false;
         }
     }
 

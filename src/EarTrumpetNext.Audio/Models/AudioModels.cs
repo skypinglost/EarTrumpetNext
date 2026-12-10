@@ -56,7 +56,8 @@ public sealed record AudioSessionSnapshot(
     bool HasMixedMute = false,
     string? PackageFamilyName = null,
     bool IsMultiProcessSession = false,
-    bool IsVolumeAvailable = true);
+    bool IsVolumeAvailable = true,
+    bool IsMuteAvailable = true);
 
 public sealed record AudioDeviceSnapshot(
     string DeviceId,
@@ -70,7 +71,8 @@ public sealed record AudioDeviceSnapshot(
     bool IsDefaultCommunications,
     bool IsActive,
     IReadOnlyList<AudioSessionSnapshot> Sessions,
-    bool IsVolumeAvailable = true);
+    bool IsVolumeAvailable = true,
+    bool IsMuteAvailable = true);
 
 public sealed record AudioStateSnapshot(
     long Version,
