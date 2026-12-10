@@ -1574,16 +1574,40 @@ internal static class Program
             engine.StartAsync().GetAwaiter().GetResult();
             AssertEqual(2, engine.CurrentState.Devices.Count, "Initially 2 devices");
 
-            // Device A removed, then immediately re-added before full enum failure pass runs
+            // Case 1: Pause inside EnumAudioEndpoints (AFTER removedSnapshot is captured) and re-activate dev-A.
+            // ConsumeExplicitDeviceRemovalsOnEnumFailure MUST NOT evict dev-A because TryRemove(kv) fails.
             enumerator.EnumAudioEndpointsHResult = eFail;
             enumerator.NotifyDeviceRemoved("dev-A");
-            enumerator.NotifyDeviceAdded("dev-A");
+            enumerator.OnBeforeEnumAudioEndpoints = () =>
+            {
+                enumerator.OnBeforeEnumAudioEndpoints = null;
+                enumerator.NotifyDeviceAdded("dev-A");
+            };
             engine.RefreshAsync().GetAwaiter().GetResult();
 
             AssertTrue(engine.CurrentState.Devices.Any(d => d.DeviceId == "dev-A"),
-                "Re-activated dev-A must NOT be evicted during EnumAudioEndpoints failure");
+                "Re-activated dev-A during EnumAudioEndpoints must NOT be evicted by stale removedSnapshot");
             AssertTrue(engine.CurrentState.Devices.Any(d => d.DeviceId == "dev-B"),
                 "dev-B must remain in snapshot");
+
+            // Case 2: Pause inside EnumAudioEndpoints (AFTER removedSnapshot captures seq1), then re-add AND remove again (seq2).
+            // The current pass must NOT consume seq2; the subsequent refresh consumes seq2 and evicts dev-A.
+            enumerator.NotifyDeviceRemoved("dev-A");
+            enumerator.OnBeforeEnumAudioEndpoints = () =>
+            {
+                enumerator.OnBeforeEnumAudioEndpoints = null;
+                enumerator.NotifyDeviceAdded("dev-A");
+                enumerator.NotifyDeviceRemoved("dev-A");
+            };
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            AssertTrue(engine.CurrentState.Devices.Any(d => d.DeviceId == "dev-A"),
+                "Pass with stale seq1 must NOT consume newer seq2 removal marker");
+
+            // Subsequent refresh captures and consumes seq2
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(!engine.CurrentState.Devices.Any(d => d.DeviceId == "dev-A"),
+                "Next refresh should consume newer seq2 and evict dev-A");
         }
         finally
         {
@@ -1594,50 +1618,122 @@ internal static class Program
     private static void TestM2FailedUnregisterAvoidsDuplicatesAndRetries()
     {
         const int eFail = unchecked((int)0x80004005);
+
+        // Part A: Same-RCW unregister failure must not register a duplicate callback
         var sharedVol = new FakeAudioEndpointVolume { Volume = 0.6f };
-        var dev = new FakeMMDevice("dev-1", endpointVolume: sharedVol)
+        var devSame = new FakeMMDevice("dev-same", endpointVolume: sharedVol)
         {
             EndpointVolumeFactory = () => sharedVol
         };
-        var enumerator = new FakeMMDeviceEnumerator
+        var enumSame = new FakeMMDeviceEnumerator
         {
-            DefaultMultimediaDeviceId = "dev-1",
-            DefaultCommunicationsDeviceId = "dev-1"
+            DefaultMultimediaDeviceId = "dev-same",
+            DefaultCommunicationsDeviceId = "dev-same"
         };
-        enumerator.Devices.Add(dev);
+        enumSame.Devices.Add(devSame);
 
-        var engine = new AudioEngine(
-            enumeratorFactory: () => enumerator,
+        var engineSame = new AudioEngine(
+            enumeratorFactory: () => enumSame,
             policyConfigBridge: new FakeAudioPolicyConfigBridge(),
             processCreationTimeProvider: _ => 10_000L);
 
         try
         {
-            engine.StartAsync().GetAwaiter().GetResult();
+            engineSame.StartAsync().GetAwaiter().GetResult();
             AssertEqual(1, sharedVol.ActiveCallbackCount, "Initially 1 registered callback");
 
-            // Fault endpoint volume and make Unregister fail during same-RCW repair
             sharedVol.GetMasterVolumeLevelScalarHResult = eFail;
-            engine.RefreshAsync().GetAwaiter().GetResult();
+            engineSame.RefreshAsync().GetAwaiter().GetResult();
 
             sharedVol.GetMasterVolumeLevelScalarHResult = 0;
             sharedVol.UnregisterControlChangeNotifyHResult = eFail;
-            engine.RefreshAsync().GetAwaiter().GetResult();
+            engineSame.RefreshAsync().GetAwaiter().GetResult();
 
             AssertEqual(1, sharedVol.ActiveCallbackCount,
                 "Failed unregister on same RCW must NOT register a duplicate callback");
             AssertEqual(1, sharedVol.RegisterCount,
                 "RegisterControlChangeNotify should not be called a second time when old callback remains active on same RCW");
 
-            // Allow unregister to succeed on Dispose
             sharedVol.UnregisterControlChangeNotifyHResult = 0;
         }
         finally
         {
-            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            engineSame.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
-
         AssertEqual(0, sharedVol.ActiveCallbackCount, "All callbacks must be cleanly unregistered on Dispose");
+
+        // Part B: Different-RCW replacement for BOTH EndpointVolume (vol1->vol2) and SessionManager (sm1->sm2)
+        // must retain original interface ownership when unregister fails and retry against the original interface!
+        var vol1 = new FakeAudioEndpointVolume { Volume = 0.5f };
+        var vol2 = new FakeAudioEndpointVolume { Volume = 0.8f };
+        var sm1 = new FakeAudioSessionManager2();
+        var sm2 = new FakeAudioSessionManager2();
+        int volAct = 0;
+        int smAct = 0;
+        int vol1Releases = 0;
+        int sm1Releases = 0;
+
+        var devSwap = new FakeMMDevice("dev-swap", endpointVolume: vol1, sessionManager: sm1)
+        {
+            EndpointVolumeFactory = () => Interlocked.Increment(ref volAct) == 1 ? vol1 : vol2,
+            SessionManagerFactory = () => Interlocked.Increment(ref smAct) == 1 ? sm1 : sm2
+        };
+        var enumSwap = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-swap",
+            DefaultCommunicationsDeviceId = "dev-swap"
+        };
+        enumSwap.Devices.Add(devSwap);
+
+        var engineSwap = new AudioEngine(
+            enumeratorFactory: () => enumSwap,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L)
+        {
+            OnReleaseComObject = obj =>
+            {
+                if (ReferenceEquals(obj, vol1)) Interlocked.Increment(ref vol1Releases);
+                if (ReferenceEquals(obj, sm1)) Interlocked.Increment(ref sm1Releases);
+            }
+        };
+
+        try
+        {
+            engineSwap.StartAsync().GetAwaiter().GetResult();
+            AssertEqual(1, vol1.ActiveCallbackCount, "vol1 initially has 1 callback");
+            AssertTrue(sm1.RegisteredNotification != null, "sm1 initially has 1 session notification");
+
+            // Fault both vol1 and sm1
+            vol1.GetMasterVolumeLevelScalarHResult = eFail;
+            sm1.GetSessionEnumeratorHResult = eFail;
+            engineSwap.RefreshAsync().GetAwaiter().GetResult();
+
+            // Fail unregister on BOTH vol1 and sm1 while replacing with vol2 and sm2
+            vol1.UnregisterControlChangeNotifyHResult = eFail;
+            sm1.UnregisterSessionNotificationHResult = eFail;
+            engineSwap.RefreshAsync().GetAwaiter().GetResult();
+
+            AssertEqual(1, vol1.ActiveCallbackCount, "vol1 still holds un-unregistered callback");
+            AssertEqual(1, vol2.ActiveCallbackCount, "vol2 should have its own new callback");
+            AssertEqual(0, Volatile.Read(ref vol1Releases), "vol1 ownership must be retained while unregister is pending");
+            AssertTrue(sm1.RegisteredNotification != null, "sm1 still holds un-unregistered notification");
+            AssertTrue(sm2.RegisteredNotification != null, "sm2 should have its own new notification");
+            AssertEqual(0, Volatile.Read(ref sm1Releases), "sm1 ownership must be retained while unregister is pending");
+
+            // Now allow unregister on vol1 and sm1 to succeed; next refresh drains stale credentials against original owners
+            vol1.UnregisterControlChangeNotifyHResult = 0;
+            sm1.UnregisterSessionNotificationHResult = 0;
+            engineSwap.RefreshAsync().GetAwaiter().GetResult();
+
+            AssertEqual(0, vol1.ActiveCallbackCount, "Retry must unregister callback against original vol1");
+            AssertEqual(1, Volatile.Read(ref vol1Releases), "vol1 must be released once stale callback is unregistered");
+            AssertTrue(sm1.RegisteredNotification == null, "Retry must unregister notification against original sm1");
+            AssertEqual(1, Volatile.Read(ref sm1Releases), "sm1 must be released once stale notification is unregistered");
+        }
+        finally
+        {
+            engineSwap.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
     }
 
     private static void TestM3TransientPidAndMuteFailureDoesNotReportAvailable()
@@ -1842,6 +1938,7 @@ internal static class Program
         public List<FakeMMDevice> Devices { get; } = new();
         public Func<int>? RegisterNotificationHandler { get; set; }
         public Func<uint, (int Hr, IMMDevice? Device)>? ItemOverride { get; set; }
+        public Action? OnBeforeEnumAudioEndpoints { get; set; }
         public volatile int EnumAudioEndpointsHResult;
         public string? DefaultMultimediaDeviceId { get; set; }
         public string? DefaultCommunicationsDeviceId { get; set; }
@@ -1858,6 +1955,7 @@ internal static class Program
 
         public int EnumAudioEndpoints(EDataFlow dataFlow, DeviceState dwStateMask, out IMMDeviceCollection ppDevices)
         {
+            OnBeforeEnumAudioEndpoints?.Invoke();
             int hr = EnumAudioEndpointsHResult;
             if (hr != 0)
             {
@@ -1955,6 +2053,7 @@ internal static class Program
         public FakeAudioSessionManager2 SessionManager { get; }
         public Func<IAudioEndpointVolume>? EndpointVolumeFactory { get; set; }
         public Func<(int Hr, IAudioEndpointVolume? Volume)>? EndpointVolumeActivateHandler { get; set; }
+        public Func<IAudioSessionManager2>? SessionManagerFactory { get; set; }
         public int ActivateSessionManagerCount => Volatile.Read(ref _activateSessionManagerCount);
 
         public FakeMMDevice(
@@ -1985,7 +2084,7 @@ internal static class Program
             if (iid == CoreAudioGuids.IidIAudioSessionManager2)
             {
                 Interlocked.Increment(ref _activateSessionManagerCount);
-                ppInterface = SessionManager;
+                ppInterface = SessionManagerFactory != null ? SessionManagerFactory() : SessionManager;
                 return 0;
             }
 
@@ -2083,6 +2182,8 @@ internal static class Program
 
         public IAudioSessionNotification? RegisteredNotification => Volatile.Read(ref _registeredNotification);
         public int UnregisterCount => Volatile.Read(ref _unregisterCount);
+        public volatile int GetSessionEnumeratorHResult;
+        public volatile int UnregisterSessionNotificationHResult;
 
         public void SetSessions(params FakeAudioSessionControl[] sessions)
         {
@@ -2111,6 +2212,13 @@ internal static class Program
 
         public int GetSessionEnumerator(out IAudioSessionEnumerator sessionEnum)
         {
+            int hr = GetSessionEnumeratorHResult;
+            if (hr != 0)
+            {
+                sessionEnum = null!;
+                return hr;
+            }
+
             FakeAudioSessionControl[] snapshot;
             lock (_sessionsLock)
             {
@@ -2128,6 +2236,12 @@ internal static class Program
 
         public int UnregisterSessionNotification(IAudioSessionNotification sessionNotification)
         {
+            int hr = UnregisterSessionNotificationHResult;
+            if (hr != 0)
+            {
+                return hr;
+            }
+
             Interlocked.Increment(ref _unregisterCount);
             if (ReferenceEquals(Volatile.Read(ref _registeredNotification), sessionNotification))
             {
