@@ -55,13 +55,18 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        _settings.Current.StartWithWindows = StartWithWindowsCheck.IsChecked == true;
+        bool startupExplicitlyChanged = ReferenceEquals(sender, StartWithWindowsCheck);
+        if (startupExplicitlyChanged)
+        {
+            _settings.Current.StartWithWindows = StartWithWindowsCheck.IsChecked == true;
+        }
+
         _settings.Current.SyncCommunicationsDevice = SyncCommsCheck.IsChecked == true;
         _settings.Current.ShowPeakMeters = PeakMetersCheck.IsChecked == true;
         _settings.Current.ShowInactiveSessions = ShowInactiveCheck.IsChecked == true;
-        bool saved = _settings.Save();
+        bool saved = _settings.Save(startupExplicitlyChanged: startupExplicitlyChanged);
         UpdateSaveStatus(saved);
-        // Reflect true persisted state (e.g. if startup registry write failed)
+        // Reflect true persisted state (e.g. if startup registry write failed or read-only probe refreshed it)
         LoadState();
     }
 

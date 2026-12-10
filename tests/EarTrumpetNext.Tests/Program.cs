@@ -50,6 +50,13 @@ internal static class Program
         Run("F11: SettingsService.Save returns false when startup registry write succeeds but read-back fails", TestF11SettingsSaveReadBackFailureReturnsFalse);
         Run("F12: Shared EXE empty-icon rows adopt cached or asynchronously loaded icon", TestF12SharedExeIconCacheAdoption);
         Run("F13: FlyoutPositioner.ComputeLayoutBounds clamps dimensions for tiny work areas", TestF13FlyoutPositionerSmallScreenBounds);
+        Run("N1: Transient GetProcessId failure preserves trusted raw session baseline and group", TestN1TransientGetProcessIdPreservesBaseline);
+        Run("N2: Notification session survives 4+ transient E_FAILs and cleans up on OnStateChanged(Expired)", TestN2NotificationSessionTransientSurvivalAndExpiredCallback);
+        Run("N3: Same-RCW in-place repair balances COM release calls on both failure and replacement", TestN3SameRcwRepairBalancesComReleases);
+        Run("N4: Routing skips session when GetState returns ordinary E_FAIL", TestN4RoutingSkipsUnverifiedSessionState);
+        Run("N5: Explicit device removal is consumed even when EnumAudioEndpoints fails", TestN5ExplicitRemovalConsumedOnFullEnumFailure);
+        Run("N6: Saving unrelated setting after initial startup registry read failure never writes registry", TestN6UnrelatedSaveAfterRegistryReadFailureDoesNotWriteStartup);
+        Run("N7: New device with initial endpoint activation failure schedules repair and recovers", TestN7InitialActivationFailureSchedulesRepair);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -1159,6 +1166,387 @@ internal static class Program
             $"MinHeight ({bounds.MinHeight}) must be in (0, MaxHeight ({bounds.MaxHeight})]");
     }
 
+    private static void TestN1TransientGetProcessIdPreservesBaseline()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        const int deviceInvalidated = unchecked((int)0x88890004);
+        var groupAB = new Guid("22222222-3333-4444-5555-666666666666");
+
+        var sessionA = new FakeAudioSessionControl("inst-A", 999_301, "AppAB", groupAB, volume: 0.5f);
+        var sessionB = new FakeAudioSessionControl("inst-B", 999_301, "AppAB", groupAB, volume: 0.5f);
+
+        var sm = new FakeAudioSessionManager2();
+        sm.SetSessions(sessionA, sessionB);
+
+        var dev = new FakeMMDevice("dev-1", sessionManager: sm);
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            var devSnap = engine.CurrentState.Devices.Single();
+            AssertEqual(1, devSnap.Sessions.Count, "A and B should initially form 1 group");
+            AssertEqual(2, devSnap.Sessions[0].GroupedInstanceIds.Count, "Group should contain A and B");
+
+            // Transient GetProcessId failure on B must NOT split group or corrupt trusted baseline
+            sessionB.GetProcessIdHResult = eFail;
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            devSnap = engine.CurrentState.Devices.Single();
+            AssertEqual(1, devSnap.Sessions.Count, "Transient GetProcessId failure must not split A+B into 2 rows");
+            AssertEqual(2, devSnap.Sessions[0].GroupedInstanceIds.Count, "Group must still contain A and B");
+
+            // Next round: B fails GetState too -> fallback must still use uncorrupted A+B baseline
+            sessionB.GetStateHResult = eFail;
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            devSnap = engine.CurrentState.Devices.Single();
+            AssertEqual(1, devSnap.Sessions.Count, "Fallback after transient GetProcessId failure must still keep 1 group");
+            AssertEqual(2, devSnap.Sessions[0].GroupedInstanceIds.Count, "Fallback group must still have A and B");
+
+            // Definite terminal error on GetProcessId must clean up B immediately
+            sessionB.GetStateHResult = 0;
+            sessionB.GetProcessIdHResult = deviceInvalidated;
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            devSnap = engine.CurrentState.Devices.Single();
+            AssertEqual(1, devSnap.Sessions.Count, "Only A should remain after B terminal GetProcessId error");
+            AssertEqual(1, devSnap.Sessions[0].GroupedInstanceIds.Count, "Terminated B must be removed from group");
+            AssertEqual("inst-A", devSnap.Sessions[0].GroupedInstanceIds[0], "Remaining session must be inst-A");
+            AssertEqual(1, sessionB.UnregisterCount, "Terminated B must be unregistered");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestN2NotificationSessionTransientSurvivalAndExpiredCallback()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        var sessionC = new FakeAudioSessionControl("inst-C", 999_401, "NotifyApp", Guid.NewGuid(), volume: 0.7f);
+        var sm = new FakeAudioSessionManager2();
+        var dev = new FakeMMDevice("dev-1", sessionManager: sm);
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            sm.NotifySessionCreated(sessionC);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(engine.CurrentState.Devices[0].Sessions.Any(s => s.InstanceId == "inst-C"),
+                "Notification-only session C should be tracked");
+
+            // 4 consecutive ordinary E_FAILs on GetState must NOT permanently delete C
+            sessionC.GetStateHResult = eFail;
+            for (int i = 0; i < 4; i++)
+            {
+                engine.RefreshAsync().GetAwaiter().GetResult();
+                AssertTrue(engine.CurrentState.Devices[0].Sessions.Any(s => s.InstanceId == "inst-C"),
+                    $"Notification session C must survive transient E_FAIL #{i + 1}");
+                AssertEqual(0, sessionC.UnregisterCount, $"Session C must not be unregistered on transient E_FAIL #{i + 1}");
+            }
+
+            // 5th pass recovers cleanly
+            sessionC.GetStateHResult = 0;
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(engine.CurrentState.Devices[0].Sessions.Any(s => s.InstanceId == "inst-C"),
+                "Notification session C should recover on 5th pass");
+
+            // OnStateChanged(Expired) recorded -> cleaned up even if subsequent GetState transiently fails
+            sessionC.GetStateHResult = eFail;
+            sessionC.NotifyStateChanged(AudioSessionState.Expired);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(!engine.CurrentState.Devices[0].Sessions.Any(s => s.InstanceId == "inst-C"),
+                "Session C must be removed once OnStateChanged(Expired) is received");
+            AssertEqual(1, sessionC.UnregisterCount, "Expired session C must be unregistered");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestN3SameRcwRepairBalancesComReleases()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        var sharedVol = new FakeAudioEndpointVolume { Volume = 0.6f };
+        int activateCount = 0;
+        int releaseCount = 0;
+
+        var dev = new FakeMMDevice("dev-1", endpointVolume: sharedVol)
+        {
+            EndpointVolumeFactory = () =>
+            {
+                Interlocked.Increment(ref activateCount);
+                return sharedVol; // Same object instance simulating same RCW
+            }
+        };
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L)
+        {
+            OnReleaseComObject = obj =>
+            {
+                if (ReferenceEquals(obj, sharedVol))
+                {
+                    Interlocked.Increment(ref releaseCount);
+                }
+            }
+        };
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertEqual(1, Volatile.Read(ref activateCount), "Initial activation count should be 1");
+            AssertEqual(0, Volatile.Read(ref releaseCount), "No release yet while active");
+
+            // 1. Fault endpoint volume; probe on repair fails -> candidate (same RCW) MUST be released once
+            sharedVol.GetMasterVolumeLevelScalarHResult = eFail;
+            engine.RefreshAsync().GetAwaiter().GetResult(); // Marks _endpointVolumeFaulted
+            int releasesBeforeFailedRepair = Volatile.Read(ref releaseCount);
+            int activatesBeforeFailedRepair = Volatile.Read(ref activateCount);
+
+            engine.RefreshAsync().GetAwaiter().GetResult(); // Attempts repair, probe fails
+            AssertEqual(activatesBeforeFailedRepair + 1, Volatile.Read(ref activateCount), "Failed repair should activate candidate once");
+            AssertEqual(releasesBeforeFailedRepair + 1, Volatile.Read(ref releaseCount),
+                "Failed repair returning same RCW must still release candidate reference once");
+
+            // 2. Endpoint recovers; repair succeeds -> old share (same RCW) MUST be released once
+            sharedVol.GetMasterVolumeLevelScalarHResult = 0;
+            int releasesBeforeSuccessRepair = Volatile.Read(ref releaseCount);
+            int activatesBeforeSuccessRepair = Volatile.Read(ref activateCount);
+
+            engine.RefreshAsync().GetAwaiter().GetResult(); // Repair succeeds
+            AssertEqual(activatesBeforeSuccessRepair + 1, Volatile.Read(ref activateCount), "Successful repair should activate candidate once");
+            AssertEqual(releasesBeforeSuccessRepair + 1, Volatile.Read(ref releaseCount),
+                "Successful repair returning same RCW must still release old held reference once");
+            AssertTrue(engine.CurrentState.Devices[0].IsVolumeAvailable, "Device volume should be available after repair");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        // After Dispose, total releases must exactly equal total activations
+        AssertEqual(Volatile.Read(ref activateCount), Volatile.Read(ref releaseCount),
+            "Total COM releases for shared RCW must exactly balance total activations");
+    }
+
+    private static void TestN4RoutingSkipsUnverifiedSessionState()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        const int targetPid = 999_501;
+        var bridge = new FakeAudioPolicyConfigBridge();
+        var session = new FakeAudioSessionControl("inst-route", targetPid, "RouteApp", Guid.NewGuid());
+        var sm = new FakeAudioSessionManager2();
+        sm.SetSessions(session);
+
+        var dev1 = new FakeMMDevice("dev-1", sessionManager: sm);
+        var dev2 = new FakeMMDevice("dev-2");
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev1);
+        enumerator.Devices.Add(dev2);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: bridge,
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+
+            // GetState returns ordinary E_FAIL -> must NOT write persisted route
+            session.GetStateHResult = eFail;
+            var res = engine.RouteProcessesToDeviceAsync(
+                new[] { targetPid },
+                "dev-2",
+                includeCommunications: true,
+                expectedInstanceIds: new[] { "inst-route" }).GetAwaiter().GetResult();
+
+            AssertTrue(!res.Succeeded && !res.PartiallySucceeded, "Routing with unverified GetState E_FAIL must fail");
+            AssertEqual(0, bridge.CountSetCallsForPid(targetPid), "Must not invoke SetPersistedDefaultAudioEndpoint when GetState fails");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestN5ExplicitRemovalConsumedOnFullEnumFailure()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        var devA = new FakeMMDevice("dev-A");
+        var devB = new FakeMMDevice("dev-B");
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-A",
+            DefaultCommunicationsDeviceId = "dev-A"
+        };
+        enumerator.Devices.Add(devA);
+        enumerator.Devices.Add(devB);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertEqual(2, engine.CurrentState.Devices.Count, "Initially 2 devices");
+
+            // Explicit removal of dev-A followed by full EnumAudioEndpoints non-fatal failure
+            enumerator.EnumAudioEndpointsHResult = eFail;
+            enumerator.NotifyDeviceRemoved("dev-A");
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            var state = engine.CurrentState;
+            AssertTrue(!state.Devices.Any(d => d.DeviceId == "dev-A"),
+                "Explicitly removed dev-A must be evicted from snapshot even when EnumAudioEndpoints fails");
+            AssertTrue(state.Devices.Any(d => d.DeviceId == "dev-B"),
+                "Unaffected dev-B must remain in snapshot");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestN6UnrelatedSaveAfterRegistryReadFailureDoesNotWriteStartup()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "EarTrumpetNextTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        string settingsPath = Path.Combine(tempDir, "settings.json");
+
+        int writeCalls = 0;
+        bool readShouldFail = true;
+
+        try
+        {
+            var settings = new SettingsService(
+                settingsPath,
+                enableRegistrySync: true,
+                readStartupRegistry: (out bool enabled) =>
+                {
+                    if (readShouldFail)
+                    {
+                        enabled = false;
+                        return false;
+                    }
+                    enabled = true; // Real startup entry is actually enabled
+                    return true;
+                },
+                writeStartupRegistry: _ =>
+                {
+                    Interlocked.Increment(ref writeCalls);
+                    return true;
+                });
+
+            // Initial read failed & JSON missing -> StartWithWindows defaulted to false.
+            // Now registry permission recovers, and user toggles an unrelated setting (ShowPeakMeters).
+            readShouldFail = false;
+            settings.Current.ShowPeakMeters = false;
+            bool saved = settings.Save();
+
+            AssertTrue(saved, "Unrelated setting save should succeed");
+            AssertEqual(0, Volatile.Read(ref writeCalls),
+                "Unrelated Save after initial registry read failure must NOT blindly write startup registry");
+            AssertTrue(settings.Current.StartWithWindows,
+                "Read-only probe during unrelated Save should refresh real StartWithWindows=true without overwriting it");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestN7InitialActivationFailureSchedulesRepair()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        int failInitialActivations = 1;
+        var healthyVol = new FakeAudioEndpointVolume { Volume = 0.85f };
+        var recoveredTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var dev = new FakeMMDevice("dev-1", endpointVolume: healthyVol)
+        {
+            EndpointVolumeActivateHandler = () =>
+            {
+                if (Interlocked.Decrement(ref failInitialActivations) >= 0)
+                {
+                    return (eFail, null);
+                }
+                return (0, healthyVol);
+            }
+        };
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        engine.StateChanged += (_, s) =>
+        {
+            if (s.Devices.Count == 1 && s.Devices[0].IsVolumeAvailable)
+            {
+                recoveredTcs.TrySetResult(true);
+            }
+        };
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertTrue(!engine.CurrentState.Devices[0].IsVolumeAvailable,
+                "Initial endpoint volume activation failure should start with IsVolumeAvailable=false");
+
+            // Without manual RefreshAsync, the scheduled repair refresh must autonomously recover volume availability
+            AssertTrue(recoveredTcs.Task.Wait(TimeSpan.FromSeconds(5)),
+                "New device with initial activation failure must autonomously schedule repair and recover");
+            AssertTrue(engine.CurrentState.Devices[0].IsVolumeAvailable,
+                "Recovered device must report IsVolumeAvailable=true");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);
 
     private static SettingsService CreateTempSettings(out string tempDir, out string settingsPath)
@@ -1275,11 +1663,24 @@ internal static class Program
         public List<FakeMMDevice> Devices { get; } = new();
         public Func<int>? RegisterNotificationHandler { get; set; }
         public Func<uint, (int Hr, IMMDevice? Device)>? ItemOverride { get; set; }
+        public volatile int EnumAudioEndpointsHResult;
         public string? DefaultMultimediaDeviceId { get; set; }
         public string? DefaultCommunicationsDeviceId { get; set; }
 
+        public void NotifyDeviceRemoved(string deviceId)
+        {
+            Volatile.Read(ref _registeredClient)?.OnDeviceRemoved(deviceId);
+        }
+
         public int EnumAudioEndpoints(EDataFlow dataFlow, DeviceState dwStateMask, out IMMDeviceCollection ppDevices)
         {
+            int hr = EnumAudioEndpointsHResult;
+            if (hr != 0)
+            {
+                ppDevices = null!;
+                return hr;
+            }
+
             ppDevices = new FakeMMDeviceCollection(Devices.ToArray(), ItemOverride);
             return 0;
         }
@@ -1369,6 +1770,7 @@ internal static class Program
         public FakeAudioEndpointVolume EndpointVolume { get; }
         public FakeAudioSessionManager2 SessionManager { get; }
         public Func<IAudioEndpointVolume>? EndpointVolumeFactory { get; set; }
+        public Func<(int Hr, IAudioEndpointVolume? Volume)>? EndpointVolumeActivateHandler { get; set; }
         public int ActivateSessionManagerCount => Volatile.Read(ref _activateSessionManagerCount);
 
         public FakeMMDevice(
@@ -1385,6 +1787,13 @@ internal static class Program
         {
             if (iid == CoreAudioGuids.IidIAudioEndpointVolume)
             {
+                if (EndpointVolumeActivateHandler != null)
+                {
+                    var (hr, vol) = EndpointVolumeActivateHandler();
+                    ppInterface = vol;
+                    return hr;
+                }
+
                 ppInterface = EndpointVolumeFactory != null ? EndpointVolumeFactory() : EndpointVolume;
                 return 0;
             }
@@ -1580,6 +1989,11 @@ internal static class Program
         public void NotifyDisconnected(AudioSessionDisconnectReason reason = AudioSessionDisconnectReason.SessionDisconnected)
         {
             Volatile.Read(ref _registeredEvents)?.OnSessionDisconnected(reason);
+        }
+
+        public void NotifyStateChanged(AudioSessionState newState)
+        {
+            Volatile.Read(ref _registeredEvents)?.OnStateChanged(newState);
         }
 
         public int GetState(out AudioSessionState pRetVal)

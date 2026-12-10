@@ -119,35 +119,16 @@ public sealed class SettingsService
         }
     }
 
-    public bool Save()
+    public bool Save() => Save(startupExplicitlyChanged: false);
+
+    public bool Save(bool startupExplicitlyChanged)
     {
         bool registryOk = true;
         if (_enableRegistrySync)
         {
             bool requestedStartup = Current.StartWithWindows;
-            bool needWrite = !_hasKnownStartupState || requestedStartup != _lastAppliedStartupState;
-
-            if (!needWrite)
-            {
-                // F11: Also verify registry state in case it was changed externally
-                if (TryReadStartupRegistry(out bool currentRegistryState))
-                {
-                    if (currentRegistryState != requestedStartup)
-                    {
-                        needWrite = true;
-                    }
-                    else
-                    {
-                        _lastAppliedStartupState = currentRegistryState;
-                        _hasKnownStartupState = true;
-                    }
-                }
-                else
-                {
-                    _hasKnownStartupState = false;
-                    registryOk = false;
-                }
-            }
+            bool needWrite = startupExplicitlyChanged
+                || (_hasKnownStartupState && requestedStartup != _lastAppliedStartupState);
 
             if (needWrite)
             {
@@ -162,12 +143,31 @@ public sealed class SettingsService
                 else
                 {
                     // F11: Read-back failed — do NOT silently overwrite StartWithWindows with false and claim success
-                    if (!writeOk && _hasKnownStartupState)
+                    if (!writeOk)
                     {
                         Current.StartWithWindows = _lastAppliedStartupState;
                     }
+                    else
+                    {
+                        _lastAppliedStartupState = requestedStartup;
+                    }
                     _hasKnownStartupState = false;
                     registryOk = false;
+                }
+            }
+            else
+            {
+                // N6: Startup was not explicitly changed — never blindly write to registry.
+                // Perform a read-only probe to refresh state if registry access recovered or changed externally.
+                if (TryReadStartupRegistry(out bool probed))
+                {
+                    Current.StartWithWindows = probed;
+                    _lastAppliedStartupState = probed;
+                    _hasKnownStartupState = true;
+                }
+                else
+                {
+                    _hasKnownStartupState = false;
                 }
             }
         }
@@ -216,6 +216,12 @@ public sealed class SettingsService
 
         SettingsChanged?.Invoke(this, EventArgs.Empty);
         return diskOk && registryOk;
+    }
+
+    public bool SetStartWithWindows(bool enabled)
+    {
+        Current.StartWithWindows = enabled;
+        return Save(startupExplicitlyChanged: true);
     }
 
     public bool IsDeviceHidden(string deviceId) => Current.HiddenDeviceIds.Contains(deviceId);
