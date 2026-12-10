@@ -266,6 +266,17 @@
                                                                         Padding="4,0.5"
                                                                         Margin="5,0,0,0"
                                                                         VerticalAlignment="Center"
+                                                                        Visibility="{Binding HasMixedMute, Converter={StaticResource BoolToVis}}">
+                                                                    <TextBlock Text="部分静音"
+                                                                               FontSize="9.5"
+                                                                               FontWeight="SemiBold"
+                                                                               Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                                                </Border>
+                                                                <Border Background="{DynamicResource AccentSubtleBrush}"
+                                                                        CornerRadius="3"
+                                                                        Padding="4,0.5"
+                                                                        Margin="5,0,0,0"
+                                                                        VerticalAlignment="Center"
                                                                         Visibility="{Binding HasCustomRoute, Converter={StaticResource BoolToVis}}">
                                                                     <TextBlock Text="{Binding RouteBadgeText}"
                                                                                FontSize="9.5"

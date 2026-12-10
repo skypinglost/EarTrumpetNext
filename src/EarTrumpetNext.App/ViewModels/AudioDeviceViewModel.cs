@@ -24,6 +24,8 @@ public sealed class AudioDeviceViewModel : ObservableObject
     private bool _isExpanded;
     private bool _isHidden;
     private bool _suppressAudioPush;
+    private bool _volumePushInFlight;
+    private float? _pendingVolumeToPush;
 
     public string DeviceId { get; }
 
@@ -101,7 +103,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 OnPropertyChanged(nameof(SpeakerGlyph));
                 if (!_suppressAudioPush)
                 {
-                    _ = PushVolumeAsync((float)(clamped / 100.0));
+                    QueueVolumePush((float)(clamped / 100.0));
                     if (IsMuted && clamped > 0)
                     {
                         IsMuted = false;
@@ -313,12 +315,36 @@ public sealed class AudioDeviceViewModel : ObservableObject
         }
     }
 
-    private async Task PushVolumeAsync(float volume)
+    private void QueueVolumePush(float volume)
     {
-        var result = await _engine.SetDeviceVolumeAsync(DeviceId, volume);
-        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        _pendingVolumeToPush = volume;
+        if (_volumePushInFlight)
         {
-            _reportTransientError(result.Message);
+            return;
+        }
+
+        _ = DrainVolumePushAsync();
+    }
+
+    private async Task DrainVolumePushAsync()
+    {
+        _volumePushInFlight = true;
+        try
+        {
+            while (_pendingVolumeToPush.HasValue)
+            {
+                float target = _pendingVolumeToPush.Value;
+                _pendingVolumeToPush = null;
+                var result = await _engine.SetDeviceVolumeAsync(DeviceId, target);
+                if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+                {
+                    _reportTransientError(result.Message);
+                }
+            }
+        }
+        finally
+        {
+            _volumePushInFlight = false;
         }
     }
 

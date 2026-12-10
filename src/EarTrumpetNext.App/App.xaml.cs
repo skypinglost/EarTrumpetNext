@@ -26,6 +26,10 @@ public partial class App : Application
     private ContextMenu? _trayContextMenu;
     private bool _isShuttingDown;
 
+    // R7: Coalesce tray state updates so burst snapshots never flood the Dispatcher
+    private AudioStateSnapshot? _pendingTraySnapshot;
+    private int _trayUpdateScheduled;
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -63,12 +67,31 @@ public partial class App : Application
             _themeService.IsTaskbarLightTheme,
             FormatTrayTooltip(initialDefault));
 
-        _audioEngine.StateChanged += (_, snapshot) => Dispatcher.BeginInvoke(() => UpdateTrayFromState(snapshot));
-        _themeService.ThemeChanged += (_, _) => Dispatcher.BeginInvoke(() =>
+        _audioEngine.StateChanged += (_, snapshot) => ScheduleTrayUpdate(snapshot);
+        _themeService.ThemeChanged += (_, _) =>
         {
             if (_audioEngine != null)
             {
-                UpdateTrayFromState(_audioEngine.CurrentState);
+                ScheduleTrayUpdate(_audioEngine.CurrentState);
+            }
+        };
+    }
+
+    private void ScheduleTrayUpdate(AudioStateSnapshot snapshot)
+    {
+        Interlocked.Exchange(ref _pendingTraySnapshot, snapshot);
+        if (Interlocked.Exchange(ref _trayUpdateScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            Interlocked.Exchange(ref _trayUpdateScheduled, 0);
+            var latest = Interlocked.Exchange(ref _pendingTraySnapshot, null);
+            if (latest != null)
+            {
+                UpdateTrayFromState(latest);
             }
         });
     }
@@ -81,9 +104,11 @@ public partial class App : Application
         }
 
         var def = GetDefaultDevice(snapshot);
+        bool effectiveMuted = def == null || !def.IsVolumeAvailable || def.IsMuted;
+        float effectiveVol = (def != null && def.IsVolumeAvailable) ? def.Volume : 0f;
         _trayIconService.UpdateState(
-            def?.Volume ?? 0f,
-            def?.IsMuted ?? true,
+            effectiveVol,
+            effectiveMuted,
             _themeService.IsTaskbarLightTheme,
             FormatTrayTooltip(def));
     }
@@ -96,7 +121,8 @@ public partial class App : Application
         }
 
         var def = GetDefaultDevice(_audioEngine.CurrentState);
-        if (def != null)
+        // R13: Do not blindly toggle mute when endpoint volume state is unavailable
+        if (def != null && def.IsVolumeAvailable)
         {
             _ = _audioEngine.SetDeviceMuteAsync(def.DeviceId, !def.IsMuted);
         }
@@ -175,11 +201,16 @@ public partial class App : Application
             ?? snapshot.Devices.FirstOrDefault();
     }
 
-    private static string FormatTrayTooltip(AudioDeviceSnapshot? device)
+    internal static string FormatTrayTooltip(AudioDeviceSnapshot? device)
     {
         if (device == null)
         {
             return "EarTrumpetNext — 无可用音频设备";
+        }
+
+        if (!device.IsVolumeAvailable)
+        {
+            return $"{device.FriendlyName}: 音量不可用";
         }
 
         int pct = (int)Math.Round(device.Volume * 100f);

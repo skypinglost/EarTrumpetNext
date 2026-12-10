@@ -6,11 +6,12 @@ namespace EarTrumpetNext.App.Services;
 
 public static class FlyoutPositioner
 {
+    private const uint MonitorDefaultToPrimary = 1;
     private const uint MonitorDefaultToNearest = 2;
     private const int MdtEffectiveDpi = 0;
     private const double MarginDip = 12.0;
     private const double DefaultMaxHeightDip = 720.0;
-    private const double MinMaxHeightDip = 220.0;
+    private const double DefaultWidthDip = 372.0;
 
     private const uint SwpNoSize = 0x0001;
     private const uint SwpNoZOrder = 0x0004;
@@ -18,31 +19,31 @@ public static class FlyoutPositioner
 
     public static IntPtr CaptureAnchorMonitor()
     {
-        if (!GetCursorPos(out var cursor))
+        if (GetCursorPos(out var cursor))
         {
-            return IntPtr.Zero;
+            IntPtr mon = MonitorFromPoint(cursor, MonitorDefaultToNearest);
+            if (mon != IntPtr.Zero)
+            {
+                return mon;
+            }
         }
 
-        return MonitorFromPoint(cursor, MonitorDefaultToNearest);
+        return MonitorFromPoint(new PointStruct { X = 0, Y = 0 }, MonitorDefaultToPrimary);
     }
 
     public static void PositionNearTray(Window window, IntPtr anchorMonitor = default)
     {
+        var mi = new MonitorInfo { CbSize = (uint)Marshal.SizeOf<MonitorInfo>() };
         IntPtr monitor = anchorMonitor;
-        if (monitor == IntPtr.Zero)
+
+        // R12: If the anchored monitor was unplugged while open, fall back to cursor monitor / primary monitor
+        if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref mi))
         {
             monitor = CaptureAnchorMonitor();
-        }
-
-        if (monitor == IntPtr.Zero)
-        {
-            return;
-        }
-
-        var mi = new MonitorInfo { CbSize = (uint)Marshal.SizeOf<MonitorInfo>() };
-        if (!GetMonitorInfoW(monitor, ref mi))
-        {
-            return;
+            if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref mi))
+            {
+                return;
+            }
         }
 
         double scaleX = 1.0;
@@ -53,12 +54,26 @@ public static class FlyoutPositioner
             scaleY = dpiY / 96.0;
         }
 
-        // Clamp MaxHeight to the target monitor's usable work area height so small/high-DPI screens scroll cleanly
-        double workHeightDip = (mi.RcWork.Bottom - mi.RcWork.Top) / scaleY;
-        double desiredMaxHeight = Math.Clamp(workHeightDip - (MarginDip * 2.0), MinMaxHeightDip, DefaultMaxHeightDip);
+        // Clamp both MaxWidth and MaxHeight to usable work area so tiny/high-DPI screens never overflow
+        double workWidthDip = Math.Max(160.0, (mi.RcWork.Right - mi.RcWork.Left) / scaleX);
+        double workHeightDip = Math.Max(160.0, (mi.RcWork.Bottom - mi.RcWork.Top) / scaleY);
+
+        double desiredWidth = Math.Min(DefaultWidthDip, Math.Max(200.0, workWidthDip - (MarginDip * 2.0)));
+        double desiredMaxHeight = Math.Min(DefaultMaxHeightDip, Math.Max(140.0, workHeightDip - (MarginDip * 2.0)));
+
+        bool layoutChanged = false;
+        if (Math.Abs(window.Width - desiredWidth) > 1.0)
+        {
+            window.Width = desiredWidth;
+            layoutChanged = true;
+        }
         if (Math.Abs(window.MaxHeight - desiredMaxHeight) > 1.0)
         {
             window.MaxHeight = desiredMaxHeight;
+            layoutChanged = true;
+        }
+        if (layoutChanged)
+        {
             window.UpdateLayout();
         }
 
@@ -68,18 +83,16 @@ public static class FlyoutPositioner
         double winWidthDip = window.ActualWidth > 0 ? window.ActualWidth : window.Width;
         double winHeightDip = window.ActualHeight > 0 ? window.ActualHeight : Math.Min(window.MaxHeight, 480);
 
-        int winWidthPx = (int)Math.Round(winWidthDip * scaleX);
+        int winWidthPx = (int)Math.Round(Math.Min(winWidthDip, desiredWidth) * scaleX);
         int winHeightPx = (int)Math.Round(Math.Min(winHeightDip, window.MaxHeight) * scaleY);
 
         int xPx = mi.RcWork.Right - winWidthPx - marginPxX;
         int yPx = mi.RcWork.Bottom - winHeightPx - marginPxY;
 
-        // Taskbar on top edge
         if (mi.RcWork.Top > mi.RcMonitor.Top)
         {
             yPx = mi.RcWork.Top + marginPxY;
         }
-        // Taskbar on left edge
         else if (mi.RcWork.Left > mi.RcMonitor.Left)
         {
             xPx = mi.RcWork.Left + marginPxX;
@@ -93,14 +106,11 @@ public static class FlyoutPositioner
         xPx = Math.Clamp(xPx, minX, maxX);
         yPx = Math.Clamp(yPx, minY, maxY);
 
-        // M08: When HWND exists, position directly in physical screen coordinates via SetWindowPos
-        // to avoid WPF cross-DPI coordinate mismatch when moving between differently scaled monitors.
         IntPtr hwnd = new WindowInteropHelper(window).Handle;
-        if (hwnd != IntPtr.Zero)
-        {
+        bool moved = hwnd != IntPtr.Zero &&
             SetWindowPos(hwnd, IntPtr.Zero, xPx, yPx, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
-        }
-        else
+
+        if (!moved)
         {
             window.Left = xPx / scaleX;
             window.Top = yPx / scaleY;

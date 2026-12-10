@@ -27,6 +27,7 @@ public sealed class SettingsService
     private readonly string _backupPath;
     private readonly bool _enableRegistrySync;
     private bool _lastAppliedStartupState;
+    private bool _mainFileValidOnDisk;
 
     public AppSettings Current { get; private set; } = new();
 
@@ -66,8 +67,19 @@ public sealed class SettingsService
 
     public void Load()
     {
-        AppSettings? loaded = TryLoadFile(_settingsPath) ?? TryLoadFile(_backupPath);
-        Current = loaded ?? new AppSettings();
+        AppSettings? primary = TryLoadFile(_settingsPath);
+        if (primary != null)
+        {
+            Current = primary;
+            _mainFileValidOnDisk = true;
+        }
+        else
+        {
+            AppSettings? backup = TryLoadFile(_backupPath);
+            Current = backup ?? new AppSettings();
+            // R11: Main file is missing or corrupted; do NOT overwrite .bak with the corrupted main file on next Save
+            _mainFileValidOnDisk = false;
+        }
 
         if (_enableRegistrySync)
         {
@@ -81,17 +93,20 @@ public sealed class SettingsService
         }
     }
 
-    public void Save()
+    public bool Save()
     {
+        bool registryOk = true;
         // Only touch the Run registry key when StartWithWindows actually changed
         if (_enableRegistrySync && Current.StartWithWindows != _lastAppliedStartupState)
         {
-            bool applied = ApplyStartupRegistry(Current.StartWithWindows);
+            registryOk = ApplyStartupRegistry(Current.StartWithWindows);
+            // R11: Always reflect actual registry value after write attempt (even on failure / external change)
             bool actual = ReadStartupRegistry();
-            Current.StartWithWindows = applied ? actual : _lastAppliedStartupState;
-            _lastAppliedStartupState = Current.StartWithWindows;
+            Current.StartWithWindows = actual;
+            _lastAppliedStartupState = actual;
         }
 
+        bool diskOk = false;
         try
         {
             string? dir = Path.GetDirectoryName(_settingsPath);
@@ -106,14 +121,19 @@ public sealed class SettingsService
             try
             {
                 File.WriteAllText(tempPath, json);
-                if (File.Exists(_settingsPath))
+                if (File.Exists(_settingsPath) && _mainFileValidOnDisk)
                 {
+                    // Main file is known-good: rotate it into .bak atomically
                     File.Replace(tempPath, _settingsPath, _backupPath, ignoreMetadataErrors: true);
                 }
                 else
                 {
+                    // R11: Main file was corrupted or absent — preserve existing valid .bak while replacing main
                     File.Move(tempPath, _settingsPath, overwrite: true);
                 }
+
+                _mainFileValidOnDisk = true;
+                diskOk = true;
             }
             finally
             {
@@ -125,10 +145,11 @@ public sealed class SettingsService
         }
         catch
         {
-            // Keep in-memory settings even if disk write fails
+            diskOk = false;
         }
 
         SettingsChanged?.Invoke(this, EventArgs.Empty);
+        return diskOk && registryOk;
     }
 
     public bool IsDeviceHidden(string deviceId) => Current.HiddenDeviceIds.Contains(deviceId);

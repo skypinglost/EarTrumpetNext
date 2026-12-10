@@ -64,21 +64,28 @@ internal static class SessionGroupingHelper
             var allPids = items.Select(x => x.ProcessId).Where(p => p > 0).Distinct().ToList();
             bool anyActive = items.Any(x => x.State == AudioSessionVisualState.Active);
 
+            // Only aggregate volume/mute over members whose getter succeeded (fallback to all if none)
+            var volumeMembers = items.Where(x => x.IsVolumeAvailable).ToList();
+            if (volumeMembers.Count == 0)
+            {
+                volumeMembers = items;
+            }
+
             // Never report muted if any member is still unmuted
-            bool allMuted = items.All(x => x.IsMuted);
-            bool anyMuted = items.Any(x => x.IsMuted);
+            bool allMuted = volumeMembers.All(x => x.IsMuted);
+            bool anyMuted = volumeMembers.Any(x => x.IsMuted);
             bool hasMixedMute = anyMuted && !allMuted;
 
-            float minVol = items.Min(x => x.Volume);
-            float maxVol = items.Max(x => x.Volume);
+            float minVol = volumeMembers.Min(x => x.Volume);
+            float maxVol = volumeMembers.Max(x => x.Volume);
             bool hasMixedVolume = (maxVol - minVol) > 0.015f;
 
             // Volume display: prefer max active unmuted volume, then max active, then max overall
-            float aggregateVolume = items
+            float aggregateVolume = volumeMembers
                 .Where(x => x.State == AudioSessionVisualState.Active && !x.IsMuted)
                 .Select(x => (float?)x.Volume)
                 .Max()
-                ?? items.Where(x => x.State == AudioSessionVisualState.Active).Select(x => (float?)x.Volume).Max()
+                ?? volumeMembers.Where(x => x.State == AudioSessionVisualState.Active).Select(x => (float?)x.Volume).Max()
                 ?? maxVol;
 
             var (routeState, persistedDeviceId) = AggregateRouteState(items);
@@ -94,7 +101,8 @@ internal static class SessionGroupingHelper
                 RouteState = routeState,
                 PersistedDeviceId = persistedDeviceId,
                 GroupedInstanceIds = allInstanceIds,
-                GroupedProcessIds = allPids
+                GroupedProcessIds = allPids,
+                IsVolumeAvailable = items.Any(x => x.IsVolumeAvailable)
             });
         }
 
@@ -124,6 +132,7 @@ internal static class SessionGroupingHelper
 
         bool hasDefault = items.Any(x => x.RouteState == PersistedRouteState.SystemDefault);
         bool hasMixed = items.Any(x => x.RouteState == PersistedRouteState.Mixed);
+        bool hasUnknown = items.Any(x => x.RouteState == PersistedRouteState.Unknown);
         bool allUnknown = items.All(x => x.RouteState == PersistedRouteState.Unknown);
 
         if (allUnknown)
@@ -131,7 +140,8 @@ internal static class SessionGroupingHelper
             return (PersistedRouteState.Unknown, null);
         }
 
-        if (hasMixed || customDevices.Count > 1 || (customDevices.Count == 1 && hasDefault))
+        // R8: Never promote partial Unknown into a definite SystemDefault or CustomDevice
+        if (hasMixed || hasUnknown || customDevices.Count > 1 || (customDevices.Count == 1 && hasDefault))
         {
             return (PersistedRouteState.Mixed, customDevices.FirstOrDefault());
         }

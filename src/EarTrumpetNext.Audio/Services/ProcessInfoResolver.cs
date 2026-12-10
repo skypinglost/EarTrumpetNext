@@ -22,12 +22,19 @@ internal sealed class ProcessInfoResolver
 
     public ResolvedProcessInfo Resolve(int processId, string? sessionDisplayName, bool isSystemSounds)
     {
-        if (isSystemSounds || processId <= 0)
+        if (isSystemSounds)
         {
             return new ResolvedProcessInfo("系统声音", "SystemSounds", null, null, 0);
         }
 
         string? resolvedSessionName = ResolveIndirectString(sessionDisplayName);
+
+        // R9: Non-system-sounds sessions with PID 0 (e.g. failed GetProcessId) must NEVER be labeled "系统声音"
+        if (processId <= 0)
+        {
+            string fallbackName = !string.IsNullOrWhiteSpace(resolvedSessionName) ? resolvedSessionName : "未知应用";
+            return new ResolvedProcessInfo(fallbackName, "Unknown", null, null, 0);
+        }
 
         // Query lightweight process creation time + path/package in a single OpenProcess call
         // when not cached or when validating against PID reuse.
@@ -118,7 +125,7 @@ internal sealed class ProcessInfoResolver
         return null;
     }
 
-    private static long TryGetProcessCreationTime(int processId)
+    internal static long TryGetProcessCreationTime(int processId)
     {
         IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)processId);
         if (handle == IntPtr.Zero)

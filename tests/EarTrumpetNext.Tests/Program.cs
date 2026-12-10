@@ -27,7 +27,14 @@ internal static class Program
         Run("H03: Failed mute/volume command surfaces error in FlyoutViewModel", TestCommandFailureSurfacing);
         Run("M04: Device session reconciliation keeps row identity across representative changes", TestStableGroupKeyReconciliation);
         Run("M09: SettingsService atomic save creates backup and recovers from corrupted JSON", TestSettingsAtomicBackupRecovery);
+        Run("R11: SettingsService preserves good .bak across corrupt -> recover -> save -> corrupt cycle", TestSettingsPreservesBackupAcrossDoubleCorruption);
         Run("H04: AudioPolicyConfigBridge ExtractMmDeviceId parses WinRT device strings", TestExtractMmDeviceId);
+        Run("R1: Fast-path session update rejected when group gained a new member", TestFastUpdateRejectsStaleGroupSubset);
+        Run("R6: AudioEngine settles pre-StartAsync enqueued commands on DisposeAsync", TestDisposeBeforeStartCancelsQueuedCommands);
+        Run("R7: Slider rapid volume drags coalesce to latest value", TestSliderVolumeCoalescing);
+        Run("R8: Partial Unknown route state never promotes to SystemDefault or CustomDevice", TestPartialUnknownRouteAggregation);
+        Run("R9: Non-system-sounds PID 0 never labeled System Sounds", TestNonSystemSoundsZeroPidNotMisnamed);
+        Run("R13: Tray tooltip shows unavailable instead of 0% when IsVolumeAvailable is false", TestTrayTooltipUnavailableVolume);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -268,6 +275,158 @@ internal static class Program
         AssertEqual("{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}", AudioPolicyConfigBridge.ExtractMmDeviceId(raw));
     }
 
+    private static void TestSettingsPreservesBackupAcrossDoubleCorruption()
+    {
+        var settings = CreateTempSettings(out var tempDir, out var settingsPath);
+        try
+        {
+            // Save v1
+            settings.Current.ShowPeakMeters = false;
+            settings.Current.HiddenDeviceIds.Add("dev-v1");
+            AssertTrue(settings.Save(), "v1 save should succeed");
+
+            // Save v2 -> rotates v1 into .bak
+            settings.Current.ShowInactiveSessions = false;
+            AssertTrue(settings.Save(), "v2 save should succeed");
+
+            // Corrupt main file
+            File.WriteAllText(settingsPath, "{ broken-1");
+
+            // Reload recovers v1 from .bak
+            var recovered = new SettingsService(settingsPath, enableRegistrySync: false);
+            AssertTrue(!recovered.Current.ShowPeakMeters, "Should recover v1 from .bak");
+
+            // Save v3: must NOT overwrite .bak with broken-1
+            recovered.Current.SyncCommunicationsDevice = false;
+            AssertTrue(recovered.Save(), "v3 save should succeed");
+
+            // Corrupt main file a second time
+            File.WriteAllText(settingsPath, "{ broken-2");
+
+            // Reload must still recover valid backup (v1) instead of broken-1
+            var recoveredAgain = new SettingsService(settingsPath, enableRegistrySync: false);
+            AssertTrue(!recoveredAgain.Current.ShowPeakMeters, "Backup must remain valid after recovery save");
+            AssertTrue(recoveredAgain.IsDeviceHidden("dev-v1"), "Backup hidden device must survive double corruption");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestFastUpdateRejectsStaleGroupSubset()
+    {
+        var sA = MakeSession("inst-A", 100, "Browser", @"C:\browser.exe", Guid.Empty);
+        var sB = MakeSession("inst-B", 101, "Browser", @"C:\browser.exe", Guid.Empty);
+        var grouped = SessionGroupingHelper.GroupAndSort(new[] { sA, sB });
+        var state = MakeState(isRoutingSupported: true, grouped.ToArray());
+
+        // Stale UI request only targeting {A} while group is now {A, B} -> must reject fast update
+        var staleSubset = new HashSet<string>(new[] { "inst-A" }, StringComparer.Ordinal);
+        AssertTrue(!AudioEngine.CanFastUpdateSessionGroup(state, "dev-1", staleSubset),
+            "Fast update must be rejected when request is only a subset of the current group");
+
+        // Exact full group {A, B} -> fast update allowed
+        var fullSet = new HashSet<string>(new[] { "inst-A", "inst-B" }, StringComparer.Ordinal);
+        AssertTrue(AudioEngine.CanFastUpdateSessionGroup(state, "dev-1", fullSet),
+            "Fast update should be allowed when request exactly matches current group");
+    }
+
+    private static void TestDisposeBeforeStartCancelsQueuedCommands()
+    {
+        var engine = new AudioEngine();
+        var refreshTask = engine.RefreshAsync();
+        engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+        AssertTrue(refreshTask.IsCompleted, "Pre-StartAsync command must settle on DisposeAsync");
+        AssertTrue(refreshTask.IsCanceled, "Pre-StartAsync command should be canceled when worker never started");
+    }
+
+    private static void TestSliderVolumeCoalescing()
+    {
+        var gate = new TaskCompletionSource<AudioCommandResult>();
+        var recordedVolumes = new List<float>();
+        var engine = new FakeAudioEngine(MakeState(isRoutingSupported: true,
+            MakeSession("inst-1", 90, "App", @"C:\app.exe", Guid.Empty)))
+        {
+            OnSetSessionVolume = v =>
+            {
+                recordedVolumes.Add(v);
+                return recordedVolumes.Count == 1 ? gate.Task : Task.FromResult(AudioCommandResult.Ok());
+            }
+        };
+
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            var session = vm.AllDevices[0].Sessions[0];
+
+            // Rapidly drag across 4 values while first call is in flight
+            session.VolumePercent = 20;
+            session.VolumePercent = 40;
+            session.VolumePercent = 60;
+            session.VolumePercent = 80;
+
+            AssertEqual(1, recordedVolumes.Count, "Only first write should be in flight during drag");
+            gate.SetResult(AudioCommandResult.Ok());
+
+            // Drain continuation synchronously (RunContinuationsAsynchronously=false on default TCS)
+            AssertEqual(2, recordedVolumes.Count, "Intermediate values 40 and 60 should be coalesced");
+            AssertEqual(0.2f, recordedVolumes[0], "First value");
+            AssertEqual(0.8f, recordedVolumes[1], "Final value must be delivered");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestPartialUnknownRouteAggregation()
+    {
+        var sUnknown = MakeSession("inst-1", 10, "App", @"C:\app.exe", Guid.Empty, routeState: PersistedRouteState.Unknown);
+        var sDefault = MakeSession("inst-2", 11, "App", @"C:\app.exe", Guid.Empty, routeState: PersistedRouteState.SystemDefault);
+        var grouped1 = SessionGroupingHelper.GroupAndSort(new[] { sUnknown, sDefault });
+        AssertEqual(PersistedRouteState.Mixed, grouped1[0].RouteState, "{Unknown, SystemDefault} must aggregate to Mixed");
+
+        var sCustom = MakeSession("inst-3", 12, "App", @"C:\app.exe", Guid.Empty, routeState: PersistedRouteState.CustomDevice, persistedDeviceId: "dev-1");
+        var grouped2 = SessionGroupingHelper.GroupAndSort(new[] { sUnknown, sCustom });
+        AssertEqual(PersistedRouteState.Mixed, grouped2[0].RouteState, "{Unknown, Custom} must aggregate to Mixed");
+    }
+
+    private static void TestNonSystemSoundsZeroPidNotMisnamed()
+    {
+        var resolver = new ProcessInfoResolver();
+        var named = resolver.Resolve(0, "MultiProcessStream", isSystemSounds: false);
+        AssertEqual("MultiProcessStream", named.DisplayName, "Non-system-sounds PID 0 should preserve session name");
+
+        var unnamed = resolver.Resolve(0, null, isSystemSounds: false);
+        AssertEqual("未知应用", unnamed.DisplayName, "Unnamed non-system-sounds PID 0 must not be named 系统声音");
+
+        var sys = resolver.Resolve(0, null, isSystemSounds: true);
+        AssertEqual("系统声音", sys.DisplayName, "True system sounds session should still be named 系统声音");
+    }
+
+    private static void TestTrayTooltipUnavailableVolume()
+    {
+        var dev = new AudioDeviceSnapshot(
+            DeviceId: "dev-1",
+            FriendlyName: "Bluetooth Headset",
+            ShortName: "BT",
+            Description: "",
+            IconPath: null,
+            Volume: 0f,
+            IsMuted: false,
+            IsDefaultMultimedia: true,
+            IsDefaultCommunications: false,
+            IsActive: true,
+            Sessions: Array.Empty<AudioSessionSnapshot>(),
+            IsVolumeAvailable: false);
+
+        string tip = EarTrumpetNext.App.App.FormatTrayTooltip(dev);
+        AssertEqual("Bluetooth Headset: 音量不可用", tip, "Unavailable volume must not display 0%");
+    }
+
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);
 
     private static SettingsService CreateTempSettings(out string tempDir, out string settingsPath)
@@ -354,6 +513,7 @@ internal static class Program
     {
         public AudioStateSnapshot CurrentState { get; private set; } = initial;
         public AudioCommandResult NextCommandResult { get; set; } = AudioCommandResult.Ok();
+        public Func<float, Task<AudioCommandResult>>? OnSetSessionVolume { get; set; }
 
         public event EventHandler<AudioStateSnapshot>? StateChanged { add { } remove { } }
         public event EventHandler<AudioPeakSnapshot>? PeaksUpdated { add { } remove { } }
@@ -363,7 +523,8 @@ internal static class Program
         public Task<AudioCommandResult> SetDeviceVolumeAsync(string deviceId, float volume) => Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> SetDeviceMuteAsync(string deviceId, bool isMuted) => Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> SetDefaultDeviceAsync(string deviceId, bool includeCommunications = true) => Task.FromResult(NextCommandResult);
-        public Task<AudioCommandResult> SetSessionVolumeAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, float volume) => Task.FromResult(NextCommandResult);
+        public Task<AudioCommandResult> SetSessionVolumeAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, float volume)
+            => OnSetSessionVolume != null ? OnSetSessionVolume(volume) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted) => Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> RouteProcessesToDeviceAsync(IReadOnlyList<int> processIds, string? targetDeviceId, bool includeCommunications = true, IReadOnlyList<string>? expectedInstanceIds = null) => Task.FromResult(NextCommandResult);
         public void SetPeakMeteringEnabled(bool enabled) { }

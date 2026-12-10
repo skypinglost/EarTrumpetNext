@@ -13,12 +13,12 @@ public sealed class AppIconCache
     private const uint ShgfiIcon = 0x000000100;
     private const uint ShgfiLargeIcon = 0x000000000;
     private const int MaxCacheEntries = 128;
-    private static readonly TimeSpan FailureRetryTtl = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan FailureRetryTtl = TimeSpan.FromSeconds(30);
 
     private sealed record CacheEntry(ImageSource? Icon, DateTime CachedAtUtc, long LastAccessTicks);
 
     private readonly ConcurrentDictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, Task<ImageSource?>> _inFlight = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<ImageSource?>> _inFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _concurrencyGate = new(4, 4);
 
     public ImageSource? TryGetCachedIcon(string? executablePath)
@@ -40,6 +40,21 @@ public sealed class AppIconCache
         return null;
     }
 
+    public bool ShouldRetryLoad(string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            return false;
+        }
+
+        if (!_cache.TryGetValue(executablePath, out var entry))
+        {
+            return true;
+        }
+
+        return entry.Icon == null && (DateTime.UtcNow - entry.CachedAtUtc) >= FailureRetryTtl;
+    }
+
     public Task<ImageSource?> GetIconAsync(string? executablePath)
     {
         if (string.IsNullOrWhiteSpace(executablePath))
@@ -56,10 +71,20 @@ public sealed class AppIconCache
             }
         }
 
-        return _inFlight.GetOrAdd(executablePath, path => LoadIconBoundedAsync(path));
+        // R10: Register a unique TCS before starting background work, and remove by exact (key, value) pair
+        // in finally so fast completion can never outrace dictionary insertion or remove another request.
+        var candidate = new TaskCompletionSource<ImageSource?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var active = _inFlight.GetOrAdd(executablePath, candidate);
+        if (!ReferenceEquals(active, candidate))
+        {
+            return active.Task;
+        }
+
+        _ = LoadAndCompleteAsync(executablePath, candidate);
+        return candidate.Task;
     }
 
-    private async Task<ImageSource?> LoadIconBoundedAsync(string path)
+    private async Task LoadAndCompleteAsync(string path, TaskCompletionSource<ImageSource?> tcs)
     {
         try
         {
@@ -70,16 +95,20 @@ public sealed class AppIconCache
                 EvictIfNeeded();
                 var now = DateTime.UtcNow;
                 _cache[path] = new CacheEntry(icon, now, now.Ticks);
-                return icon;
+                tcs.TrySetResult(icon);
             }
             finally
             {
                 _concurrencyGate.Release();
             }
         }
+        catch
+        {
+            tcs.TrySetResult(null);
+        }
         finally
         {
-            _inFlight.TryRemove(path, out _);
+            _inFlight.TryRemove(new KeyValuePair<string, TaskCompletionSource<ImageSource?>>(path, tcs));
         }
     }
 
@@ -90,7 +119,6 @@ public sealed class AppIconCache
             return;
         }
 
-        // Evict oldest 25% entries by last access time
         int toRemove = Math.Max(1, MaxCacheEntries / 4);
         var oldestKeys = _cache
             .OrderBy(kv => kv.Value.LastAccessTicks)

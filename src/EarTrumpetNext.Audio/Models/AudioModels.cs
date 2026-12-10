@@ -54,7 +54,9 @@ public sealed record AudioSessionSnapshot(
     PersistedRouteState RouteState = PersistedRouteState.Unknown,
     bool HasMixedVolume = false,
     bool HasMixedMute = false,
-    string? PackageFamilyName = null);
+    string? PackageFamilyName = null,
+    bool IsMultiProcessSession = false,
+    bool IsVolumeAvailable = true);
 
 public sealed record AudioDeviceSnapshot(
     string DeviceId,
