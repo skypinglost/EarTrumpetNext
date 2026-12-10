@@ -1161,8 +1161,8 @@ public sealed class AudioEngine : IAudioEngine
         }
 
         // F7 / N5 / M1: Consume explicit device removal / inactive evidence atomically BEFORE evicting,
-        // matching exact (deviceId, seq) pairs so concurrent OnDeviceAdded/Active re-activation never gets evicted.
-        foreach (var kv in _confirmedRemovedDeviceIds.ToArray())
+        // iterating ONLY removedSnapshot captured before enumeration so newer seq2 events wait for the next pass.
+        foreach (var kv in removedSnapshot)
         {
             if (!seenDeviceIds.Contains(kv.Key))
             {

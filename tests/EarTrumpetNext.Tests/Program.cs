@@ -1608,6 +1608,31 @@ internal static class Program
             engine.RefreshAsync().GetAwaiter().GetResult();
             AssertTrue(!engine.CurrentState.Devices.Any(d => d.DeviceId == "dev-A"),
                 "Next refresh should consume newer seq2 and evict dev-A");
+
+            // Case 3: Partial-enumeration path (EnumAudioEndpoints succeeds, Item(0)=dev-A fails):
+            // Re-add dev-A so it's tracked again, then capture seq1, re-add+remove(seq2) inside EnumAudioEndpoints while Item(0) fails.
+            enumerator.EnumAudioEndpointsHResult = 0;
+            enumerator.ItemOverride = null;
+            enumerator.NotifyDeviceAdded("dev-A");
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertEqual(2, engine.CurrentState.Devices.Count, "dev-A should be tracked again before partial-enum test");
+
+            enumerator.NotifyDeviceRemoved("dev-A");
+            enumerator.ItemOverride = idx => idx == 0 ? (eFail, null) : (0, devB);
+            enumerator.OnBeforeEnumAudioEndpoints = () =>
+            {
+                enumerator.OnBeforeEnumAudioEndpoints = null;
+                enumerator.NotifyDeviceAdded("dev-A");
+                enumerator.NotifyDeviceRemoved("dev-A");
+            };
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(engine.CurrentState.Devices.Any(d => d.DeviceId == "dev-A"),
+                "Partial enumeration with stale seq1 must NOT consume newer seq2 or evict dev-A");
+
+            // Next partial-enum refresh captures and consumes seq2
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(!engine.CurrentState.Devices.Any(d => d.DeviceId == "dev-A"),
+                "Next partial-enum refresh should consume seq2 and evict dev-A");
         }
         finally
         {
