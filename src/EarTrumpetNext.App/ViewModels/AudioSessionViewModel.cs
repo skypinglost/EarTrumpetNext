@@ -1,3 +1,4 @@
+using System.Windows;
 using System.Windows.Media;
 using EarTrumpetNext.App.Services;
 using EarTrumpetNext.Audio;
@@ -17,6 +18,7 @@ public sealed class AudioSessionViewModel : ObservableObject
     private readonly IAudioEngine _engine;
     private readonly SettingsService _settings;
     private readonly AppIconCache _iconCache;
+    private readonly Action<string?> _reportTransientError;
 
     private string _displayName = string.Empty;
     private string _processName = string.Empty;
@@ -27,10 +29,16 @@ public sealed class AudioSessionViewModel : ObservableObject
     private double _peakLevel;
     private bool _isActive;
     private string? _persistedDeviceId;
+    private PersistedRouteState _routeState;
     private bool _isSystemSounds;
+    private bool _isRoutingSupported;
+    private bool _hasMixedVolume;
+    private bool _hasMixedMute;
     private bool _suppressAudioPush;
+    private int _iconRequestVersion;
 
-    public string InstanceId { get; }
+    public string GroupKey { get; }
+    public string InstanceId { get; private set; }
     public string DeviceId { get; private set; }
     public int ProcessId { get; private set; }
     public IReadOnlyList<string> GroupedInstanceIds { get; private set; } = Array.Empty<string>();
@@ -74,7 +82,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         }
     }
 
-    public bool CanRoute => !IsSystemSounds && GroupedProcessIds.Count > 0;
+    public bool CanRoute => _isRoutingSupported && !IsSystemSounds && GroupedProcessIds.Count > 0;
 
     public bool IsActive
     {
@@ -90,11 +98,41 @@ public sealed class AudioSessionViewModel : ObservableObject
             if (SetProperty(ref _persistedDeviceId, value))
             {
                 OnPropertyChanged(nameof(HasCustomRoute));
+                OnPropertyChanged(nameof(RouteBadgeText));
             }
         }
     }
 
-    public bool HasCustomRoute => !string.IsNullOrWhiteSpace(PersistedDeviceId);
+    public PersistedRouteState RouteState
+    {
+        get => _routeState;
+        private set
+        {
+            if (SetProperty(ref _routeState, value))
+            {
+                OnPropertyChanged(nameof(HasCustomRoute));
+                OnPropertyChanged(nameof(RouteBadgeText));
+            }
+        }
+    }
+
+    public bool HasCustomRoute =>
+        RouteState == PersistedRouteState.CustomDevice ||
+        RouteState == PersistedRouteState.Mixed;
+
+    public string RouteBadgeText => RouteState == PersistedRouteState.Mixed ? "部分定向" : "已定向";
+
+    public bool HasMixedVolume
+    {
+        get => _hasMixedVolume;
+        private set => SetProperty(ref _hasMixedVolume, value);
+    }
+
+    public bool HasMixedMute
+    {
+        get => _hasMixedMute;
+        private set => SetProperty(ref _hasMixedMute, value);
+    }
 
     public double VolumePercent
     {
@@ -108,7 +146,7 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(SpeakerGlyph));
                 if (!_suppressAudioPush)
                 {
-                    _ = _engine.SetSessionVolumeAsync(DeviceId, GroupedInstanceIds, (float)(clamped / 100.0));
+                    _ = PushVolumeAsync((float)(clamped / 100.0));
                     if (IsMuted && clamped > 0)
                     {
                         IsMuted = false;
@@ -129,7 +167,7 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(IconOpacity));
                 if (!_suppressAudioPush)
                 {
-                    _ = _engine.SetSessionMuteAsync(DeviceId, GroupedInstanceIds, value);
+                    _ = PushMuteAsync(value);
                 }
             }
         }
@@ -161,15 +199,20 @@ public sealed class AudioSessionViewModel : ObservableObject
 
     public AudioSessionViewModel(
         AudioSessionSnapshot snapshot,
+        bool isRoutingSupported,
         IAudioEngine engine,
         SettingsService settings,
-        AppIconCache iconCache)
+        AppIconCache iconCache,
+        Action<string?> reportTransientError)
     {
+        GroupKey = string.IsNullOrWhiteSpace(snapshot.GroupKey) ? snapshot.InstanceId : snapshot.GroupKey;
         InstanceId = snapshot.InstanceId;
         DeviceId = snapshot.DeviceId;
+        _isRoutingSupported = isRoutingSupported;
         _engine = engine;
         _settings = settings;
         _iconCache = iconCache;
+        _reportTransientError = reportTransientError;
 
         ToggleMuteCommand = new RelayCommand(() => IsMuted = !IsMuted);
         RouteToDeviceCommand = new RelayCommand(param =>
@@ -180,14 +223,15 @@ public sealed class AudioSessionViewModel : ObservableObject
             }
 
             string? targetDeviceId = param as string;
-            _ = _engine.RouteProcessesToDeviceAsync(GroupedProcessIds, targetDeviceId, _settings.Current.SyncCommunicationsDevice);
+            _ = PushRouteAsync(targetDeviceId);
         });
 
-        UpdateFrom(snapshot);
+        UpdateFrom(snapshot, isRoutingSupported);
     }
 
-    public void UpdateFrom(AudioSessionSnapshot snapshot)
+    public void UpdateFrom(AudioSessionSnapshot snapshot, bool isRoutingSupported)
     {
+        InstanceId = snapshot.InstanceId;
         DeviceId = snapshot.DeviceId;
         ProcessId = snapshot.ProcessId;
         GroupedInstanceIds = snapshot.GroupedInstanceIds;
@@ -196,13 +240,21 @@ public sealed class AudioSessionViewModel : ObservableObject
         ProcessName = snapshot.ProcessName;
         IsSystemSounds = snapshot.IsSystemSounds;
         IsActive = snapshot.State == AudioSessionVisualState.Active;
+        RouteState = snapshot.RouteState;
         PersistedDeviceId = snapshot.PersistedDeviceId;
+        HasMixedVolume = snapshot.HasMixedVolume;
+        HasMixedMute = snapshot.HasMixedMute;
+
+        if (_isRoutingSupported != isRoutingSupported)
+        {
+            _isRoutingSupported = isRoutingSupported;
+        }
         OnPropertyChanged(nameof(CanRoute));
 
         if (!string.Equals(_executablePath, snapshot.ExecutablePath, StringComparison.OrdinalIgnoreCase))
         {
             _executablePath = snapshot.ExecutablePath;
-            Icon = _iconCache.GetIcon(_executablePath);
+            LoadIconAsync(_executablePath);
         }
 
         _suppressAudioPush = true;
@@ -228,6 +280,82 @@ public sealed class AudioSessionViewModel : ObservableObject
         finally
         {
             _suppressAudioPush = false;
+        }
+    }
+
+    private async void LoadIconAsync(string? path)
+    {
+        int version = ++_iconRequestVersion;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            Icon = null;
+            return;
+        }
+
+        var cached = _iconCache.TryGetCachedIcon(path);
+        if (cached != null)
+        {
+            Icon = cached;
+            return;
+        }
+
+        try
+        {
+            var loaded = await _iconCache.GetIconAsync(path);
+            if (version == _iconRequestVersion && string.Equals(_executablePath, path, StringComparison.OrdinalIgnoreCase))
+            {
+                var dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher != null && !dispatcher.CheckAccess())
+                {
+                    _ = dispatcher.BeginInvoke(() =>
+                    {
+                        if (version == _iconRequestVersion && string.Equals(_executablePath, path, StringComparison.OrdinalIgnoreCase))
+                        {
+                            Icon = loaded;
+                        }
+                    });
+                }
+                else
+                {
+                    Icon = loaded;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore icon load failures
+        }
+    }
+
+    private async Task PushVolumeAsync(float volume)
+    {
+        var result = await _engine.SetSessionVolumeAsync(DeviceId, GroupedInstanceIds, volume);
+        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        {
+            _reportTransientError(result.Message);
+        }
+    }
+
+    private async Task PushMuteAsync(bool muted)
+    {
+        var result = await _engine.SetSessionMuteAsync(DeviceId, GroupedInstanceIds, muted);
+        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        {
+            _reportTransientError(result.Message);
+        }
+    }
+
+    private async Task PushRouteAsync(string? targetDeviceId)
+    {
+        var result = await _engine.RouteProcessesToDeviceAsync(
+            GroupedProcessIds,
+            targetDeviceId,
+            _settings.Current.SyncCommunicationsDevice,
+            expectedInstanceIds: GroupedInstanceIds);
+
+        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        {
+            _reportTransientError(result.Message);
         }
     }
 }

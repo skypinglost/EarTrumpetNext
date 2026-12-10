@@ -24,6 +24,7 @@ public partial class App : Application
     private FlyoutWindow? _flyoutWindow;
     private SettingsWindow? _settingsWindow;
     private ContextMenu? _trayContextMenu;
+    private bool _isShuttingDown;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -134,7 +135,7 @@ public partial class App : Application
         settingsItem.Click += (_, _) => OpenSettingsWindow();
 
         var exitItem = new MenuItem { Header = "退出 EarTrumpetNext" };
-        exitItem.Click += (_, _) => Shutdown();
+        exitItem.Click += (_, _) => _ = RequestShutdownAsync();
 
         _trayContextMenu.Items.Add(openItem);
         _trayContextMenu.Items.Add(refreshItem);
@@ -186,17 +187,64 @@ public partial class App : Application
         return $"{device.FriendlyName}: {state}";
     }
 
+    private async Task RequestShutdownAsync()
+    {
+        if (_isShuttingDown)
+        {
+            return;
+        }
+
+        _isShuttingDown = true;
+
+        _trayIconService?.Dispose();
+        _trayIconService = null;
+
+        _flyoutWindow?.AllowCloseForShutdown();
+        _flyoutWindow?.Close();
+        _flyoutWindow = null;
+
+        _settingsWindow?.Close();
+        _settingsWindow = null;
+
+        _flyoutViewModel?.Dispose();
+        _flyoutViewModel = null;
+
+        _themeService?.Dispose();
+        _themeService = null;
+
+        if (_audioEngine != null)
+        {
+            var engine = _audioEngine;
+            _audioEngine = null;
+            try
+            {
+                await engine.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2.5));
+            }
+            catch
+            {
+                // Ignore shutdown timeout
+            }
+        }
+
+        Shutdown();
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         _trayIconService?.Dispose();
+        _flyoutWindow?.AllowCloseForShutdown();
         _flyoutViewModel?.Dispose();
         _themeService?.Dispose();
 
         if (_audioEngine != null)
         {
+            var engine = _audioEngine;
+            _audioEngine = null;
             try
             {
-                _audioEngine.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2));
+                // Fallback if OS / SessionEnding triggered Exit directly without RequestShutdownAsync.
+                // AudioEngine.DisposeAsync uses ConfigureAwait(false), so Task.Run avoids UI context deadlock.
+                Task.Run(() => engine.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(2));
             }
             catch
             {

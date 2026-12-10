@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace EarTrumpetNext.App.Services;
 
@@ -17,12 +18,17 @@ public sealed class TrayIconService : IDisposable
     private const uint NifMessage = 0x00000001;
     private const uint NifIcon = 0x00000002;
     private const uint NifTip = 0x00000004;
+    private const uint LcsSrgb = 0x73524742; // 'sRGB'
+    private const int MaxAddRetries = 10;
 
     private readonly HwndSource _messageWindow;
     private readonly uint _taskbarCreatedMsg;
+    private readonly DispatcherTimer _addRetryTimer;
     private IntPtr _currentHIcon;
+    private bool _ownsCurrentHIcon;
     private bool _added;
     private bool _disposed;
+    private int _addRetryCount;
 
     private float _lastVolume = -1f;
     private bool _lastMuted;
@@ -46,16 +52,30 @@ public sealed class TrayIconService : IDisposable
 
         _messageWindow = new HwndSource(parameters);
         _messageWindow.AddHook(WndProc);
+
+        _addRetryTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(1500)
+        };
+        _addRetryTimer.Tick += OnAddRetryTick;
     }
+
+    public bool IsAdded => _added;
 
     public void Initialize(float volume, bool isMuted, bool isLightTaskbar, string tooltip)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         _tooltip = TruncateTooltip(tooltip);
         _lastVolume = volume;
         _lastMuted = isMuted;
         _lastLightTaskbar = isLightTaskbar;
 
         UpdateHIcon(volume, isMuted, isLightTaskbar);
+        EnsureFallbackIconIfNeeded();
         AddOrUpdateIcon(add: true);
     }
 
@@ -70,10 +90,11 @@ public sealed class TrayIconService : IDisposable
         int oldBucket = GetVolumeBucket(_lastVolume, _lastMuted);
         int newBucket = GetVolumeBucket(volume, isMuted);
 
-        bool iconChanged = oldBucket != newBucket || _lastLightTaskbar != isLightTaskbar;
+        bool iconChanged = oldBucket != newBucket || _lastLightTaskbar != isLightTaskbar || _currentHIcon == IntPtr.Zero;
         bool tipChanged = !string.Equals(_tooltip, safeTip, StringComparison.Ordinal);
 
-        if (!iconChanged && !tipChanged)
+        // If the tray icon was never added (e.g. Explorer wasn't ready), always retry adding.
+        if (!iconChanged && !tipChanged && _added)
         {
             return;
         }
@@ -86,33 +107,70 @@ public sealed class TrayIconService : IDisposable
         if (iconChanged)
         {
             UpdateHIcon(volume, isMuted, isLightTaskbar);
+            EnsureFallbackIconIfNeeded();
         }
 
         AddOrUpdateIcon(add: !_added);
     }
 
+    private void OnAddRetryTick(object? sender, EventArgs e)
+    {
+        if (_disposed || _added)
+        {
+            _addRetryTimer.Stop();
+            return;
+        }
+
+        _addRetryCount++;
+        EnsureFallbackIconIfNeeded();
+        AddOrUpdateIcon(add: true);
+
+        if (_added || _addRetryCount >= MaxAddRetries)
+        {
+            _addRetryTimer.Stop();
+        }
+    }
+
     private void AddOrUpdateIcon(bool add)
     {
+        uint flags = NifMessage | NifTip;
+        if (_currentHIcon != IntPtr.Zero)
+        {
+            flags |= NifIcon;
+        }
+
         var data = new NotifyIconData
         {
             CbSize = (uint)Marshal.SizeOf<NotifyIconData>(),
             HWnd = _messageWindow.Handle,
             UId = 1,
-            UFlags = NifMessage | NifIcon | NifTip,
+            UFlags = flags,
             UCallbackMessage = WmAppCallback,
             HIcon = _currentHIcon,
-            SzTip = _tooltip
+            SzTip = _tooltip,
+            SzInfo = string.Empty,
+            SzInfoTitle = string.Empty
         };
 
         bool ok = Shell_NotifyIconW(add ? NimAdd : NimModify, ref data);
-        if (add && ok)
+        if (add)
         {
-            _added = true;
+            _added = ok;
         }
-        else if (!add && !ok)
+        else if (!ok)
         {
             // Explorer may have restarted — try re-adding
             _added = Shell_NotifyIconW(NimAdd, ref data);
+        }
+
+        if (_added)
+        {
+            _addRetryCount = 0;
+            _addRetryTimer.Stop();
+        }
+        else if (_addRetryCount < MaxAddRetries && !_addRetryTimer.IsEnabled)
+        {
+            _addRetryTimer.Start();
         }
     }
 
@@ -159,10 +217,28 @@ public sealed class TrayIconService : IDisposable
         }
 
         IntPtr oldIcon = _currentHIcon;
+        bool ownedOld = _ownsCurrentHIcon;
         _currentHIcon = newIcon;
-        if (oldIcon != IntPtr.Zero)
+        _ownsCurrentHIcon = true;
+        if (ownedOld && oldIcon != IntPtr.Zero)
         {
             DestroyIcon(oldIcon);
+        }
+    }
+
+    private void EnsureFallbackIconIfNeeded()
+    {
+        if (_currentHIcon != IntPtr.Zero)
+        {
+            return;
+        }
+
+        // System shared IDI_APPLICATION icon (do not DestroyIcon shared handles)
+        IntPtr fallback = LoadIconW(IntPtr.Zero, (IntPtr)32512);
+        if (fallback != IntPtr.Zero)
+        {
+            _currentHIcon = fallback;
+            _ownsCurrentHIcon = false;
         }
     }
 
@@ -282,7 +358,8 @@ public sealed class TrayIconService : IDisposable
             BRedMask = 0x00FF0000,
             BGreenMask = 0x0000FF00,
             BBlueMask = 0x000000FF,
-            BAlphaMask = 0xFF000000
+            BAlphaMask = 0xFF000000,
+            BCSType = LcsSrgb
         };
 
         IntPtr hdc = GetDC(IntPtr.Zero);
@@ -325,6 +402,9 @@ public sealed class TrayIconService : IDisposable
         }
 
         _disposed = true;
+        _addRetryTimer.Stop();
+        _addRetryTimer.Tick -= OnAddRetryTick;
+
         if (_added)
         {
             var data = new NotifyIconData
@@ -337,18 +417,19 @@ public sealed class TrayIconService : IDisposable
             _added = false;
         }
 
-        if (_currentHIcon != IntPtr.Zero)
+        if (_ownsCurrentHIcon && _currentHIcon != IntPtr.Zero)
         {
             DestroyIcon(_currentHIcon);
-            _currentHIcon = IntPtr.Zero;
         }
+        _currentHIcon = IntPtr.Zero;
+        _ownsCurrentHIcon = false;
 
         _messageWindow.RemoveHook(WndProc);
         _messageWindow.Dispose();
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct NotifyIconData
+    internal struct NotifyIconData
     {
         public uint CbSize;
         public IntPtr HWnd;
@@ -358,10 +439,20 @@ public sealed class TrayIconService : IDisposable
         public IntPtr HIcon;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
         public string SzTip;
+        public uint DwState;
+        public uint DwStateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+        public string SzInfo;
+        public uint UTimeoutOrVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string SzInfoTitle;
+        public uint DwInfoFlags;
+        public Guid GuidItem;
+        public IntPtr HBalloonIcon;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct IconInfo
+    internal struct IconInfo
     {
         [MarshalAs(UnmanagedType.Bool)]
         public bool FIcon;
@@ -372,7 +463,23 @@ public sealed class TrayIconService : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct BitmapV5Header
+    internal struct CieXyz
+    {
+        public int X;
+        public int Y;
+        public int Z;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct CieXyzTriple
+    {
+        public CieXyz Red;
+        public CieXyz Green;
+        public CieXyz Blue;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct BitmapV5Header
     {
         public uint BSize;
         public int BWidth;
@@ -390,11 +497,7 @@ public sealed class TrayIconService : IDisposable
         public uint BBlueMask;
         public uint BAlphaMask;
         public uint BCSType;
-        public long BEndpoints1;
-        public long BEndpoints2;
-        public long BEndpoints3;
-        public long BEndpoints4;
-        public int BEndpoints5;
+        public CieXyzTriple BEndpoints;
         public uint BGammaRed;
         public uint BGammaGreen;
         public uint BGammaBlue;
@@ -433,4 +536,7 @@ public sealed class TrayIconService : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr LoadIconW(IntPtr hInstance, IntPtr lpIconName);
 }

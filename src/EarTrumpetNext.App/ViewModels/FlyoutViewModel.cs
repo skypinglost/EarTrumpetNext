@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Windows;
+using System.Windows.Threading;
 using EarTrumpetNext.App.Services;
 using EarTrumpetNext.Audio;
 using EarTrumpetNext.Audio.Models;
@@ -11,11 +12,20 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     private readonly IAudioEngine _engine;
     private readonly SettingsService _settings;
     private readonly AppIconCache _iconCache;
+    private readonly DispatcherTimer _transientErrorTimer;
 
     private bool _isConnected = true;
-    private string? _statusMessage;
+    private string? _engineErrorMessage;
+    private string? _transientErrorMessage;
     private bool _showHiddenDevices;
     private int _hiddenDeviceCount;
+    private volatile bool _isFlyoutOpen;
+
+    // M01: Coalesce latest snapshot & peak frame on UI thread so stale frames never pile up
+    private AudioStateSnapshot? _pendingSnapshot;
+    private int _snapshotDispatchScheduled;
+    private AudioPeakSnapshot? _pendingPeaks;
+    private int _peaksDispatchScheduled;
 
     public ObservableCollection<AudioDeviceViewModel> VisibleDevices { get; } = new();
     public ObservableCollection<AudioDeviceViewModel> AllDevices { get; } = new();
@@ -26,17 +36,9 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _isConnected, value);
     }
 
-    public string? StatusMessage
-    {
-        get => _statusMessage;
-        private set
-        {
-            if (SetProperty(ref _statusMessage, value))
-            {
-                OnPropertyChanged(nameof(HasStatusMessage));
-            }
-        }
-    }
+    public string? StatusMessage => !string.IsNullOrWhiteSpace(_engineErrorMessage)
+        ? _engineErrorMessage
+        : _transientErrorMessage;
 
     public bool HasStatusMessage => !string.IsNullOrWhiteSpace(StatusMessage);
 
@@ -80,6 +82,12 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         _settings = settings;
         _iconCache = iconCache;
 
+        _transientErrorTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(3.5)
+        };
+        _transientErrorTimer.Tick += OnTransientErrorTimerTick;
+
         RefreshCommand = new RelayCommand(() => _ = _engine.RefreshAsync());
         ToggleShowHiddenCommand = new RelayCommand(() => ShowHiddenDevices = !ShowHiddenDevices);
         OpenSettingsCommand = new RelayCommand(() => SettingsRequested?.Invoke(this, EventArgs.Empty));
@@ -94,11 +102,14 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
     public void OnFlyoutOpened()
     {
+        _isFlyoutOpen = true;
         _engine.SetPeakMeteringEnabled(_settings.Current.ShowPeakMeters);
     }
 
     public void OnFlyoutClosed()
     {
+        _isFlyoutOpen = false;
+        Interlocked.Exchange(ref _pendingPeaks, null);
         _engine.SetPeakMeteringEnabled(false);
         foreach (var dev in AllDevices)
         {
@@ -108,37 +119,109 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
     public IReadOnlyList<RouteTargetItem> BuildRouteTargets(AudioSessionViewModel session)
     {
+        // H04: Only check "跟随系统默认" when RouteState is confirmed SystemDefault (never when Unknown/Mixed)
+        bool isSystemDefault = session.RouteState == PersistedRouteState.SystemDefault;
         var list = new List<RouteTargetItem>
         {
-            new(null, "跟随系统默认", string.IsNullOrWhiteSpace(session.PersistedDeviceId))
+            new(null, "跟随系统默认", isSystemDefault)
         };
 
         foreach (var dev in AllDevices)
         {
-            bool isCurrent = string.Equals(session.PersistedDeviceId, dev.DeviceId, StringComparison.OrdinalIgnoreCase);
+            bool isCurrent = session.RouteState == PersistedRouteState.CustomDevice &&
+                string.Equals(session.PersistedDeviceId, dev.DeviceId, StringComparison.OrdinalIgnoreCase);
             list.Add(new RouteTargetItem(dev.DeviceId, dev.FriendlyName, isCurrent));
         }
 
         return list;
     }
 
-    private void OnEngineStateChanged(object? sender, AudioStateSnapshot snapshot)
+    private void ReportTransientError(string? message)
     {
-        Application.Current?.Dispatcher.BeginInvoke(() => ApplySnapshot(snapshot));
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
+        {
+            _ = dispatcher.BeginInvoke(() => ReportTransientError(message));
+            return;
+        }
+
+        _transientErrorMessage = message;
+        OnPropertyChanged(nameof(StatusMessage));
+        OnPropertyChanged(nameof(HasStatusMessage));
+
+        _transientErrorTimer.Stop();
+        if (!string.IsNullOrWhiteSpace(message))
+        {
+            _transientErrorTimer.Start();
+        }
     }
 
-    private void OnEnginePeaksUpdated(object? sender, AudioPeakSnapshot peaks)
+    private void OnTransientErrorTimerTick(object? sender, EventArgs e)
     {
-        if (!_settings.Current.ShowPeakMeters)
+        _transientErrorTimer.Stop();
+        _transientErrorMessage = null;
+        OnPropertyChanged(nameof(StatusMessage));
+        OnPropertyChanged(nameof(HasStatusMessage));
+    }
+
+    private void OnEngineStateChanged(object? sender, AudioStateSnapshot snapshot)
+    {
+        Interlocked.Exchange(ref _pendingSnapshot, snapshot);
+        if (Interlocked.Exchange(ref _snapshotDispatchScheduled, 1) != 0)
         {
             return;
         }
 
-        Application.Current?.Dispatcher.BeginInvoke(() =>
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null)
         {
+            Interlocked.Exchange(ref _snapshotDispatchScheduled, 0);
+            return;
+        }
+
+        _ = dispatcher.BeginInvoke(() =>
+        {
+            Interlocked.Exchange(ref _snapshotDispatchScheduled, 0);
+            var latest = Interlocked.Exchange(ref _pendingSnapshot, null);
+            if (latest != null)
+            {
+                ApplySnapshot(latest);
+            }
+        });
+    }
+
+    private void OnEnginePeaksUpdated(object? sender, AudioPeakSnapshot peaks)
+    {
+        if (!_isFlyoutOpen || !_settings.Current.ShowPeakMeters)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _pendingPeaks, peaks);
+        if (Interlocked.Exchange(ref _peaksDispatchScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null)
+        {
+            Interlocked.Exchange(ref _peaksDispatchScheduled, 0);
+            return;
+        }
+
+        _ = dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            Interlocked.Exchange(ref _peaksDispatchScheduled, 0);
+            var latest = Interlocked.Exchange(ref _pendingPeaks, null);
+            if (!_isFlyoutOpen || latest == null)
+            {
+                return;
+            }
+
             foreach (var device in VisibleDevices)
             {
-                device.ApplyPeaks(peaks);
+                device.ApplyPeaks(latest);
             }
         });
     }
@@ -148,6 +231,10 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         Application.Current?.Dispatcher.BeginInvoke(() =>
         {
             OnPropertyChanged(nameof(ShowPeakMeters));
+            if (_isFlyoutOpen)
+            {
+                _engine.SetPeakMeteringEnabled(_settings.Current.ShowPeakMeters);
+            }
             ApplySnapshot(_engine.CurrentState);
         });
     }
@@ -155,8 +242,14 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     private void ApplySnapshot(AudioStateSnapshot snapshot)
     {
         IsConnected = snapshot.IsConnected;
-        StatusMessage = snapshot.ErrorMessage;
+        if (!string.Equals(_engineErrorMessage, snapshot.ErrorMessage, StringComparison.Ordinal))
+        {
+            _engineErrorMessage = snapshot.ErrorMessage;
+            OnPropertyChanged(nameof(StatusMessage));
+            OnPropertyChanged(nameof(HasStatusMessage));
+        }
 
+        bool isRoutingSupported = snapshot.IsPerAppRoutingSupported;
         var existingById = AllDevices.ToDictionary(d => d.DeviceId, StringComparer.OrdinalIgnoreCase);
         var incomingIds = new HashSet<string>(snapshot.Devices.Select(d => d.DeviceId), StringComparer.OrdinalIgnoreCase);
 
@@ -173,7 +266,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
             var snap = snapshot.Devices[i];
             if (existingById.TryGetValue(snap.DeviceId, out var existing))
             {
-                existing.UpdateFrom(snap);
+                existing.UpdateFrom(snap, isRoutingSupported);
                 int currentIdx = AllDevices.IndexOf(existing);
                 if (currentIdx >= 0 && currentIdx != i)
                 {
@@ -182,7 +275,14 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
             }
             else
             {
-                var created = new AudioDeviceViewModel(snap, _engine, _settings, _iconCache);
+                var created = new AudioDeviceViewModel(
+                    snap,
+                    isRoutingSupported,
+                    _engine,
+                    _settings,
+                    _iconCache,
+                    ReportTransientError);
+
                 if (i <= AllDevices.Count)
                 {
                     AllDevices.Insert(i, created);
@@ -254,6 +354,8 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        _transientErrorTimer.Stop();
+        _transientErrorTimer.Tick -= OnTransientErrorTimerTick;
         _engine.StateChanged -= OnEngineStateChanged;
         _engine.PeaksUpdated -= OnEnginePeaksUpdated;
         _settings.SettingsChanged -= OnSettingsChanged;

@@ -14,6 +14,25 @@ public enum AudioSessionVisualState
     Expired = 2
 }
 
+public enum PersistedRouteState
+{
+    Unknown = 0,
+    SystemDefault = 1,
+    CustomDevice = 2,
+    Mixed = 3
+}
+
+public sealed record AudioCommandResult(
+    bool Succeeded,
+    bool PartiallySucceeded = false,
+    int HResult = 0,
+    string? Message = null)
+{
+    public static AudioCommandResult Ok() => new(true, false, 0, null);
+    public static AudioCommandResult Fail(int hResult, string message) => new(false, false, hResult, message);
+    public static AudioCommandResult Partial(int hResult, string message) => new(false, true, hResult, message);
+}
+
 public sealed record AudioSessionSnapshot(
     string SessionId,
     string InstanceId,
@@ -30,7 +49,12 @@ public sealed record AudioSessionSnapshot(
     string? PersistedDeviceId,
     Guid GroupingParam,
     IReadOnlyList<string> GroupedInstanceIds,
-    IReadOnlyList<int> GroupedProcessIds);
+    IReadOnlyList<int> GroupedProcessIds,
+    string GroupKey = "",
+    PersistedRouteState RouteState = PersistedRouteState.Unknown,
+    bool HasMixedVolume = false,
+    bool HasMixedMute = false,
+    string? PackageFamilyName = null);
 
 public sealed record AudioDeviceSnapshot(
     string DeviceId,
@@ -43,7 +67,8 @@ public sealed record AudioDeviceSnapshot(
     bool IsDefaultMultimedia,
     bool IsDefaultCommunications,
     bool IsActive,
-    IReadOnlyList<AudioSessionSnapshot> Sessions);
+    IReadOnlyList<AudioSessionSnapshot> Sessions,
+    bool IsVolumeAvailable = true);
 
 public sealed record AudioStateSnapshot(
     long Version,
@@ -52,7 +77,9 @@ public sealed record AudioStateSnapshot(
     string? ErrorMessage,
     string? DefaultMultimediaDeviceId,
     string? DefaultCommunicationsDeviceId,
-    IReadOnlyList<AudioDeviceSnapshot> Devices);
+    IReadOnlyList<AudioDeviceSnapshot> Devices,
+    bool IsPerAppRoutingSupported = false,
+    int PerAppRoutingInitHResult = 0);
 
 public sealed record AudioPeakSnapshot(
     IReadOnlyDictionary<string, float> DevicePeaks,

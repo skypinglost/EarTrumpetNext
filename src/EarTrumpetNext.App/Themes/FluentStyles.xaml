@@ -94,19 +94,6 @@
                                 VerticalAlignment="Center"
                                 Margin="8,0"/>
 
-                        <!-- Live Peak Meter Underlay -->
-                        <Border Height="4"
-                                CornerRadius="2"
-                                Background="{DynamicResource PeakMeterBrush}"
-                                VerticalAlignment="Center"
-                                Margin="8,0"
-                                RenderTransformOrigin="0,0.5"
-                                Visibility="{TemplateBinding ShowPeakMeter, Converter={StaticResource BoolToVis}}">
-                            <Border.RenderTransform>
-                                <ScaleTransform ScaleX="{Binding PeakLevel, RelativeSource={RelativeSource TemplatedParent}}"/>
-                            </Border.RenderTransform>
-                        </Border>
-
                         <!-- Interactive Track + Accent Fill + Crisp Win11 Thumb -->
                         <Track x:Name="PART_Track" VerticalAlignment="Center">
                             <Track.DecreaseRepeatButton>
@@ -161,6 +148,20 @@
                                 </Thumb>
                             </Track.Thumb>
                         </Track>
+
+                        <!-- M07: Live Peak Meter rendered in a dedicated 2px lane beneath the track, never occluded by Accent fill -->
+                        <Border Height="2"
+                                CornerRadius="1"
+                                Background="{DynamicResource PeakMeterBrush}"
+                                VerticalAlignment="Bottom"
+                                Margin="8,0,8,2"
+                                IsHitTestVisible="False"
+                                RenderTransformOrigin="0,0.5"
+                                Visibility="{TemplateBinding ShowPeakMeter, Converter={StaticResource BoolToVis}}">
+                            <Border.RenderTransform>
+                                <ScaleTransform ScaleX="{Binding PeakLevel, RelativeSource={RelativeSource TemplatedParent}}"/>
+                            </Border.RenderTransform>
+                        </Border>
                     </Grid>
                 </ControlTemplate>
             </Setter.Value>

@@ -1,6 +1,8 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using EarTrumpetNext.App.Services;
 using EarTrumpetNext.App.ViewModels;
 
@@ -11,7 +13,9 @@ public partial class FlyoutWindow : Window
     private readonly FlyoutViewModel _viewModel;
     private readonly ThemeService _themeService;
     private DateTime _lastDeactivatedUtc = DateTime.MinValue;
-    private bool _isContextMenuOpen;
+    private int _openContextMenuCount;
+    private bool _allowClose;
+    private IntPtr _anchorMonitor;
 
     public FlyoutWindow(FlyoutViewModel viewModel, ThemeService themeService)
     {
@@ -27,11 +31,34 @@ public partial class FlyoutWindow : Window
         {
             if (IsVisible)
             {
-                FlyoutPositioner.PositionNearTray(this);
+                FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
             }
         };
         Deactivated += OnWindowDeactivated;
-        _themeService.ThemeChanged += (_, _) => _themeService.ApplyWindowBackdrop(this);
+        _themeService.ThemeChanged += OnThemeChanged;
+        Closed += (_, _) => _themeService.ThemeChanged -= OnThemeChanged;
+    }
+
+    public void AllowCloseForShutdown()
+    {
+        _allowClose = true;
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (!_allowClose)
+        {
+            e.Cancel = true;
+            HideFlyout();
+            return;
+        }
+
+        base.OnClosing(e);
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e)
+    {
+        _themeService.ApplyWindowBackdrop(this);
     }
 
     /// <summary>
@@ -66,14 +93,21 @@ public partial class FlyoutWindow : Window
 
     public void ShowFlyout()
     {
+        _anchorMonitor = FlyoutPositioner.CaptureAnchorMonitor();
         _viewModel.OnFlyoutOpened();
         UpdateLayout();
-        FlyoutPositioner.PositionNearTray(this);
+        FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
         Show();
         Activate();
         Focus();
         // Reposition once layout pass finishes so dynamic height aligns cleanly with taskbar
-        Dispatcher.BeginInvoke(() => FlyoutPositioner.PositionNearTray(this));
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (IsVisible)
+            {
+                FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
+            }
+        });
     }
 
     public void HideFlyout()
@@ -89,13 +123,38 @@ public partial class FlyoutWindow : Window
 
     private void OnWindowDeactivated(object? sender, EventArgs e)
     {
-        if (_isContextMenuOpen)
+        if (_openContextMenuCount > 0)
         {
             return;
         }
 
         _lastDeactivatedUtc = DateTime.UtcNow;
         HideFlyout();
+    }
+
+    private void OnContextMenuOpened(object sender, RoutedEventArgs e)
+    {
+        _openContextMenuCount++;
+    }
+
+    private void OnContextMenuClosed(object sender, RoutedEventArgs e)
+    {
+        if (_openContextMenuCount > 0)
+        {
+            _openContextMenuCount--;
+        }
+
+        if (_openContextMenuCount == 0)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+            {
+                if (IsVisible && !IsActive && _openContextMenuCount == 0)
+                {
+                    _lastDeactivatedUtc = DateTime.UtcNow;
+                    HideFlyout();
+                }
+            });
+        }
     }
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
@@ -141,8 +200,8 @@ public partial class FlyoutWindow : Window
             menu.Items.Add(item);
         }
 
-        menu.Opened += (_, _) => _isContextMenuOpen = true;
-        menu.Closed += (_, _) => _isContextMenuOpen = false;
+        menu.Opened += OnContextMenuOpened;
+        menu.Closed += OnContextMenuClosed;
         menu.IsOpen = true;
     }
 }

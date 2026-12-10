@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using EarTrumpetNext.Audio.Models;
 
 namespace EarTrumpetNext.Audio.Interop;
 
@@ -44,6 +45,11 @@ internal interface IPolicyConfig
     int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string wszDeviceId, [MarshalAs(UnmanagedType.Bool)] bool bVisible);
 }
 
+internal readonly record struct PersistedRouteQueryResult(
+    PersistedRouteState State,
+    string? DeviceId,
+    int HResult);
+
 /// <summary>
 /// Safe vtable wrapper over Windows.Media.Internal.AudioPolicyConfig for per-app audio endpoint routing
 /// on Windows 10 (1803+) and Windows 11.
@@ -54,6 +60,13 @@ internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
     private const string DevInterfaceRenderGuid = "{e6327cad-dcec-4949-ae8a-991e976a79d2}";
     private const string DeviceIdPrefix = @"\\?\SWD#MMDEVAPI#";
 
+    private const int RoInitMultithreaded = 1;
+    private const int SFalse = 1;
+    private const int RpcEChangedMode = unchecked((int)0x80010106);
+    private const int ErrorNotFoundHr = unchecked((int)0x80070490);
+    private const int EFail = unchecked((int)0x80004005);
+    private const int ENotImpl = unchecked((int)0x80004001);
+
     // IInspectable has 6 vtable entries (QI, AddRef, Release, GetIids, GetRuntimeClassName, GetTrustLevel),
     // followed by 19 methods before SetPersistedDefaultAudioEndpoint.
     private const int SlotSetPersistedDefaultAudioEndpoint = 25;
@@ -61,9 +74,11 @@ internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
     private const int SlotClearAllPersistedApplicationDefaultEndpoints = 27;
 
     private IntPtr _factoryPtr;
+    private bool _roInitialized;
     private bool _disposed;
 
     public bool IsSupported => _factoryPtr != IntPtr.Zero;
+    public int InitHResult { get; private set; }
 
     public AudioPolicyConfigBridge()
     {
@@ -75,9 +90,21 @@ internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
         IntPtr classNameHString = IntPtr.Zero;
         try
         {
+            int roHr = RoInitialize(RoInitMultithreaded);
+            if (roHr == 0 || roHr == SFalse)
+            {
+                _roInitialized = true;
+            }
+            else if (roHr != RpcEChangedMode)
+            {
+                InitHResult = roHr;
+                return;
+            }
+
             int hr = WindowsCreateString(ActivatableClassId, (uint)ActivatableClassId.Length, out classNameHString);
             if (hr != 0 || classNameHString == IntPtr.Zero)
             {
+                InitHResult = hr != 0 ? hr : EFail;
                 return;
             }
 
@@ -86,20 +113,26 @@ internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
             hr = RoGetActivationFactory(classNameHString, ref iid21H2, out _factoryPtr);
             if (hr == 0 && _factoryPtr != IntPtr.Zero)
             {
+                InitHResult = 0;
                 return;
             }
 
             // Fallback to Win10 1803-21H1 IID
             Guid iidDownlevel = CoreAudioGuids.IidAudioPolicyConfigDownlevel;
             hr = RoGetActivationFactory(classNameHString, ref iidDownlevel, out _factoryPtr);
-            if (hr != 0)
+            if (hr == 0 && _factoryPtr != IntPtr.Zero)
             {
-                _factoryPtr = IntPtr.Zero;
+                InitHResult = 0;
+                return;
             }
+
+            _factoryPtr = IntPtr.Zero;
+            InitHResult = hr != 0 ? hr : ENotImpl;
         }
-        catch
+        catch (Exception ex)
         {
             _factoryPtr = IntPtr.Zero;
+            InitHResult = ex.HResult != 0 ? ex.HResult : EFail;
         }
         finally
         {
@@ -110,11 +143,11 @@ internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
         }
     }
 
-    public bool SetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, string? mmDeviceId)
+    public int SetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, string? mmDeviceId)
     {
         if (_disposed || _factoryPtr == IntPtr.Zero)
         {
-            return false;
+            return InitHResult != 0 ? InitHResult : ENotImpl;
         }
 
         IntPtr hstrDeviceId = IntPtr.Zero;
@@ -126,18 +159,17 @@ internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
                 int createHr = WindowsCreateString(winrtDeviceId, (uint)winrtDeviceId.Length, out hstrDeviceId);
                 if (createHr != 0)
                 {
-                    return false;
+                    return createHr;
                 }
             }
 
             void** vtable = *(void***)_factoryPtr;
             var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, EDataFlow, ERole, IntPtr, int>)vtable[SlotSetPersistedDefaultAudioEndpoint];
-            int hr = fn(_factoryPtr, processId, flow, role, hstrDeviceId);
-            return hr == 0;
+            return fn(_factoryPtr, processId, flow, role, hstrDeviceId);
         }
-        catch
+        catch (Exception ex)
         {
-            return false;
+            return ex.HResult != 0 ? ex.HResult : EFail;
         }
         finally
         {
@@ -148,11 +180,11 @@ internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
         }
     }
 
-    public string? GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role)
+    public PersistedRouteQueryResult GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role)
     {
         if (_disposed || _factoryPtr == IntPtr.Zero)
         {
-            return null;
+            return new PersistedRouteQueryResult(PersistedRouteState.Unknown, null, InitHResult != 0 ? InitHResult : ENotImpl);
         }
 
         IntPtr hstrResult = IntPtr.Zero;
@@ -161,23 +193,36 @@ internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
             void** vtable = *(void***)_factoryPtr;
             var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, EDataFlow, ERole, out IntPtr, int>)vtable[SlotGetPersistedDefaultAudioEndpoint];
             int hr = fn(_factoryPtr, processId, flow, role, out hstrResult);
-            if (hr != 0 || hstrResult == IntPtr.Zero)
+            if (hr == ErrorNotFoundHr)
             {
-                return null;
+                return new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, hr);
+            }
+
+            if (hr != 0)
+            {
+                return new PersistedRouteQueryResult(PersistedRouteState.Unknown, null, hr);
+            }
+
+            if (hstrResult == IntPtr.Zero)
+            {
+                return new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, 0);
             }
 
             IntPtr rawBuffer = WindowsGetStringRawBuffer(hstrResult, out uint length);
             if (rawBuffer == IntPtr.Zero || length == 0)
             {
-                return null;
+                return new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, 0);
             }
 
             string raw = Marshal.PtrToStringUni(rawBuffer, (int)length);
-            return ExtractMmDeviceId(raw);
+            string? extracted = ExtractMmDeviceId(raw);
+            return string.IsNullOrWhiteSpace(extracted)
+                ? new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, 0)
+                : new PersistedRouteQueryResult(PersistedRouteState.CustomDevice, extracted, 0);
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
+            return new PersistedRouteQueryResult(PersistedRouteState.Unknown, null, ex.HResult != 0 ? ex.HResult : EFail);
         }
         finally
         {
@@ -188,26 +233,26 @@ internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
         }
     }
 
-    public bool ClearAllPersistedEndpoints()
+    public int ClearAllPersistedEndpoints()
     {
         if (_disposed || _factoryPtr == IntPtr.Zero)
         {
-            return false;
+            return InitHResult != 0 ? InitHResult : ENotImpl;
         }
 
         try
         {
             void** vtable = *(void***)_factoryPtr;
             var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtable[SlotClearAllPersistedApplicationDefaultEndpoints];
-            return fn(_factoryPtr) == 0;
+            return fn(_factoryPtr);
         }
-        catch
+        catch (Exception ex)
         {
-            return false;
+            return ex.HResult != 0 ? ex.HResult : EFail;
         }
     }
 
-    private static string? ExtractMmDeviceId(string winrtDeviceId)
+    internal static string? ExtractMmDeviceId(string winrtDeviceId)
     {
         if (string.IsNullOrWhiteSpace(winrtDeviceId))
         {
@@ -239,7 +284,26 @@ internal sealed unsafe class AudioPolicyConfigBridge : IDisposable
             Marshal.Release(_factoryPtr);
             _factoryPtr = IntPtr.Zero;
         }
+
+        if (_roInitialized)
+        {
+            _roInitialized = false;
+            try
+            {
+                RoUninitialize();
+            }
+            catch
+            {
+                // Ignore
+            }
+        }
     }
+
+    [DllImport("combase.dll", PreserveSig = true)]
+    private static extern int RoInitialize(int initType);
+
+    [DllImport("combase.dll", PreserveSig = true)]
+    private static extern void RoUninitialize();
 
     [DllImport("combase.dll", PreserveSig = true)]
     private static extern int RoGetActivationFactory(IntPtr activatableClassId, ref Guid iid, out IntPtr factory);

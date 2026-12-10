@@ -24,57 +24,110 @@ public sealed class SettingsService
     };
 
     private readonly string _settingsPath;
+    private readonly string _backupPath;
+    private readonly bool _enableRegistrySync;
+    private bool _lastAppliedStartupState;
 
     public AppSettings Current { get; private set; } = new();
 
     public event EventHandler? SettingsChanged;
 
     public SettingsService()
+        : this(
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "EarTrumpetNext",
+                "settings.json"),
+            enableRegistrySync: true)
     {
-        string folder = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "EarTrumpetNext");
-        Directory.CreateDirectory(folder);
-        _settingsPath = Path.Combine(folder, "settings.json");
+    }
+
+    internal SettingsService(string settingsPath, bool enableRegistrySync)
+    {
+        _settingsPath = settingsPath;
+        _backupPath = settingsPath + ".bak";
+        _enableRegistrySync = enableRegistrySync;
+
+        try
+        {
+            string? dir = Path.GetDirectoryName(_settingsPath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+        }
+        catch
+        {
+            // Fall back to in-memory settings if directory creation fails
+        }
+
         Load();
     }
 
     public void Load()
     {
+        AppSettings? loaded = TryLoadFile(_settingsPath) ?? TryLoadFile(_backupPath);
+        Current = loaded ?? new AppSettings();
+
+        if (_enableRegistrySync)
+        {
+            bool actualStartup = ReadStartupRegistry();
+            Current.StartWithWindows = actualStartup;
+            _lastAppliedStartupState = actualStartup;
+        }
+        else
+        {
+            _lastAppliedStartupState = Current.StartWithWindows;
+        }
+    }
+
+    public void Save()
+    {
+        // Only touch the Run registry key when StartWithWindows actually changed
+        if (_enableRegistrySync && Current.StartWithWindows != _lastAppliedStartupState)
+        {
+            bool applied = ApplyStartupRegistry(Current.StartWithWindows);
+            bool actual = ReadStartupRegistry();
+            Current.StartWithWindows = applied ? actual : _lastAppliedStartupState;
+            _lastAppliedStartupState = Current.StartWithWindows;
+        }
+
         try
         {
-            if (File.Exists(_settingsPath))
+            string? dir = Path.GetDirectoryName(_settingsPath);
+            if (!string.IsNullOrWhiteSpace(dir))
             {
-                string json = File.ReadAllText(_settingsPath);
-                var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
-                if (loaded != null)
+                Directory.CreateDirectory(dir);
+            }
+
+            string json = JsonSerializer.Serialize(Current, JsonOptions);
+            string tempPath = _settingsPath + $".{Guid.NewGuid():N}.tmp";
+
+            try
+            {
+                File.WriteAllText(tempPath, json);
+                if (File.Exists(_settingsPath))
                 {
-                    loaded.HiddenDeviceIds = new HashSet<string>(loaded.HiddenDeviceIds, StringComparer.OrdinalIgnoreCase);
-                    Current = loaded;
+                    File.Replace(tempPath, _settingsPath, _backupPath, ignoreMetadataErrors: true);
+                }
+                else
+                {
+                    File.Move(tempPath, _settingsPath, overwrite: true);
+                }
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try { File.Delete(tempPath); } catch { }
                 }
             }
         }
         catch
         {
-            Current = new AppSettings();
+            // Keep in-memory settings even if disk write fails
         }
 
-        Current.StartWithWindows = ReadStartupRegistry();
-    }
-
-    public void Save()
-    {
-        try
-        {
-            string json = JsonSerializer.Serialize(Current, JsonOptions);
-            File.WriteAllText(_settingsPath, json);
-        }
-        catch
-        {
-            // Ignore disk errors
-        }
-
-        ApplyStartupRegistry(Current.StartWithWindows);
         SettingsChanged?.Invoke(this, EventArgs.Empty);
     }
 
@@ -94,12 +147,49 @@ public sealed class SettingsService
         Save();
     }
 
+    private static AppSettings? TryLoadFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            string json = File.ReadAllText(path);
+            var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+            if (loaded != null)
+            {
+                loaded.HiddenDeviceIds = new HashSet<string>(
+                    loaded.HiddenDeviceIds ?? Enumerable.Empty<string>(),
+                    StringComparer.OrdinalIgnoreCase);
+            }
+            return loaded;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static bool ReadStartupRegistry()
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunRegistryKey, false);
-            return key?.GetValue(AppRegistryValueName) is string value && !string.IsNullOrWhiteSpace(value);
+            if (key?.GetValue(AppRegistryValueName) is not string value || string.IsNullOrWhiteSpace(value))
+            {
+                return false;
+            }
+
+            string? currentExe = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(currentExe))
+            {
+                return true;
+            }
+
+            string trimmed = value.Trim().Trim('"');
+            return string.Equals(trimmed, currentExe, StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -107,32 +197,36 @@ public sealed class SettingsService
         }
     }
 
-    private static void ApplyStartupRegistry(bool enable)
+    private static bool ApplyStartupRegistry(bool enable)
     {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(RunRegistryKey, true);
+            using var key = Registry.CurrentUser.CreateSubKey(RunRegistryKey, writable: true);
             if (key == null)
             {
-                return;
+                return false;
             }
 
             if (enable)
             {
                 string? exePath = Environment.ProcessPath;
-                if (!string.IsNullOrWhiteSpace(exePath))
+                if (string.IsNullOrWhiteSpace(exePath))
                 {
-                    key.SetValue(AppRegistryValueName, $"\"{exePath}\"");
+                    return false;
                 }
+
+                key.SetValue(AppRegistryValueName, $"\"{exePath}\"", RegistryValueKind.String);
+                return true;
             }
             else
             {
-                key.DeleteValue(AppRegistryValueName, false);
+                key.DeleteValue(AppRegistryValueName, throwOnMissingValue: false);
+                return true;
             }
         }
         catch
         {
-            // Ignore registry permission errors
+            return false;
         }
     }
 }

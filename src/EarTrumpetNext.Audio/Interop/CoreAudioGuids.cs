@@ -29,10 +29,18 @@ internal static class CoreAudioGuids
 
     // Context GUID for our own volume/mute changes so we can identify self-originated callbacks if needed
     public static readonly Guid EventContext = new("9E8C62B0-2B31-4C24-9A15-7B08F043E811");
+
+    public static bool IsTrackedDeviceProperty(PropertyKey key)
+    {
+        return key.Equals(PkeyDeviceFriendlyName)
+            || key.Equals(PkeyDeviceDesc)
+            || key.Equals(PkeyDeviceInterfaceFriendlyName)
+            || key.Equals(PkeyDeviceClassIconPath);
+    }
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal struct PropertyKey
+internal struct PropertyKey : IEquatable<PropertyKey>
 {
     public Guid FmtId;
     public uint Pid;
@@ -42,4 +50,8 @@ internal struct PropertyKey
         FmtId = fmtId;
         Pid = pid;
     }
+
+    public bool Equals(PropertyKey other) => FmtId == other.FmtId && Pid == other.Pid;
+    public override bool Equals(object? obj) => obj is PropertyKey other && Equals(other);
+    public override int GetHashCode() => HashCode.Combine(FmtId, Pid);
 }

@@ -10,12 +10,14 @@ public sealed class AudioDeviceViewModel : ObservableObject
     private readonly IAudioEngine _engine;
     private readonly SettingsService _settings;
     private readonly AppIconCache _iconCache;
+    private readonly Action<string?> _reportTransientError;
 
     private string _friendlyName = string.Empty;
     private string _shortName = string.Empty;
     private string _description = string.Empty;
     private double _volumePercent;
     private bool _isMuted;
+    private bool _isVolumeAvailable = true;
     private double _peakLevel;
     private bool _isDefaultMultimedia;
     private bool _isDefaultCommunications;
@@ -73,6 +75,18 @@ public sealed class AudioDeviceViewModel : ObservableObject
         set => SetProperty(ref _isHidden, value);
     }
 
+    public bool IsVolumeAvailable
+    {
+        get => _isVolumeAvailable;
+        private set
+        {
+            if (SetProperty(ref _isVolumeAvailable, value))
+            {
+                OnPropertyChanged(nameof(VolumeText));
+            }
+        }
+    }
+
     public string ExpandGlyph => IsExpanded ? "\uE70E" : "\uE70D";
 
     public double VolumePercent
@@ -87,7 +101,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 OnPropertyChanged(nameof(SpeakerGlyph));
                 if (!_suppressAudioPush)
                 {
-                    _ = _engine.SetDeviceVolumeAsync(DeviceId, (float)(clamped / 100.0));
+                    _ = PushVolumeAsync((float)(clamped / 100.0));
                     if (IsMuted && clamped > 0)
                     {
                         IsMuted = false;
@@ -107,7 +121,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 OnPropertyChanged(nameof(SpeakerGlyph));
                 if (!_suppressAudioPush)
                 {
-                    _ = _engine.SetDeviceMuteAsync(DeviceId, value);
+                    _ = PushMuteAsync(value);
                 }
             }
         }
@@ -119,7 +133,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
         set => SetProperty(ref _peakLevel, Math.Clamp(value, 0.0, 1.0));
     }
 
-    public string VolumeText => ((int)Math.Round(VolumePercent)).ToString();
+    public string VolumeText => IsVolumeAvailable ? ((int)Math.Round(VolumePercent)).ToString() : "--";
 
     public string SpeakerGlyph
     {
@@ -143,29 +157,31 @@ public sealed class AudioDeviceViewModel : ObservableObject
 
     public AudioDeviceViewModel(
         AudioDeviceSnapshot snapshot,
+        bool isRoutingSupported,
         IAudioEngine engine,
         SettingsService settings,
-        AppIconCache iconCache)
+        AppIconCache iconCache,
+        Action<string?> reportTransientError)
     {
         DeviceId = snapshot.DeviceId;
         _engine = engine;
         _settings = settings;
         _iconCache = iconCache;
+        _reportTransientError = reportTransientError;
 
         // Only default device starts expanded so secondary / virtual devices stay compact and accessible
         _isExpanded = snapshot.IsDefaultMultimedia;
 
         ToggleMuteCommand = new RelayCommand(() => IsMuted = !IsMuted);
-        SetAsDefaultCommand = new RelayCommand(() =>
-            _ = _engine.SetDefaultDeviceAsync(DeviceId, _settings.Current.SyncCommunicationsDevice));
+        SetAsDefaultCommand = new RelayCommand(() => _ = PushSetDefaultAsync());
         ToggleExpandCommand = new RelayCommand(() => IsExpanded = !IsExpanded);
         ToggleHiddenCommand = new RelayCommand(() =>
             _settings.SetDeviceHidden(DeviceId, !_settings.IsDeviceHidden(DeviceId)));
 
-        UpdateFrom(snapshot);
+        UpdateFrom(snapshot, isRoutingSupported);
     }
 
-    public void UpdateFrom(AudioDeviceSnapshot snapshot)
+    public void UpdateFrom(AudioDeviceSnapshot snapshot, bool isRoutingSupported)
     {
         FriendlyName = snapshot.FriendlyName;
         ShortName = snapshot.ShortName;
@@ -173,6 +189,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
         IsDefaultMultimedia = snapshot.IsDefaultMultimedia;
         IsDefaultCommunications = snapshot.IsDefaultCommunications;
         IsHidden = _settings.IsDeviceHidden(DeviceId);
+        IsVolumeAvailable = snapshot.IsVolumeAvailable;
 
         _suppressAudioPush = true;
         try
@@ -198,23 +215,26 @@ public sealed class AudioDeviceViewModel : ObservableObject
             _suppressAudioPush = false;
         }
 
-        ReconcileSessions(snapshot.Sessions);
+        ReconcileSessions(snapshot.Sessions, isRoutingSupported);
     }
 
-    private void ReconcileSessions(IReadOnlyList<AudioSessionSnapshot> incoming)
+    private void ReconcileSessions(IReadOnlyList<AudioSessionSnapshot> incoming, bool isRoutingSupported)
     {
         bool showInactive = _settings.Current.ShowInactiveSessions;
         var filtered = showInactive
             ? incoming
             : incoming.Where(s => s.State == AudioSessionVisualState.Active || s.IsSystemSounds).ToList();
 
-        var existingById = Sessions.ToDictionary(s => s.InstanceId, StringComparer.Ordinal);
-        var incomingIds = new HashSet<string>(filtered.Select(s => s.InstanceId), StringComparer.Ordinal);
+        // M04: Match existing rows by stable GroupKey so multi-stream apps don't jump or lose focus
+        var existingByKey = Sessions.ToDictionary(s => s.GroupKey, StringComparer.Ordinal);
+        var incomingKeys = new HashSet<string>(
+            filtered.Select(s => string.IsNullOrWhiteSpace(s.GroupKey) ? s.InstanceId : s.GroupKey),
+            StringComparer.Ordinal);
 
         // Remove gone sessions
         for (int i = Sessions.Count - 1; i >= 0; i--)
         {
-            if (!incomingIds.Contains(Sessions[i].InstanceId))
+            if (!incomingKeys.Contains(Sessions[i].GroupKey))
             {
                 Sessions.RemoveAt(i);
             }
@@ -224,9 +244,10 @@ public sealed class AudioDeviceViewModel : ObservableObject
         for (int targetIndex = 0; targetIndex < filtered.Count; targetIndex++)
         {
             var snap = filtered[targetIndex];
-            if (existingById.TryGetValue(snap.InstanceId, out var existing))
+            string key = string.IsNullOrWhiteSpace(snap.GroupKey) ? snap.InstanceId : snap.GroupKey;
+            if (existingByKey.TryGetValue(key, out var existing))
             {
-                existing.UpdateFrom(snap);
+                existing.UpdateFrom(snap, isRoutingSupported);
                 int currentIndex = Sessions.IndexOf(existing);
                 if (currentIndex >= 0 && currentIndex != targetIndex)
                 {
@@ -235,7 +256,14 @@ public sealed class AudioDeviceViewModel : ObservableObject
             }
             else
             {
-                var created = new AudioSessionViewModel(snap, _engine, _settings, _iconCache);
+                var created = new AudioSessionViewModel(
+                    snap,
+                    isRoutingSupported,
+                    _engine,
+                    _settings,
+                    _iconCache,
+                    _reportTransientError);
+
                 if (targetIndex <= Sessions.Count)
                 {
                     Sessions.Insert(targetIndex, created);
@@ -282,6 +310,33 @@ public sealed class AudioDeviceViewModel : ObservableObject
         foreach (var session in Sessions)
         {
             session.PeakLevel = 0;
+        }
+    }
+
+    private async Task PushVolumeAsync(float volume)
+    {
+        var result = await _engine.SetDeviceVolumeAsync(DeviceId, volume);
+        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        {
+            _reportTransientError(result.Message);
+        }
+    }
+
+    private async Task PushMuteAsync(bool muted)
+    {
+        var result = await _engine.SetDeviceMuteAsync(DeviceId, muted);
+        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        {
+            _reportTransientError(result.Message);
+        }
+    }
+
+    private async Task PushSetDefaultAsync()
+    {
+        var result = await _engine.SetDefaultDeviceAsync(DeviceId, _settings.Current.SyncCommunicationsDevice);
+        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        {
+            _reportTransientError(result.Message);
         }
     }
 }

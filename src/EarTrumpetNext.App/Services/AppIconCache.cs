@@ -12,24 +12,96 @@ public sealed class AppIconCache
 {
     private const uint ShgfiIcon = 0x000000100;
     private const uint ShgfiLargeIcon = 0x000000000;
+    private const int MaxCacheEntries = 128;
+    private static readonly TimeSpan FailureRetryTtl = TimeSpan.FromSeconds(30);
 
-    private readonly ConcurrentDictionary<string, ImageSource?> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private sealed record CacheEntry(ImageSource? Icon, DateTime CachedAtUtc, long LastAccessTicks);
 
-    public ImageSource? GetIcon(string? executablePath)
+    private readonly ConcurrentDictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Task<ImageSource?>> _inFlight = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _concurrencyGate = new(4, 4);
+
+    public ImageSource? TryGetCachedIcon(string? executablePath)
     {
         if (string.IsNullOrWhiteSpace(executablePath))
         {
             return null;
         }
 
-        if (_cache.TryGetValue(executablePath, out var cached))
+        if (_cache.TryGetValue(executablePath, out var entry))
         {
-            return cached;
+            if (entry.Icon != null || (DateTime.UtcNow - entry.CachedAtUtc) < FailureRetryTtl)
+            {
+                _cache[executablePath] = entry with { LastAccessTicks = DateTime.UtcNow.Ticks };
+                return entry.Icon;
+            }
         }
 
-        var icon = LoadIcon(executablePath);
-        _cache[executablePath] = icon;
-        return icon;
+        return null;
+    }
+
+    public Task<ImageSource?> GetIconAsync(string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            return Task.FromResult<ImageSource?>(null);
+        }
+
+        if (_cache.TryGetValue(executablePath, out var entry))
+        {
+            if (entry.Icon != null || (DateTime.UtcNow - entry.CachedAtUtc) < FailureRetryTtl)
+            {
+                _cache[executablePath] = entry with { LastAccessTicks = DateTime.UtcNow.Ticks };
+                return Task.FromResult(entry.Icon);
+            }
+        }
+
+        return _inFlight.GetOrAdd(executablePath, path => LoadIconBoundedAsync(path));
+    }
+
+    private async Task<ImageSource?> LoadIconBoundedAsync(string path)
+    {
+        try
+        {
+            await _concurrencyGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var icon = await Task.Run(() => LoadIcon(path)).ConfigureAwait(false);
+                EvictIfNeeded();
+                var now = DateTime.UtcNow;
+                _cache[path] = new CacheEntry(icon, now, now.Ticks);
+                return icon;
+            }
+            finally
+            {
+                _concurrencyGate.Release();
+            }
+        }
+        finally
+        {
+            _inFlight.TryRemove(path, out _);
+        }
+    }
+
+    private void EvictIfNeeded()
+    {
+        if (_cache.Count < MaxCacheEntries)
+        {
+            return;
+        }
+
+        // Evict oldest 25% entries by last access time
+        int toRemove = Math.Max(1, MaxCacheEntries / 4);
+        var oldestKeys = _cache
+            .OrderBy(kv => kv.Value.LastAccessTicks)
+            .Take(toRemove)
+            .Select(kv => kv.Key)
+            .ToList();
+
+        foreach (var key in oldestKeys)
+        {
+            _cache.TryRemove(key, out _);
+        }
     }
 
     private static ImageSource? LoadIcon(string path)

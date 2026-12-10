@@ -16,7 +16,14 @@ public partial class SettingsWindow : Window
         _themeService = themeService;
 
         SourceInitialized += (_, _) => _themeService.ApplyWindowBackdrop(this);
+        _themeService.ThemeChanged += OnThemeChanged;
+        Closed += (_, _) => _themeService.ThemeChanged -= OnThemeChanged;
         LoadState();
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e)
+    {
+        _themeService.ApplyWindowBackdrop(this);
     }
 
     private void LoadState()
@@ -53,6 +60,8 @@ public partial class SettingsWindow : Window
         _settings.Current.ShowPeakMeters = PeakMetersCheck.IsChecked == true;
         _settings.Current.ShowInactiveSessions = ShowInactiveCheck.IsChecked == true;
         _settings.Save();
+        // Reflect true persisted state (e.g. if startup registry write failed)
+        LoadState();
     }
 
     private void OnClearHiddenClick(object sender, RoutedEventArgs e)

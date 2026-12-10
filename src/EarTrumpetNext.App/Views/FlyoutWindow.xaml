@@ -104,7 +104,7 @@
                                     Padding="8,7,10,8"
                                     Margin="0,0,0,6">
                                 <Border.ContextMenu>
-                                    <ContextMenu>
+                                    <ContextMenu Opened="OnContextMenuOpened" Closed="OnContextMenuClosed">
                                         <MenuItem Header="设为默认播放设备" Command="{Binding SetAsDefaultCommand}"/>
                                         <MenuItem Header="静音 / 取消静音" Command="{Binding ToggleMuteCommand}"/>
                                         <Separator/>
@@ -267,7 +267,7 @@
                                                                         Margin="5,0,0,0"
                                                                         VerticalAlignment="Center"
                                                                         Visibility="{Binding HasCustomRoute, Converter={StaticResource BoolToVis}}">
-                                                                    <TextBlock Text="已定向"
+                                                                    <TextBlock Text="{Binding RouteBadgeText}"
                                                                                FontSize="9.5"
                                                                                FontWeight="SemiBold"
                                                                                Foreground="{DynamicResource AccentBrush}"/>

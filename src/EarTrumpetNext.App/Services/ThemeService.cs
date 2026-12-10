@@ -56,7 +56,7 @@ public sealed class ThemeService : IDisposable
         newDict["AccentBrush"] = new SolidColorBrush(AccentColor);
         newDict["AccentHoverBrush"] = new SolidColorBrush(AdjustBrightness(AccentColor, IsLightTheme ? -0.10 : 0.10));
         newDict["AccentSubtleBrush"] = new SolidColorBrush(Color.FromArgb(IsLightTheme ? (byte)0x20 : (byte)0x30, AccentColor.R, AccentColor.G, AccentColor.B));
-        newDict["PeakMeterBrush"] = new SolidColorBrush(Color.FromArgb(IsLightTheme ? (byte)0x55 : (byte)0x66, AccentColor.R, AccentColor.G, AccentColor.B));
+        newDict["PeakMeterBrush"] = new SolidColorBrush(Color.FromArgb(IsLightTheme ? (byte)0xB0 : (byte)0xC8, AccentColor.R, AccentColor.G, AccentColor.B));
 
         var merged = app.Resources.MergedDictionaries;
 

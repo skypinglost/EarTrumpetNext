@@ -9,24 +9,32 @@ namespace EarTrumpetNext.Audio.Services;
 internal sealed record ResolvedProcessInfo(
     string DisplayName,
     string ProcessName,
-    string? ExecutablePath);
+    string? ExecutablePath,
+    string? PackageFamilyName,
+    long CreationTimeUtcTicks);
 
 internal sealed class ProcessInfoResolver
 {
     private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const int ErrorInsufficientBuffer = 122;
 
     private readonly ConcurrentDictionary<int, ResolvedProcessInfo> _cache = new();
 
     public ResolvedProcessInfo Resolve(int processId, string? sessionDisplayName, bool isSystemSounds)
     {
-        if (isSystemSounds || processId == 0)
+        if (isSystemSounds || processId <= 0)
         {
-            return new ResolvedProcessInfo("系统声音", "SystemSounds", null);
+            return new ResolvedProcessInfo("系统声音", "SystemSounds", null, null, 0);
         }
 
         string? resolvedSessionName = ResolveIndirectString(sessionDisplayName);
 
-        if (_cache.TryGetValue(processId, out var cached))
+        // Query lightweight process creation time + path/package in a single OpenProcess call
+        // when not cached or when validating against PID reuse.
+        long liveCreationTime = TryGetProcessCreationTime(processId);
+
+        if (_cache.TryGetValue(processId, out var cached) &&
+            (liveCreationTime == 0 || cached.CreationTimeUtcTicks == liveCreationTime))
         {
             if (!string.IsNullOrWhiteSpace(resolvedSessionName) &&
                 !string.Equals(cached.DisplayName, resolvedSessionName, StringComparison.Ordinal))
@@ -37,7 +45,12 @@ internal sealed class ProcessInfoResolver
             return cached;
         }
 
-        string? exePath = TryGetProcessExecutablePath(processId);
+        var (exePath, packageFamilyName, creationTime) = QueryProcessIdentity(processId);
+        if (creationTime == 0)
+        {
+            creationTime = liveCreationTime;
+        }
+
         string processName = string.Empty;
         string? fileDescription = null;
 
@@ -66,7 +79,7 @@ internal sealed class ProcessInfoResolver
                 ? fileDescription
                 : FormatProcessName(processName);
 
-        var info = new ResolvedProcessInfo(displayName, processName, exePath);
+        var info = new ResolvedProcessInfo(displayName, processName, exePath, packageFamilyName, creationTime);
         _cache[processId] = info;
         return info;
     }
@@ -105,28 +118,81 @@ internal sealed class ProcessInfoResolver
         return null;
     }
 
-    private static string? TryGetProcessExecutablePath(int processId)
+    private static long TryGetProcessCreationTime(int processId)
     {
         IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)processId);
         if (handle == IntPtr.Zero)
         {
-            return null;
+            return 0;
         }
 
         try
         {
-            var buffer = new StringBuilder(1024);
-            uint size = (uint)buffer.Capacity;
-            if (QueryFullProcessImageNameW(handle, 0, buffer, ref size) && size > 0)
+            if (GetProcessTimes(handle, out long creation, out _, out _, out _))
             {
-                return buffer.ToString(0, (int)size);
+                return creation;
             }
-
-            return null;
+            return 0;
         }
         finally
         {
             CloseHandle(handle);
+        }
+    }
+
+    private static (string? ExePath, string? PackageFamilyName, long CreationTime) QueryProcessIdentity(int processId)
+    {
+        IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)processId);
+        if (handle == IntPtr.Zero)
+        {
+            return (null, null, 0);
+        }
+
+        try
+        {
+            string? exePath = null;
+            var buffer = new StringBuilder(1024);
+            uint size = (uint)buffer.Capacity;
+            if (QueryFullProcessImageNameW(handle, 0, buffer, ref size) && size > 0)
+            {
+                exePath = buffer.ToString(0, (int)size);
+            }
+
+            long creation = 0;
+            GetProcessTimes(handle, out creation, out _, out _, out _);
+
+            string? packageFamilyName = TryGetPackageFamilyName(handle);
+            return (exePath, packageFamilyName, creation);
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+    }
+
+    private static string? TryGetPackageFamilyName(IntPtr processHandle)
+    {
+        try
+        {
+            uint length = 0;
+            int err = GetPackageFamilyName(processHandle, ref length, null);
+            if (err != ErrorInsufficientBuffer || length == 0)
+            {
+                return null;
+            }
+
+            var sb = new StringBuilder((int)length);
+            err = GetPackageFamilyName(processHandle, ref length, sb);
+            if (err == 0 && sb.Length > 0)
+            {
+                return sb.ToString();
+            }
+
+            return null;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -168,6 +234,12 @@ internal sealed class ProcessInfoResolver
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetPackageFamilyName(IntPtr hProcess, ref uint packageFamilyNameLength, StringBuilder? packageFamilyName);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
