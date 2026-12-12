@@ -19,7 +19,7 @@
         PreviewKeyDown="OnPreviewKeyDown">
 
     <Border Background="{DynamicResource SurfaceTintBrush}">
-        <Grid Margin="10,8,10,10">
+        <Grid Margin="10,8,0,10">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
@@ -27,7 +27,7 @@
             </Grid.RowDefinitions>
 
             <!-- Compact Header Bar -->
-            <Grid Grid.Row="0" Margin="4,0,0,6">
+            <Grid Grid.Row="0" Margin="4,0,10,6">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
@@ -48,51 +48,152 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal">
-                    <Button Style="{StaticResource IconButtonStyle}"
-                            Width="28" Height="28"
-                            Content="&#xED1A;"
-                            ToolTip="显示/隐藏已折叠的虚拟或闲置设备"
+                    <Button Content="&#xED1A;"
+                            ToolTip="{Binding ShowHiddenToolTip}"
+                            AutomationProperties.Name="{Binding ShowHiddenAutomationName}"
                             Command="{Binding ToggleShowHiddenCommand}"
-                            Visibility="{Binding HasHiddenDevices, Converter={StaticResource BoolToVis}}"
-                            Margin="0,0,2,0"/>
+                            Visibility="{Binding HasHiddenDevices, Converter={StaticResource BoolToVis}}">
+                        <Button.Style>
+                            <Style TargetType="Button" BasedOn="{StaticResource IconButtonStyle}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding ShowHiddenDevices}" Value="True">
+                                        <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Button.Style>
+                    </Button>
                     <Button Style="{StaticResource IconButtonStyle}"
-                            Width="28" Height="28"
                             Content="&#xE72C;"
                             ToolTip="刷新音频设备与会话"
-                            Command="{Binding RefreshCommand}"
-                            Margin="0,0,2,0"/>
+                            AutomationProperties.Name="刷新音频设备与会话"
+                            Command="{Binding RefreshCommand}"/>
                     <Button Style="{StaticResource IconButtonStyle}"
-                            Width="28" Height="28"
                             Content="&#xE9E9;"
                             ToolTip="打开 Windows 声音设置"
-                            Command="{Binding OpenSoundSettingsCommand}"
-                            Margin="0,0,2,0"/>
+                            AutomationProperties.Name="打开 Windows 声音设置"
+                            Command="{Binding OpenSoundSettingsCommand}"/>
                     <Button Style="{StaticResource IconButtonStyle}"
-                            Width="28" Height="28"
                             Content="&#xE713;"
                             ToolTip="设置"
+                            AutomationProperties.Name="打开设置"
                             Command="{Binding OpenSettingsCommand}"/>
                 </StackPanel>
             </Grid>
 
-            <!-- Error / Reconnecting Banner -->
+            <!-- Semantic Status / Error Banner -->
             <Border Grid.Row="1"
-                    Margin="0,0,0,6"
-                    Padding="10,6"
+                    Margin="0,0,10,6"
+                    Padding="10,7"
                     CornerRadius="6"
-                    Background="{DynamicResource AccentSubtleBrush}"
+                    BorderThickness="1"
                     Visibility="{Binding HasStatusMessage, Converter={StaticResource BoolToVis}}">
-                <TextBlock Text="{Binding StatusMessage}"
-                           FontSize="12"
-                           TextWrapping="Wrap"
-                           Foreground="{DynamicResource TextPrimaryBrush}"/>
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <Setter Property="Background" Value="{DynamicResource InfoBannerBackgroundBrush}"/>
+                        <Setter Property="BorderBrush" Value="{DynamicResource InfoBannerBorderBrush}"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsStatusError}" Value="True">
+                                <Setter Property="Background" Value="{DynamicResource ErrorBannerBackgroundBrush}"/>
+                                <Setter Property="BorderBrush" Value="{DynamicResource ErrorBannerBorderBrush}"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0"
+                               FontFamily="{StaticResource IconFontFamily}"
+                               FontSize="13"
+                               VerticalAlignment="Top"
+                               Margin="0,1,8,0">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Text" Value="&#xE946;"/>
+                                <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsStatusError}" Value="True">
+                                        <Setter Property="Text" Value="&#xEA39;"/>
+                                        <Setter Property="Foreground" Value="{DynamicResource ErrorBannerIconBrush}"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding StatusMessage}"
+                               FontSize="12"
+                               TextWrapping="Wrap"
+                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                </Grid>
             </Border>
 
-            <!-- Devices & Sessions List -->
+            <!-- Friendly Empty State when VisibleDevices is empty -->
+            <Border Grid.Row="2"
+                    Margin="0,0,10,0"
+                    Padding="16,20"
+                    CornerRadius="8"
+                    Background="{DynamicResource CardBackgroundBrush}"
+                    BorderBrush="{DynamicResource CardBorderBrush}"
+                    BorderThickness="1"
+                    Visibility="{Binding IsEmptyStateVisible, Converter={StaticResource BoolToVis}}">
+                <StackPanel HorizontalAlignment="Center">
+                    <TextBlock Text="&#xE74F;"
+                               FontFamily="{StaticResource IconFontFamily}"
+                               FontSize="22"
+                               Foreground="{DynamicResource TextTertiaryBrush}"
+                               HorizontalAlignment="Center"
+                               Margin="0,0,0,8"/>
+                    <TextBlock Text="{Binding EmptyStateTitle}"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextPrimaryBrush}"
+                               HorizontalAlignment="Center"
+                               TextAlignment="Center"/>
+                    <TextBlock Text="{Binding EmptyStateDescription}"
+                               FontSize="12"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               TextWrapping="Wrap"
+                               TextAlignment="Center"
+                               Margin="0,4,0,12"/>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                        <Button Style="{StaticResource AccentPillButtonStyle}"
+                                Content="显示已隐藏设备"
+                                MinHeight="32"
+                                Padding="10,4"
+                                Margin="0,0,6,0"
+                                Command="{Binding ToggleShowHiddenCommand}"
+                                Visibility="{Binding IsEmptyDueToHiddenDevices, Converter={StaticResource BoolToVis}}"/>
+                        <Button Content="刷新设备"
+                                MinHeight="32"
+                                Padding="10,4"
+                                Command="{Binding RefreshCommand}">
+                            <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource AccentPillButtonStyle}">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsEmptyDueToHiddenDevices}" Value="True">
+                                            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                                            <Setter Property="FontWeight" Value="Normal"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Button.Style>
+                        </Button>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Devices & Sessions List (Overlay ScrollViewer with stable right gutter) -->
             <ScrollViewer Grid.Row="2"
+                          Style="{StaticResource OverlayScrollViewerStyle}"
+                          Padding="0,0,10,0"
                           VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled"
-                          PanningMode="VerticalOnly">
+                          PanningMode="VerticalOnly"
+                          Visibility="{Binding HasVisibleDevices, Converter={StaticResource BoolToVis}}">
                 <ItemsControl ItemsSource="{Binding VisibleDevices}">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate DataType="{x:Type vm:AudioDeviceViewModel}">
@@ -104,15 +205,19 @@
                                     Margin="0,0,0,6">
                                 <Border.ContextMenu>
                                     <ContextMenu Opened="OnContextMenuOpened" Closed="OnContextMenuClosed">
-                                        <MenuItem Header="设为默认播放设备" Command="{Binding SetAsDefaultCommand}"/>
-                                        <MenuItem Header="静音 / 取消静音" Command="{Binding ToggleMuteCommand}"/>
+                                        <MenuItem Header="设为默认播放设备"
+                                                  IsChecked="{Binding IsDefaultMultimedia, Mode=OneWay}"
+                                                  Command="{Binding SetAsDefaultCommand}"/>
+                                        <MenuItem Header="{Binding ToggleMuteMenuHeader}"
+                                                  Command="{Binding ToggleMuteCommand}"/>
                                         <Separator/>
-                                        <MenuItem Header="隐藏 / 显示此设备" Command="{Binding ToggleHiddenCommand}"/>
+                                        <MenuItem Header="{Binding ToggleHiddenMenuHeader}"
+                                                  Command="{Binding ToggleHiddenCommand}"/>
                                     </ContextMenu>
                                 </Border.ContextMenu>
 
                                 <StackPanel>
-                                    <!-- Device Title Row -->
+                                    <!-- Device Title Row: flexible name column + Auto badges/expand column -->
                                     <Grid Margin="0,0,0,2">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*"/>
@@ -120,24 +225,40 @@
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
 
+                                        <!-- Non-interactive title when already default device -->
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{Binding FriendlyName}"
+                                                   FontSize="12.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center"
+                                                   Margin="6,4,4,4"
+                                                   ToolTip="{Binding FriendlyName}"
+                                                   Visibility="{Binding IsDefaultMultimedia, Converter={StaticResource BoolToVis}}"/>
+
+                                        <!-- Interactive button only when device is NOT default -->
                                         <Button Grid.Column="0"
-                                                Style="{StaticResource PillButtonStyle}"
                                                 Command="{Binding SetAsDefaultCommand}"
-                                                ToolTip="点击切换为默认播放设备（右键可隐藏此设备）"
-                                                Padding="4,2">
-                                            <StackPanel Orientation="Horizontal">
-                                                <Ellipse Width="6" Height="6"
-                                                         Fill="{DynamicResource AccentBrush}"
-                                                         VerticalAlignment="Center"
-                                                         Margin="0,0,6,0"
-                                                         Visibility="{Binding IsDefaultMultimedia, Converter={StaticResource BoolToVis}}"/>
-                                                <TextBlock Text="{Binding FriendlyName}"
-                                                           FontSize="12.5"
-                                                           FontWeight="SemiBold"
-                                                           Foreground="{DynamicResource TextPrimaryBrush}"
-                                                           TextTrimming="CharacterEllipsis"
-                                                           MaxWidth="235"/>
-                                            </StackPanel>
+                                                ToolTip="点击设为默认播放设备（右键可隐藏此设备）"
+                                                AutomationProperties.Name="{Binding DefaultButtonAutomationName}"
+                                                HorizontalAlignment="Left"
+                                                Padding="6,4">
+                                            <Button.Style>
+                                                <Style TargetType="Button" BasedOn="{StaticResource PillButtonStyle}">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsDefaultMultimedia}" Value="True">
+                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
+                                            <TextBlock Text="{Binding FriendlyName}"
+                                                       FontSize="12.5"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                                       TextTrimming="CharacterEllipsis"/>
                                         </Button>
 
                                         <!-- Default Badge -->
@@ -145,7 +266,7 @@
                                                 Background="{DynamicResource AccentSubtleBrush}"
                                                 CornerRadius="4"
                                                 Padding="6,1.5"
-                                                Margin="4,0"
+                                                Margin="4,0,2,0"
                                                 VerticalAlignment="Center"
                                                 Visibility="{Binding IsDefaultMultimedia, Converter={StaticResource BoolToVis}}">
                                             <TextBlock Text="默认"
@@ -154,14 +275,14 @@
                                                        Foreground="{DynamicResource AccentBrush}"/>
                                         </Border>
 
-                                        <!-- Expand / Collapse Sessions -->
+                                        <!-- Expand / Collapse Sessions (32x32 hit target, compact 10.5px glyph) -->
                                         <Button Grid.Column="2"
                                                 Style="{StaticResource IconButtonStyle}"
-                                                Width="24" Height="24"
-                                                FontSize="10"
+                                                FontSize="10.5"
                                                 Content="{Binding ExpandGlyph}"
                                                 Command="{Binding ToggleExpandCommand}"
-                                                ToolTip="展开 / 收起应用混音"
+                                                ToolTip="{Binding ExpandToolTip}"
+                                                AutomationProperties.Name="{Binding ExpandAutomationName}"
                                                 Visibility="{Binding HasSessions, Converter={StaticResource BoolToVis}}"/>
                                     </Grid>
 
@@ -170,30 +291,43 @@
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="32"/>
                                             <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="30"/>
+                                            <ColumnDefinition MinWidth="34" Width="Auto"/>
                                         </Grid.ColumnDefinitions>
 
                                         <Button Grid.Column="0"
                                                 Style="{StaticResource IconButtonStyle}"
-                                                Width="30" Height="28"
                                                 FontSize="15"
                                                 Content="{Binding SpeakerGlyph}"
                                                 Command="{Binding ToggleMuteCommand}"
-                                                ToolTip="点击静音 / 取消静音"/>
+                                                ToolTip="{Binding MuteToolTip}"
+                                                AutomationProperties.Name="{Binding MuteAutomationName}"/>
 
                                         <controls:VolumeSlider Grid.Column="1"
-                                                               Margin="2,0"
+                                                               Margin="4,0,2,0"
                                                                Value="{Binding VolumePercent, Mode=TwoWay}"
                                                                PeakLevel="{Binding PeakLevel}"
-                                                               ShowPeakMeter="{Binding DataContext.ShowPeakMeters, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                                                               IsMuted="{Binding IsEffectivelyMuted}"
+                                                               ShowPeakMeter="{Binding DataContext.ShowPeakMeters, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                               AutomationProperties.Name="{Binding VolumeSliderAutomationName}"/>
 
                                         <TextBlock Grid.Column="2"
                                                    Text="{Binding VolumeText}"
                                                    FontSize="13.5"
                                                    FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   Typography.NumeralAlignment="Tabular"
                                                    HorizontalAlignment="Right"
-                                                   VerticalAlignment="Center"/>
+                                                   VerticalAlignment="Center">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsMuted}" Value="True">
+                                                            <Setter Property="Foreground" Value="{DynamicResource TextTertiaryBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
                                     </Grid>
 
                                     <!-- Compact Single-Row Per-App Audio Sessions -->
@@ -205,44 +339,59 @@
                                         <ItemsControl ItemsSource="{Binding Sessions}">
                                             <ItemsControl.ItemTemplate>
                                                 <DataTemplate DataType="{x:Type vm:AudioSessionViewModel}">
-                                                    <Grid Margin="0,2,0,4">
+                                                    <Grid Margin="0,2,0,3">
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="32"/>
                                                             <ColumnDefinition Width="*"/>
-                                                            <ColumnDefinition Width="26"/>
-                                                            <ColumnDefinition Width="30"/>
+                                                            <ColumnDefinition Width="Auto"/>
+                                                            <ColumnDefinition MinWidth="34" Width="Auto"/>
                                                         </Grid.ColumnDefinitions>
 
-                                                        <!-- App Icon = Clickable Mute Button -->
+                                                        <!-- App Icon = Clickable Mute Button (32x32 hit target) -->
                                                         <Button Grid.Column="0"
                                                                 Style="{StaticResource IconButtonStyle}"
-                                                                Width="30" Height="30"
                                                                 Command="{Binding ToggleMuteCommand}"
-                                                                ToolTip="点击静音 / 取消静音"
+                                                                ToolTip="{Binding MuteToolTip}"
+                                                                AutomationProperties.Name="{Binding MuteAutomationName}"
                                                                 VerticalAlignment="Center">
                                                             <Grid Width="22" Height="22">
+                                                                <!-- Placeholder glyph hidden when real app Icon is loaded -->
                                                                 <TextBlock Text="&#xE7F6;"
                                                                            FontFamily="{StaticResource IconFontFamily}"
                                                                            FontSize="15"
                                                                            Foreground="{DynamicResource TextSecondaryBrush}"
                                                                            Opacity="{Binding IconOpacity}"
                                                                            HorizontalAlignment="Center"
-                                                                           VerticalAlignment="Center"/>
+                                                                           VerticalAlignment="Center">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock">
+                                                                            <Setter Property="Visibility" Value="Visible"/>
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding HasIcon}" Value="True">
+                                                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
                                                                 <Image Source="{Binding Icon}"
                                                                        Width="20" Height="20"
                                                                        Opacity="{Binding IconOpacity}"
                                                                        RenderOptions.BitmapScalingMode="HighQuality"/>
-                                                                <!-- Tiny Muted Indicator Badge -->
-                                                                <Border Width="11" Height="11"
-                                                                        CornerRadius="5.5"
+                                                                <!-- High-contrast 14x14 Muted Indicator Badge with surface cutout border -->
+                                                                <Border Width="14" Height="14"
+                                                                        CornerRadius="7"
                                                                         Background="{DynamicResource MutedBadgeBrush}"
+                                                                        BorderBrush="{DynamicResource MutedBadgeBorderBrush}"
+                                                                        BorderThickness="1.5"
                                                                         HorizontalAlignment="Right"
                                                                         VerticalAlignment="Bottom"
-                                                                        Margin="0,0,-2,-2"
+                                                                        Margin="0,0,-3,-3"
                                                                         Visibility="{Binding ShowMutedIndicator, Converter={StaticResource BoolToVis}}">
                                                                     <TextBlock Text="&#xE711;"
                                                                                FontFamily="{StaticResource IconFontFamily}"
-                                                                               FontSize="6.5"
+                                                                               FontSize="7"
+                                                                               FontWeight="Bold"
                                                                                Foreground="White"
                                                                                HorizontalAlignment="Center"
                                                                                VerticalAlignment="Center"/>
@@ -250,76 +399,105 @@
                                                             </Grid>
                                                         </Button>
 
-                                                        <!-- Compact Name + Slider Stack -->
+                                                        <!-- Compact Name + Badges + Slider Stack (aligned with Master slider axis) -->
                                                         <StackPanel Grid.Column="1" Margin="4,0,2,0" VerticalAlignment="Center">
-                                                            <StackPanel Orientation="Horizontal" Margin="8,0,0,-1">
-                                                                <TextBlock Text="{Binding DisplayName}"
+                                                            <Grid Margin="8,0,8,-3">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                </Grid.ColumnDefinitions>
+
+                                                                <TextBlock Grid.Column="0"
+                                                                           Text="{Binding DisplayName}"
                                                                            FontSize="11.5"
                                                                            FontWeight="Medium"
                                                                            Foreground="{DynamicResource TextSecondaryBrush}"
                                                                            TextTrimming="CharacterEllipsis"
-                                                                           MaxWidth="185"
+                                                                           ToolTip="{Binding DisplayName}"
                                                                            VerticalAlignment="Center"/>
-                                                                <Border Background="{DynamicResource AccentSubtleBrush}"
-                                                                        CornerRadius="3"
-                                                                        Padding="4,0.5"
-                                                                        Margin="5,0,0,0"
-                                                                        VerticalAlignment="Center"
-                                                                        Visibility="{Binding HasMixedVolume, Converter={StaticResource BoolToVis}}">
-                                                                    <TextBlock Text="多音量"
-                                                                               FontSize="9.5"
-                                                                               FontWeight="SemiBold"
-                                                                               Foreground="{DynamicResource TextSecondaryBrush}"/>
-                                                                </Border>
-                                                                <Border Background="{DynamicResource AccentSubtleBrush}"
-                                                                        CornerRadius="3"
-                                                                        Padding="4,0.5"
-                                                                        Margin="5,0,0,0"
-                                                                        VerticalAlignment="Center"
-                                                                        Visibility="{Binding HasMixedMute, Converter={StaticResource BoolToVis}}">
-                                                                    <TextBlock Text="部分静音"
-                                                                               FontSize="9.5"
-                                                                               FontWeight="SemiBold"
-                                                                               Foreground="{DynamicResource TextSecondaryBrush}"/>
-                                                                </Border>
-                                                                <Border Background="{DynamicResource AccentSubtleBrush}"
-                                                                        CornerRadius="3"
-                                                                        Padding="4,0.5"
-                                                                        Margin="5,0,0,0"
-                                                                        VerticalAlignment="Center"
-                                                                        Visibility="{Binding HasCustomRoute, Converter={StaticResource BoolToVis}}">
-                                                                    <TextBlock Text="{Binding RouteBadgeText}"
-                                                                               FontSize="9.5"
-                                                                               FontWeight="SemiBold"
-                                                                               Foreground="{DynamicResource AccentBrush}"/>
-                                                                </Border>
-                                                            </StackPanel>
+
+                                                                <StackPanel Grid.Column="1"
+                                                                            Orientation="Horizontal"
+                                                                            VerticalAlignment="Center">
+                                                                    <!-- Neutral badge: 多音量 -->
+                                                                    <Border Background="{DynamicResource NeutralBadgeBackgroundBrush}"
+                                                                            CornerRadius="3"
+                                                                            Padding="4,0.5"
+                                                                            Margin="4,0,0,0"
+                                                                            VerticalAlignment="Center"
+                                                                            Visibility="{Binding HasMixedVolume, Converter={StaticResource BoolToVis}}">
+                                                                        <TextBlock Text="多音量"
+                                                                                   FontSize="9.5"
+                                                                                   FontWeight="SemiBold"
+                                                                                   Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                                                    </Border>
+                                                                    <!-- Warning badge: 部分静音 -->
+                                                                    <Border Background="{DynamicResource WarningBadgeBackgroundBrush}"
+                                                                            CornerRadius="3"
+                                                                            Padding="4,0.5"
+                                                                            Margin="4,0,0,0"
+                                                                            VerticalAlignment="Center"
+                                                                            Visibility="{Binding HasMixedMute, Converter={StaticResource BoolToVis}}">
+                                                                        <TextBlock Text="部分静音"
+                                                                                   FontSize="9.5"
+                                                                                   FontWeight="SemiBold"
+                                                                                   Foreground="{DynamicResource WarningBadgeForegroundBrush}"/>
+                                                                    </Border>
+                                                                    <!-- Accent badge: RouteBadgeText -->
+                                                                    <Border Background="{DynamicResource AccentSubtleBrush}"
+                                                                            CornerRadius="3"
+                                                                            Padding="4,0.5"
+                                                                            Margin="4,0,0,0"
+                                                                            VerticalAlignment="Center"
+                                                                            Visibility="{Binding HasCustomRoute, Converter={StaticResource BoolToVis}}">
+                                                                        <TextBlock Text="{Binding RouteBadgeText}"
+                                                                                   FontSize="9.5"
+                                                                                   FontWeight="SemiBold"
+                                                                                   MaxWidth="72"
+                                                                                   TextTrimming="CharacterEllipsis"
+                                                                                   Foreground="{DynamicResource AccentBrush}"/>
+                                                                    </Border>
+                                                                </StackPanel>
+                                                            </Grid>
 
                                                             <controls:VolumeSlider Value="{Binding VolumePercent, Mode=TwoWay}"
                                                                                    PeakLevel="{Binding PeakLevel}"
-                                                                                   ShowPeakMeter="{Binding DataContext.ShowPeakMeters, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                                                                                   IsMuted="{Binding ShowMutedIndicator}"
+                                                                                   ShowPeakMeter="{Binding DataContext.ShowPeakMeters, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                                   AutomationProperties.Name="{Binding VolumeSliderAutomationName}"/>
                                                         </StackPanel>
 
-                                                        <!-- Per-App Output Device Route Button -->
+                                                        <!-- Per-App Output Device Route Button (Width=Auto collapses cleanly when unavailable) -->
                                                         <Button Grid.Column="2"
                                                                 Style="{StaticResource IconButtonStyle}"
-                                                                Width="24" Height="24"
-                                                                FontSize="11.5"
+                                                                FontSize="12"
                                                                 Foreground="{DynamicResource TextSecondaryBrush}"
                                                                 Content="&#xE8AB;"
                                                                 ToolTip="切换此应用的输出设备"
+                                                                AutomationProperties.Name="{Binding RouteAutomationName}"
                                                                 Click="OnRouteSessionButtonClick"
                                                                 VerticalAlignment="Center"
                                                                 Visibility="{Binding CanRoute, Converter={StaticResource BoolToVis}}"/>
 
-                                                        <!-- Volume Number -->
+                                                        <!-- Volume Number (Tabular numerals, Auto width with 34px floor) -->
                                                         <TextBlock Grid.Column="3"
                                                                    Text="{Binding VolumeText}"
                                                                    FontSize="13"
                                                                    FontWeight="Medium"
-                                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                                   Typography.NumeralAlignment="Tabular"
                                                                    HorizontalAlignment="Right"
-                                                                   VerticalAlignment="Center"/>
+                                                                   VerticalAlignment="Center">
+                                                            <TextBlock.Style>
+                                                                <Style TargetType="TextBlock">
+                                                                    <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding ShowMutedIndicator}" Value="True">
+                                                                            <Setter Property="Foreground" Value="{DynamicResource TextTertiaryBrush}"/>
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </TextBlock.Style>
+                                                        </TextBlock>
                                                     </Grid>
                                                 </DataTemplate>
                                             </ItemsControl.ItemTemplate>

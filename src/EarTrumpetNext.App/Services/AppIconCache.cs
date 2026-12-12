@@ -12,8 +12,10 @@ public sealed class AppIconCache
 {
     private const uint ShgfiIcon = 0x000000100;
     private const uint ShgfiLargeIcon = 0x000000000;
+    private const uint CoInitApartmentThreaded = 0x2;
     private const int MaxCacheEntries = 128;
     internal static readonly TimeSpan FailureRetryTtl = TimeSpan.FromSeconds(30);
+    private static readonly object ShellFallbackLock = new();
 
     private sealed record CacheEntry(ImageSource? Icon, DateTime CachedAtUtc, long LastAccessTicks);
 
@@ -150,17 +152,116 @@ public sealed class AppIconCache
             return null;
         }
 
-        var shfi = new ShFileInfo();
-        IntPtr res = SHGetFileInfoW(path, 0, ref shfi, (uint)Marshal.SizeOf<ShFileInfo>(), ShgfiIcon | ShgfiLargeIcon);
-        if (res == IntPtr.Zero || shfi.HIcon == IntPtr.Zero)
+        // Fast, pure Win32 icon extraction without COM/STA requirements.
+        var extracted = TryExtractIconEx(path);
+        if (extracted != null)
+        {
+            return extracted;
+        }
+
+        // Fallback to SHGetFileInfoW on a serialized STA thread to avoid MTA concurrency failures.
+        return LoadIconViaShellFallback(path);
+    }
+
+    private static ImageSource? TryExtractIconEx(string path)
+    {
+        var largeIcons = new IntPtr[1];
+        uint count = ExtractIconExW(path, 0, largeIcons, null, 1);
+        IntPtr hIcon = largeIcons[0];
+        if (hIcon == IntPtr.Zero)
         {
             return null;
         }
 
         try
         {
+            if (count == 0 || count == uint.MaxValue)
+            {
+                return null;
+            }
+
+            return CreateBitmapSourceFromHIcon(hIcon);
+        }
+        finally
+        {
+            DestroyIcon(hIcon);
+        }
+    }
+
+    private static ImageSource? LoadIconViaShellFallback(string path)
+    {
+        lock (ShellFallbackLock)
+        {
+            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+            {
+                return LoadIconWithShGetFileInfoCore(path);
+            }
+
+            ImageSource? result = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    result = LoadIconWithShGetFileInfoCore(path);
+                }
+                catch
+                {
+                    result = null;
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "EarTrumpetNext.IconShellFallback"
+            };
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            return result;
+        }
+    }
+
+    private static ImageSource? LoadIconWithShGetFileInfoCore(string path)
+    {
+        int hr = CoInitializeEx(IntPtr.Zero, CoInitApartmentThreaded);
+        bool shouldUninitialize = hr >= 0;
+        try
+        {
+            var shfi = new ShFileInfo();
+            IntPtr res = SHGetFileInfoW(path, 0, ref shfi, (uint)Marshal.SizeOf<ShFileInfo>(), ShgfiIcon | ShgfiLargeIcon);
+            if (shfi.HIcon == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (res == IntPtr.Zero)
+                {
+                    return null;
+                }
+
+                return CreateBitmapSourceFromHIcon(shfi.HIcon);
+            }
+            finally
+            {
+                DestroyIcon(shfi.HIcon);
+            }
+        }
+        finally
+        {
+            if (shouldUninitialize)
+            {
+                CoUninitialize();
+            }
+        }
+    }
+
+    private static ImageSource? CreateBitmapSourceFromHIcon(IntPtr hIcon)
+    {
+        try
+        {
             var source = Imaging.CreateBitmapSourceFromHIcon(
-                shfi.HIcon,
+                hIcon,
                 Int32Rect.Empty,
                 BitmapSizeOptions.FromWidthAndHeight(32, 32));
             source.Freeze();
@@ -169,10 +270,6 @@ public sealed class AppIconCache
         catch
         {
             return null;
-        }
-        finally
-        {
-            DestroyIcon(shfi.HIcon);
         }
     }
 
@@ -189,7 +286,16 @@ public sealed class AppIconCache
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint ExtractIconExW(string lpszFile, int nIconIndex, [Out] IntPtr[]? phiconLarge, [Out] IntPtr[]? phiconSmall, uint nIcons);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr SHGetFileInfoW(string pszPath, uint dwFileAttributes, ref ShFileInfo psfi, uint cbFileInfo, uint uFlags);
+
+    [DllImport("ole32.dll")]
+    private static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
+
+    [DllImport("ole32.dll")]
+    private static extern void CoUninitialize();
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

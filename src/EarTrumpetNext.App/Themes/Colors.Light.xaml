@@ -5,28 +5,48 @@
     <SolidColorBrush x:Key="WindowFallbackBackgroundBrush" Color="#F3F3F3"/>
 
     <SolidColorBrush x:Key="CardBackgroundBrush" Color="#99FFFFFF"/>
-    <SolidColorBrush x:Key="CardHoverBrush" Color="#CCFFFFFF"/>
-    <SolidColorBrush x:Key="CardBorderBrush" Color="#18000000"/>
+    <SolidColorBrush x:Key="CardBorderBrush" Color="#1A000000"/>
     <SolidColorBrush x:Key="SubtleButtonHoverBrush" Color="#10000000"/>
     <SolidColorBrush x:Key="SubtleButtonPressedBrush" Color="#1A000000"/>
     <SolidColorBrush x:Key="DividerBrush" Color="#16000000"/>
 
     <SolidColorBrush x:Key="TextPrimaryBrush" Color="#1A1A1A"/>
-    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#5A5A5A"/>
-    <SolidColorBrush x:Key="TextTertiaryBrush" Color="#767676"/>
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#525252"/>
+    <SolidColorBrush x:Key="TextTertiaryBrush" Color="#636363"/>
 
-    <SolidColorBrush x:Key="SliderTrackBrush" Color="#2C000000"/>
-    <SolidColorBrush x:Key="PeakMeterBrush" Color="#550067C0"/>
+    <!-- Non-text UI controls >= 3:1 against light card surface (#FCFCFC) -->
+    <SolidColorBrush x:Key="SliderTrackBrush" Color="#75000000"/>
+    <SolidColorBrush x:Key="SliderMutedFillBrush" Color="#7A000000"/>
+    <SolidColorBrush x:Key="PeakMeterBrush" Color="#880067C0"/>
     <SolidColorBrush x:Key="ThumbOuterBrush" Color="#FFFFFF"/>
-    <SolidColorBrush x:Key="ThumbBorderBrush" Color="#28000000"/>
+    <SolidColorBrush x:Key="ThumbBorderBrush" Color="#3A000000"/>
 
     <SolidColorBrush x:Key="AccentBrush" Color="#0067C0"/>
     <SolidColorBrush x:Key="AccentHoverBrush" Color="#005A9E"/>
     <SolidColorBrush x:Key="AccentSubtleBrush" Color="#1F0067C0"/>
 
+    <!-- ToggleSwitch tokens -->
+    <SolidColorBrush x:Key="SwitchOffBorderBrush" Color="#8A000000"/>
+    <SolidColorBrush x:Key="SwitchOffKnobBrush" Color="#5C5C5C"/>
+    <SolidColorBrush x:Key="SwitchOnKnobBrush" Color="#FFFFFF"/>
+
+    <!-- Keyboard focus ring (high contrast inner stroke) -->
+    <SolidColorBrush x:Key="FocusRingBrush" Color="#1A1A1A"/>
+
+    <!-- Semantic badges & status banners -->
     <SolidColorBrush x:Key="MutedBadgeBrush" Color="#D13438"/>
+    <SolidColorBrush x:Key="MutedBadgeBorderBrush" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="NeutralBadgeBackgroundBrush" Color="#14000000"/>
+    <SolidColorBrush x:Key="WarningBadgeBackgroundBrush" Color="#24C47F00"/>
+    <SolidColorBrush x:Key="WarningBadgeForegroundBrush" Color="#9A5B00"/>
+
+    <SolidColorBrush x:Key="ErrorBannerBackgroundBrush" Color="#1AD13438"/>
+    <SolidColorBrush x:Key="ErrorBannerBorderBrush" Color="#66D13438"/>
+    <SolidColorBrush x:Key="ErrorBannerIconBrush" Color="#C42B1C"/>
+    <SolidColorBrush x:Key="InfoBannerBackgroundBrush" Color="#1A0067C0"/>
+    <SolidColorBrush x:Key="InfoBannerBorderBrush" Color="#4D0067C0"/>
 
     <SolidColorBrush x:Key="MenuBackgroundBrush" Color="#FBFBFB"/>
-    <SolidColorBrush x:Key="MenuBorderBrush" Color="#22000000"/>
-    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#44000000"/>
+    <SolidColorBrush x:Key="MenuBorderBrush" Color="#24000000"/>
+    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#78000000"/>
 </ResourceDictionary>

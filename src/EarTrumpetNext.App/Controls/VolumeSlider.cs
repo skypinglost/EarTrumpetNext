@@ -24,6 +24,13 @@ public class VolumeSlider : Slider
             typeof(VolumeSlider),
             new PropertyMetadata(true));
 
+    public static readonly DependencyProperty IsMutedProperty =
+        DependencyProperty.Register(
+            nameof(IsMuted),
+            typeof(bool),
+            typeof(VolumeSlider),
+            new PropertyMetadata(false));
+
     public double PeakLevel
     {
         get => (double)GetValue(PeakLevelProperty);
@@ -34,6 +41,12 @@ public class VolumeSlider : Slider
     {
         get => (bool)GetValue(ShowPeakMeterProperty);
         set => SetValue(ShowPeakMeterProperty, value);
+    }
+
+    public bool IsMuted
+    {
+        get => (bool)GetValue(IsMutedProperty);
+        set => SetValue(IsMutedProperty, value);
     }
 
     static VolumeSlider()

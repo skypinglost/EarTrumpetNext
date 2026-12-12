@@ -33,7 +33,15 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     public bool IsConnected
     {
         get => _isConnected;
-        private set => SetProperty(ref _isConnected, value);
+        private set
+        {
+            if (SetProperty(ref _isConnected, value))
+            {
+                OnPropertyChanged(nameof(IsStatusError));
+                OnPropertyChanged(nameof(EmptyStateTitle));
+                OnPropertyChanged(nameof(EmptyStateDescription));
+            }
+        }
     }
 
     public string? StatusMessage => !string.IsNullOrWhiteSpace(_engineErrorMessage)
@@ -42,6 +50,12 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
     public bool HasStatusMessage => !string.IsNullOrWhiteSpace(StatusMessage);
 
+    public bool IsStatusError => HasStatusMessage &&
+        (!IsConnected ||
+         !string.IsNullOrWhiteSpace(_transientErrorMessage) ||
+         (!string.IsNullOrWhiteSpace(_engineErrorMessage) &&
+          !_engineErrorMessage.Contains("正在初始化", StringComparison.Ordinal)));
+
     public bool ShowHiddenDevices
     {
         get => _showHiddenDevices;
@@ -49,6 +63,11 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref _showHiddenDevices, value))
             {
+                OnPropertyChanged(nameof(ShowHiddenToolTip));
+                OnPropertyChanged(nameof(ShowHiddenAutomationName));
+                OnPropertyChanged(nameof(IsEmptyDueToHiddenDevices));
+                OnPropertyChanged(nameof(EmptyStateTitle));
+                OnPropertyChanged(nameof(EmptyStateDescription));
                 ApplySnapshot(_engine.CurrentState);
             }
         }
@@ -62,11 +81,36 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _hiddenDeviceCount, value))
             {
                 OnPropertyChanged(nameof(HasHiddenDevices));
+                OnPropertyChanged(nameof(ShowHiddenToolTip));
+                OnPropertyChanged(nameof(ShowHiddenAutomationName));
+                OnPropertyChanged(nameof(IsEmptyDueToHiddenDevices));
+                OnPropertyChanged(nameof(EmptyStateTitle));
+                OnPropertyChanged(nameof(EmptyStateDescription));
             }
         }
     }
 
     public bool HasHiddenDevices => HiddenDeviceCount > 0;
+    public bool HasVisibleDevices => VisibleDevices.Count > 0;
+    public bool IsEmptyStateVisible => VisibleDevices.Count == 0;
+    public bool IsEmptyDueToHiddenDevices => VisibleDevices.Count == 0 && HasHiddenDevices && !ShowHiddenDevices;
+
+    public string EmptyStateTitle => IsEmptyDueToHiddenDevices
+        ? "所有音频设备均已隐藏"
+        : (!IsConnected ? "音频服务暂不可用" : "未检测到可用播放设备");
+
+    public string EmptyStateDescription => IsEmptyDueToHiddenDevices
+        ? "你可以立即恢复显示已隐藏的设备，或在设置中管理隐藏列表。"
+        : "请检查扬声器或耳机连接状态，然后点击下方刷新重试。";
+
+    public string ShowHiddenToolTip => ShowHiddenDevices
+        ? "隐藏已折叠的设备"
+        : $"显示已隐藏的设备（{HiddenDeviceCount}）";
+
+    public string ShowHiddenAutomationName => ShowHiddenDevices
+        ? "隐藏已折叠的设备"
+        : $"显示已隐藏的设备，共 {HiddenDeviceCount} 个";
+
     public bool ShowPeakMeters => _settings.Current.ShowPeakMeters;
 
     public RelayCommand RefreshCommand { get; }
@@ -148,6 +192,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         _transientErrorMessage = message;
         OnPropertyChanged(nameof(StatusMessage));
         OnPropertyChanged(nameof(HasStatusMessage));
+        OnPropertyChanged(nameof(IsStatusError));
 
         _transientErrorTimer.Stop();
         if (!string.IsNullOrWhiteSpace(message))
@@ -162,6 +207,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         _transientErrorMessage = null;
         OnPropertyChanged(nameof(StatusMessage));
         OnPropertyChanged(nameof(HasStatusMessage));
+        OnPropertyChanged(nameof(IsStatusError));
     }
 
     private void OnEngineStateChanged(object? sender, AudioStateSnapshot snapshot)
@@ -247,6 +293,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
             _engineErrorMessage = snapshot.ErrorMessage;
             OnPropertyChanged(nameof(StatusMessage));
             OnPropertyChanged(nameof(HasStatusMessage));
+            OnPropertyChanged(nameof(IsStatusError));
         }
 
         bool isRoutingSupported = snapshot.IsPerAppRoutingSupported;
@@ -334,6 +381,12 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
                 VisibleDevices.Move(idx, i);
             }
         }
+
+        OnPropertyChanged(nameof(HasVisibleDevices));
+        OnPropertyChanged(nameof(IsEmptyStateVisible));
+        OnPropertyChanged(nameof(IsEmptyDueToHiddenDevices));
+        OnPropertyChanged(nameof(EmptyStateTitle));
+        OnPropertyChanged(nameof(EmptyStateDescription));
     }
 
     private static void OpenWindowsSoundSettings()

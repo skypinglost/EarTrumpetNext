@@ -175,7 +175,7 @@ public partial class App : Application
         var openItem = new MenuItem { Header = "打开音量混音器" };
         openItem.Click += (_, _) => _flyoutWindow?.ShowFlyout();
 
-        var refreshItem = new MenuItem { Header = "刷新音频引擎" };
+        var refreshItem = new MenuItem { Header = "刷新音频设备" };
         refreshItem.Click += (_, _) => _ = _audioEngine?.RefreshAsync();
 
         var soundSettingsItem = new MenuItem { Header = "Windows 声音设置" };

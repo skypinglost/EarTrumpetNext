@@ -61,7 +61,15 @@ public sealed class AudioSessionViewModel : ObservableObject
     public string DisplayName
     {
         get => _displayName;
-        private set => SetProperty(ref _displayName, value);
+        private set
+        {
+            if (SetProperty(ref _displayName, value))
+            {
+                OnPropertyChanged(nameof(MuteAutomationName));
+                OnPropertyChanged(nameof(VolumeSliderAutomationName));
+                OnPropertyChanged(nameof(RouteAutomationName));
+            }
+        }
     }
 
     public string ProcessName
@@ -171,12 +179,17 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(SpeakerGlyph));
                 OnPropertyChanged(nameof(IconOpacity));
                 OnPropertyChanged(nameof(ShowMutedIndicator));
+                OnPropertyChanged(nameof(MuteToolTip));
                 ToggleMuteCommand?.RaiseCanExecuteChanged();
             }
         }
     }
 
     public bool ShowMutedIndicator => IsMuteAvailable && IsMuted;
+    public string MuteToolTip => !IsMuteAvailable ? "此应用不支持静音控制" : (IsMuted ? "取消静音" : "静音");
+    public string MuteAutomationName => IsMuted ? $"取消静音 {DisplayName}" : $"静音 {DisplayName}";
+    public string VolumeSliderAutomationName => $"{DisplayName} 音量";
+    public string RouteAutomationName => $"切换 {DisplayName} 的输出设备";
 
     public double VolumePercent
     {
@@ -210,6 +223,8 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(SpeakerGlyph));
                 OnPropertyChanged(nameof(IconOpacity));
                 OnPropertyChanged(nameof(ShowMutedIndicator));
+                OnPropertyChanged(nameof(MuteToolTip));
+                OnPropertyChanged(nameof(MuteAutomationName));
                 if (!_suppressAudioPush)
                 {
                     _ = PushMuteAsync(value);
@@ -356,6 +371,8 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(IconOpacity));
                 OnPropertyChanged(nameof(ShowMutedIndicator));
                 OnPropertyChanged(nameof(SpeakerGlyph));
+                OnPropertyChanged(nameof(MuteToolTip));
+                OnPropertyChanged(nameof(MuteAutomationName));
             }
         }
         finally

@@ -14,6 +14,7 @@ public partial class SettingsWindow : Window
         InitializeComponent();
         _settings = settings;
         _themeService = themeService;
+        MaxHeight = Math.Min(680, Math.Max(360, SystemParameters.WorkArea.Height - 40));
 
         SourceInitialized += (_, _) => _themeService.ApplyWindowBackdrop(this);
         _themeService.ThemeChanged += OnThemeChanged;

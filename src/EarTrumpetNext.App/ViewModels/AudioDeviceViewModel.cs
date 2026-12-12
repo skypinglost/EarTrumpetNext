@@ -38,7 +38,16 @@ public sealed class AudioDeviceViewModel : ObservableObject
     public string FriendlyName
     {
         get => _friendlyName;
-        private set => SetProperty(ref _friendlyName, value);
+        private set
+        {
+            if (SetProperty(ref _friendlyName, value))
+            {
+                OnPropertyChanged(nameof(ExpandAutomationName));
+                OnPropertyChanged(nameof(MuteAutomationName));
+                OnPropertyChanged(nameof(DefaultButtonAutomationName));
+                OnPropertyChanged(nameof(VolumeSliderAutomationName));
+            }
+        }
     }
 
     public string ShortName
@@ -56,7 +65,13 @@ public sealed class AudioDeviceViewModel : ObservableObject
     public bool IsDefaultMultimedia
     {
         get => _isDefaultMultimedia;
-        private set => SetProperty(ref _isDefaultMultimedia, value);
+        private set
+        {
+            if (SetProperty(ref _isDefaultMultimedia, value))
+            {
+                SetAsDefaultCommand?.RaiseCanExecuteChanged();
+            }
+        }
     }
 
     public bool IsDefaultCommunications
@@ -73,6 +88,8 @@ public sealed class AudioDeviceViewModel : ObservableObject
             if (SetProperty(ref _isExpanded, value))
             {
                 OnPropertyChanged(nameof(ExpandGlyph));
+                OnPropertyChanged(nameof(ExpandToolTip));
+                OnPropertyChanged(nameof(ExpandAutomationName));
             }
         }
     }
@@ -80,7 +97,13 @@ public sealed class AudioDeviceViewModel : ObservableObject
     public bool IsHidden
     {
         get => _isHidden;
-        set => SetProperty(ref _isHidden, value);
+        set
+        {
+            if (SetProperty(ref _isHidden, value))
+            {
+                OnPropertyChanged(nameof(ToggleHiddenMenuHeader));
+            }
+        }
     }
 
     public bool IsVolumeAvailable
@@ -104,12 +127,23 @@ public sealed class AudioDeviceViewModel : ObservableObject
             if (SetProperty(ref _isMuteAvailable, value))
             {
                 OnPropertyChanged(nameof(SpeakerGlyph));
+                OnPropertyChanged(nameof(IsEffectivelyMuted));
+                OnPropertyChanged(nameof(MuteToolTip));
                 ToggleMuteCommand?.RaiseCanExecuteChanged();
             }
         }
     }
 
+    public bool IsEffectivelyMuted => IsMuteAvailable && IsMuted;
     public string ExpandGlyph => IsExpanded ? "\uE70E" : "\uE70D";
+    public string ExpandToolTip => IsExpanded ? "收起应用混音" : "展开应用混音";
+    public string ExpandAutomationName => IsExpanded ? $"收起 {FriendlyName} 的应用混音" : $"展开 {FriendlyName} 的应用混音";
+    public string MuteToolTip => !IsMuteAvailable ? "此设备不支持静音控制" : (IsMuted ? "取消静音" : "静音");
+    public string MuteAutomationName => IsMuted ? $"取消静音 {FriendlyName}" : $"静音 {FriendlyName}";
+    public string ToggleMuteMenuHeader => IsMuted ? "取消静音" : "静音";
+    public string ToggleHiddenMenuHeader => IsHidden ? "显示此设备" : "隐藏此设备";
+    public string DefaultButtonAutomationName => $"将 {FriendlyName} 设为默认播放设备";
+    public string VolumeSliderAutomationName => $"{FriendlyName} 主音量";
 
     public double VolumePercent
     {
@@ -141,6 +175,10 @@ public sealed class AudioDeviceViewModel : ObservableObject
             if (SetProperty(ref _isMuted, value))
             {
                 OnPropertyChanged(nameof(SpeakerGlyph));
+                OnPropertyChanged(nameof(IsEffectivelyMuted));
+                OnPropertyChanged(nameof(MuteToolTip));
+                OnPropertyChanged(nameof(MuteAutomationName));
+                OnPropertyChanged(nameof(ToggleMuteMenuHeader));
                 if (!_suppressAudioPush)
                 {
                     _ = PushMuteAsync(value);
@@ -211,7 +249,9 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 IsMuted = !IsMuted;
             },
             () => IsMuteAvailable);
-        SetAsDefaultCommand = new RelayCommand(() => _ = PushSetDefaultAsync());
+        SetAsDefaultCommand = new RelayCommand(
+            () => _ = PushSetDefaultAsync(),
+            () => !IsDefaultMultimedia);
         ToggleExpandCommand = new RelayCommand(() => IsExpanded = !IsExpanded);
         ToggleHiddenCommand = new RelayCommand(() =>
             _settings.SetDeviceHidden(DeviceId, !_settings.IsDeviceHidden(DeviceId)));
@@ -249,6 +289,10 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 _isMuted = snapshot.IsMuted;
                 OnPropertyChanged(nameof(IsMuted));
                 OnPropertyChanged(nameof(SpeakerGlyph));
+                OnPropertyChanged(nameof(IsEffectivelyMuted));
+                OnPropertyChanged(nameof(MuteToolTip));
+                OnPropertyChanged(nameof(MuteAutomationName));
+                OnPropertyChanged(nameof(ToggleMuteMenuHeader));
             }
         }
         finally
