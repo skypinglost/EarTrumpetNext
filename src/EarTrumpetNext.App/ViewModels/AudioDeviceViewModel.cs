@@ -32,6 +32,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
     private long _volumePushSequence;
     private long _lastCompletedVolumePushSequence;
     private double? _lastSnapshotVolumePercent;
+    private bool? _lastSnapshotMuted;
 
     public string DeviceId { get; }
 
@@ -272,6 +273,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
 
         double newVol = Math.Round(snapshot.Volume * 100.0);
         _lastSnapshotVolumePercent = newVol;
+        _lastSnapshotMuted = snapshot.IsMuted;
 
         _suppressAudioPush = true;
         try
@@ -311,7 +313,11 @@ public sealed class AudioDeviceViewModel : ObservableObject
             : incoming.Where(s => s.State == AudioSessionVisualState.Active || s.IsSystemSounds).ToList();
 
         // M04: Match existing rows by stable GroupKey so multi-stream apps don't jump or lose focus
-        var existingByKey = Sessions.ToDictionary(s => s.GroupKey, StringComparer.Ordinal);
+        var existingByKey = new Dictionary<string, AudioSessionViewModel>(StringComparer.Ordinal);
+        foreach (var session in Sessions)
+        {
+            existingByKey.TryAdd(session.GroupKey, session);
+        }
         var incomingKeys = new HashSet<string>(
             filtered.Select(s => string.IsNullOrWhiteSpace(s.GroupKey) ? s.InstanceId : s.GroupKey),
             StringComparer.Ordinal);
@@ -326,15 +332,26 @@ public sealed class AudioDeviceViewModel : ObservableObject
         }
 
         // Update or insert in order
-        for (int targetIndex = 0; targetIndex < filtered.Count; targetIndex++)
+        int targetIndex = 0;
+        var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < filtered.Count; i++)
         {
-            var snap = filtered[targetIndex];
+            var snap = filtered[i];
             string key = string.IsNullOrWhiteSpace(snap.GroupKey) ? snap.InstanceId : snap.GroupKey;
+            if (!seenKeys.Add(key))
+            {
+                if (existingByKey.TryGetValue(key, out var dupExisting))
+                {
+                    dupExisting.UpdateFrom(snap, isRoutingSupported);
+                }
+                continue;
+            }
+
             if (existingByKey.TryGetValue(key, out var existing))
             {
                 existing.UpdateFrom(snap, isRoutingSupported);
                 int currentIndex = Sessions.IndexOf(existing);
-                if (currentIndex >= 0 && currentIndex != targetIndex)
+                if (currentIndex >= 0 && currentIndex != targetIndex && targetIndex < Sessions.Count)
                 {
                     Sessions.Move(currentIndex, targetIndex);
                 }
@@ -349,6 +366,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
                     _iconCache,
                     _reportTransientError);
 
+                existingByKey[key] = created;
                 if (targetIndex <= Sessions.Count)
                 {
                     Sessions.Insert(targetIndex, created);
@@ -358,6 +376,8 @@ public sealed class AudioDeviceViewModel : ObservableObject
                     Sessions.Add(created);
                 }
             }
+
+            targetIndex++;
         }
 
         OnPropertyChanged(nameof(HasSessions));
@@ -479,21 +499,68 @@ public sealed class AudioDeviceViewModel : ObservableObject
         }
     }
 
+    private void ApplySnapshotMute(bool muted)
+    {
+        _suppressAudioPush = true;
+        try
+        {
+            if (_isMuted != muted)
+            {
+                _isMuted = muted;
+                OnPropertyChanged(nameof(IsMuted));
+                OnPropertyChanged(nameof(SpeakerGlyph));
+                OnPropertyChanged(nameof(IsEffectivelyMuted));
+                OnPropertyChanged(nameof(MuteToolTip));
+                OnPropertyChanged(nameof(MuteAutomationName));
+                OnPropertyChanged(nameof(ToggleMuteMenuHeader));
+            }
+        }
+        finally
+        {
+            _suppressAudioPush = false;
+        }
+    }
+
     private async Task PushMuteAsync(bool muted)
     {
-        var result = await _engine.SetDeviceMuteAsync(DeviceId, muted);
-        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        bool failed = false;
+        try
         {
-            _reportTransientError(result.Message);
+            var result = await _engine.SetDeviceMuteAsync(DeviceId, muted);
+            if (!result.Succeeded)
+            {
+                failed = true;
+                if (!string.IsNullOrWhiteSpace(result.Message))
+                {
+                    _reportTransientError(result.Message);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            failed = true;
+            _reportTransientError(ex.Message);
+        }
+
+        if (failed && _lastSnapshotMuted.HasValue)
+        {
+            ApplySnapshotMute(_lastSnapshotMuted.Value);
         }
     }
 
     private async Task PushSetDefaultAsync()
     {
-        var result = await _engine.SetDefaultDeviceAsync(DeviceId, _settings.Current.SyncCommunicationsDevice);
-        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        try
         {
-            _reportTransientError(result.Message);
+            var result = await _engine.SetDefaultDeviceAsync(DeviceId, _settings.Current.SyncCommunicationsDevice);
+            if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+            {
+                _reportTransientError(result.Message);
+            }
+        }
+        catch (Exception ex)
+        {
+            _reportTransientError(ex.Message);
         }
     }
 }

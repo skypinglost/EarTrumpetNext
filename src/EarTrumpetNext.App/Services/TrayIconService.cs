@@ -8,10 +8,12 @@ namespace EarTrumpetNext.App.Services;
 
 public sealed class TrayIconService : IDisposable
 {
+    private const uint WmNull = 0x0000;
     private const uint WmAppCallback = 0x8000 + 0x42;
     private const uint WmLButtonUp = 0x0202;
     private const uint WmRButtonUp = 0x0205;
     private const uint WmMButtonUp = 0x0208;
+    private const uint MsgfltAllow = 1;
     private const uint NimAdd = 0x00000000;
     private const uint NimModify = 0x00000001;
     private const uint NimDelete = 0x00000002;
@@ -52,6 +54,17 @@ public sealed class TrayIconService : IDisposable
 
         _messageWindow = new HwndSource(parameters);
         _messageWindow.AddHook(WndProc);
+        if (_taskbarCreatedMsg != 0 && _messageWindow.Handle != IntPtr.Zero)
+        {
+            try
+            {
+                ChangeWindowMessageFilterEx(_messageWindow.Handle, _taskbarCreatedMsg, MsgfltAllow, IntPtr.Zero);
+            }
+            catch
+            {
+                // Ignore on unsupported environments
+            }
+        }
 
         _addRetryTimer = new DispatcherTimer
         {
@@ -61,6 +74,17 @@ public sealed class TrayIconService : IDisposable
     }
 
     public bool IsAdded => _added;
+
+    public void ActivateMessageWindow()
+    {
+        if (_disposed || _messageWindow.Handle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        SetForegroundWindow(_messageWindow.Handle);
+        PostMessageW(_messageWindow.Handle, WmNull, IntPtr.Zero, IntPtr.Zero);
+    }
 
     public void Initialize(float volume, bool isMuted, bool isLightTaskbar, string tooltip)
     {
@@ -180,6 +204,7 @@ public sealed class TrayIconService : IDisposable
         {
             // Explorer restarted: restore tray icon automatically!
             _added = false;
+            _addRetryCount = 0;
             AddOrUpdateIcon(add: true);
             handled = true;
             return IntPtr.Zero;
@@ -375,7 +400,9 @@ public sealed class TrayIconService : IDisposable
             }
 
             Marshal.Copy(bgraPixels, 0, bits, bgraPixels.Length);
-            maskBitmap = CreateBitmap(width, height, 1, 1, IntPtr.Zero);
+            int maskStride = ((width + 15) / 16) * 2;
+            byte[] maskBits = new byte[maskStride * height];
+            maskBitmap = CreateBitmap(width, height, 1, 1, maskBits);
 
             var iconInfo = new IconInfo
             {
@@ -524,7 +551,7 @@ public sealed class TrayIconService : IDisposable
     private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BitmapV5Header pbmi, uint usage, out IntPtr ppvBits, IntPtr hSection, uint offset);
 
     [DllImport("gdi32.dll")]
-    private static extern IntPtr CreateBitmap(int nWidth, int nHeight, uint nPlanes, uint nBitCount, IntPtr lpBits);
+    private static extern IntPtr CreateBitmap(int nWidth, int nHeight, uint nPlanes, uint nBitCount, byte[] lpBits);
 
     [DllImport("gdi32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -539,4 +566,16 @@ public sealed class TrayIconService : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr LoadIconW(IntPtr hInstance, IntPtr lpIconName);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ChangeWindowMessageFilterEx(IntPtr hwnd, uint message, uint action, IntPtr pChangeFilterStruct);
 }

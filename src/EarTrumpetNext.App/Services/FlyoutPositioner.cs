@@ -130,17 +130,35 @@ public static class FlyoutPositioner
         int winWidthPx = Math.Min(workWidthPx, (int)Math.Round(Math.Min(winWidthDip, bounds.Width) * scaleX));
         int winHeightPx = Math.Min(workHeightPx, (int)Math.Round(Math.Min(winHeightDip, bounds.MaxHeight) * scaleY));
 
-        int xPx = mi.RcWork.Right - winWidthPx - marginPxX;
-        int yPx = mi.RcWork.Bottom - winHeightPx - marginPxY;
+        bool hasTopBar = mi.RcWork.Top > mi.RcMonitor.Top;
+        bool hasBottomBar = mi.RcWork.Bottom < mi.RcMonitor.Bottom;
+        bool hasLeftBar = mi.RcWork.Left > mi.RcMonitor.Left;
+        bool hasRightBar = mi.RcWork.Right < mi.RcMonitor.Right;
 
-        if (mi.RcWork.Top > mi.RcMonitor.Top)
+        bool hasCursorOnMonitor = GetCursorPos(out var cursor) &&
+            cursor.X >= mi.RcMonitor.Left && cursor.X < mi.RcMonitor.Right &&
+            cursor.Y >= mi.RcMonitor.Top && cursor.Y < mi.RcMonitor.Bottom;
+
+        bool anchorTop;
+        bool anchorLeft;
+        if (hasCursorOnMonitor)
         {
-            yPx = mi.RcWork.Top + marginPxY;
+            int distTop = Math.Abs(cursor.Y - mi.RcWork.Top);
+            int distBottom = Math.Abs(cursor.Y - mi.RcWork.Bottom);
+            anchorTop = hasTopBar && (!hasBottomBar ? cursor.Y < (mi.RcMonitor.Top + mi.RcMonitor.Bottom) / 2 : distTop < distBottom);
+
+            int distLeft = Math.Abs(cursor.X - mi.RcWork.Left);
+            int distRight = Math.Abs(cursor.X - mi.RcWork.Right);
+            anchorLeft = hasLeftBar && (!hasRightBar ? cursor.X < (mi.RcMonitor.Left + mi.RcMonitor.Right) / 2 : distLeft < distRight);
         }
-        else if (mi.RcWork.Left > mi.RcMonitor.Left)
+        else
         {
-            xPx = mi.RcWork.Left + marginPxX;
+            anchorTop = hasTopBar && !hasBottomBar;
+            anchorLeft = hasLeftBar && !hasRightBar;
         }
+
+        int xPx = anchorLeft ? (mi.RcWork.Left + marginPxX) : (mi.RcWork.Right - winWidthPx - marginPxX);
+        int yPx = anchorTop ? (mi.RcWork.Top + marginPxY) : (mi.RcWork.Bottom - winHeightPx - marginPxY);
 
         int minX = mi.RcWork.Left + marginPxX;
         int maxX = mi.RcWork.Right - winWidthPx - marginPxX;
@@ -167,8 +185,18 @@ public static class FlyoutPositioner
 
         if (!moved)
         {
-            window.Left = xPx / scaleX;
-            window.Top = yPx / scaleY;
+            var compositionTarget = PresentationSource.FromVisual(window)?.CompositionTarget;
+            if (compositionTarget != null)
+            {
+                Point dipPos = compositionTarget.TransformFromDevice.Transform(new Point(xPx, yPx));
+                window.Left = dipPos.X;
+                window.Top = dipPos.Y;
+            }
+            else
+            {
+                window.Left = xPx / scaleX;
+                window.Top = yPx / scaleY;
+            }
         }
     }
 

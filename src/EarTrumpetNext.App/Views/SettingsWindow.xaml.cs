@@ -18,13 +18,34 @@ public partial class SettingsWindow : Window
 
         SourceInitialized += (_, _) => _themeService.ApplyWindowBackdrop(this);
         _themeService.ThemeChanged += OnThemeChanged;
-        Closed += (_, _) => _themeService.ThemeChanged -= OnThemeChanged;
+        _settings.SettingsChanged += OnSettingsChanged;
+        Closed += (_, _) =>
+        {
+            _themeService.ThemeChanged -= OnThemeChanged;
+            _settings.SettingsChanged -= OnSettingsChanged;
+        };
         LoadState();
     }
 
     private void OnThemeChanged(object? sender, EventArgs e)
     {
         _themeService.ApplyWindowBackdrop(this);
+    }
+
+    private void OnSettingsChanged(object? sender, EventArgs e)
+    {
+        if (Dispatcher.HasShutdownStarted)
+        {
+            return;
+        }
+
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.BeginInvoke(LoadState);
+            return;
+        }
+
+        LoadState();
     }
 
     private void LoadState()

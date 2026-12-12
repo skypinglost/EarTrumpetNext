@@ -50,6 +50,8 @@ public sealed class AudioSessionViewModel : ObservableObject
     private long _volumePushSequence;
     private long _lastCompletedVolumePushSequence;
     private double? _lastSnapshotVolumePercent;
+    private bool? _lastSnapshotMuted;
+    private readonly bool _hasWpfApplication = Application.Current != null;
 
     public string GroupKey { get; }
     public string InstanceId { get; private set; }
@@ -333,7 +335,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         {
             _executablePath = snapshot.ExecutablePath;
             _inFlightIconPath = null;
-            LoadIconAsync(_executablePath);
+            _ = LoadIconAsync(_executablePath);
         }
         else if (Icon == null && !string.IsNullOrWhiteSpace(_executablePath))
         {
@@ -346,12 +348,13 @@ public sealed class AudioSessionViewModel : ObservableObject
                      _iconCache.ShouldRetryLoad(_executablePath))
             {
                 // R10 / F12: Retry previously failed loads without attaching duplicate waiters while in-flight
-                LoadIconAsync(_executablePath);
+                _ = LoadIconAsync(_executablePath);
             }
         }
 
         double newVol = Math.Round(snapshot.Volume * 100.0);
         _lastSnapshotVolumePercent = newVol;
+        _lastSnapshotMuted = snapshot.IsMuted;
 
         _suppressAudioPush = true;
         try
@@ -381,7 +384,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         }
     }
 
-    private async void LoadIconAsync(string? path)
+    private async Task LoadIconAsync(string? path)
     {
         int version = ++_iconRequestVersion;
         if (string.IsNullOrWhiteSpace(path))
@@ -406,17 +409,29 @@ public sealed class AudioSessionViewModel : ObservableObject
             if (version == _iconRequestVersion && string.Equals(_executablePath, path, StringComparison.OrdinalIgnoreCase))
             {
                 var dispatcher = Application.Current?.Dispatcher;
-                if (dispatcher != null && !dispatcher.CheckAccess())
+                if (dispatcher != null)
                 {
-                    _ = dispatcher.BeginInvoke(() =>
+                    if (dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
                     {
-                        if (version == _iconRequestVersion && string.Equals(_executablePath, path, StringComparison.OrdinalIgnoreCase))
+                        return;
+                    }
+
+                    if (!dispatcher.CheckAccess())
+                    {
+                        _ = dispatcher.BeginInvoke(() =>
                         {
-                            Icon = loaded;
-                        }
-                    });
+                            if (version == _iconRequestVersion && string.Equals(_executablePath, path, StringComparison.OrdinalIgnoreCase))
+                            {
+                                Icon = loaded;
+                            }
+                        });
+                    }
+                    else
+                    {
+                        Icon = loaded;
+                    }
                 }
-                else
+                else if (!_hasWpfApplication)
                 {
                     Icon = loaded;
                 }
@@ -522,26 +537,73 @@ public sealed class AudioSessionViewModel : ObservableObject
         }
     }
 
+    private void ApplySnapshotMute(bool muted)
+    {
+        _suppressAudioPush = true;
+        try
+        {
+            if (_isMuted != muted)
+            {
+                _isMuted = muted;
+                OnPropertyChanged(nameof(IsMuted));
+                OnPropertyChanged(nameof(IconOpacity));
+                OnPropertyChanged(nameof(ShowMutedIndicator));
+                OnPropertyChanged(nameof(SpeakerGlyph));
+                OnPropertyChanged(nameof(MuteToolTip));
+                OnPropertyChanged(nameof(MuteAutomationName));
+            }
+        }
+        finally
+        {
+            _suppressAudioPush = false;
+        }
+    }
+
     private async Task PushMuteAsync(bool muted)
     {
-        var result = await _engine.SetSessionMuteAsync(DeviceId, GroupedInstanceIds, muted);
-        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        bool failed = false;
+        try
         {
-            _reportTransientError(result.Message);
+            var result = await _engine.SetSessionMuteAsync(DeviceId, GroupedInstanceIds, muted);
+            if (!result.Succeeded)
+            {
+                failed = true;
+                if (!string.IsNullOrWhiteSpace(result.Message))
+                {
+                    _reportTransientError(result.Message);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            failed = true;
+            _reportTransientError(ex.Message);
+        }
+
+        if (failed && _lastSnapshotMuted.HasValue)
+        {
+            ApplySnapshotMute(_lastSnapshotMuted.Value);
         }
     }
 
     private async Task PushRouteAsync(string? targetDeviceId)
     {
-        var result = await _engine.RouteProcessesToDeviceAsync(
-            GroupedProcessIds,
-            targetDeviceId,
-            _settings.Current.SyncCommunicationsDevice,
-            expectedInstanceIds: GroupedInstanceIds);
-
-        if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+        try
         {
-            _reportTransientError(result.Message);
+            var result = await _engine.RouteProcessesToDeviceAsync(
+                GroupedProcessIds,
+                targetDeviceId,
+                _settings.Current.SyncCommunicationsDevice,
+                expectedInstanceIds: GroupedInstanceIds);
+
+            if (!result.Succeeded && !string.IsNullOrWhiteSpace(result.Message))
+            {
+                _reportTransientError(result.Message);
+            }
+        }
+        catch (Exception ex)
+        {
+            _reportTransientError(ex.Message);
         }
     }
 }

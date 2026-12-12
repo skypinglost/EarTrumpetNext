@@ -62,6 +62,7 @@ internal static class SessionGroupingHelper
                 grouped.Add(primary with
                 {
                     GroupKey = groupKey,
+                    Volume = AudioEngine.SanitizeScalar(primary.Volume),
                     IsMuted = primary.IsMuteAvailable && primary.IsMuted,
                     GroupedProcessIds = singlePids
                 });
@@ -85,21 +86,21 @@ internal static class SessionGroupingHelper
             bool hasMixedVolume;
             if (isVolumeAvailable)
             {
-                float minVol = volumeMembers.Min(x => x.Volume);
-                float maxVol = volumeMembers.Max(x => x.Volume);
+                float minVol = volumeMembers.Min(x => AudioEngine.SanitizeScalar(x.Volume));
+                float maxVol = volumeMembers.Max(x => AudioEngine.SanitizeScalar(x.Volume));
                 hasMixedVolume = (maxVol - minVol) > 0.015f;
 
                 // Volume display: prefer max active unmuted (or mute-unknown) volume, then max active, then max overall
                 aggregateVolume = volumeMembers
                     .Where(x => x.State == AudioSessionVisualState.Active && !(x.IsMuteAvailable && x.IsMuted))
-                    .Select(x => (float?)x.Volume)
+                    .Select(x => (float?)AudioEngine.SanitizeScalar(x.Volume))
                     .Max()
-                    ?? volumeMembers.Where(x => x.State == AudioSessionVisualState.Active).Select(x => (float?)x.Volume).Max()
+                    ?? volumeMembers.Where(x => x.State == AudioSessionVisualState.Active).Select(x => (float?)AudioEngine.SanitizeScalar(x.Volume)).Max()
                     ?? maxVol;
             }
             else
             {
-                aggregateVolume = primary.Volume;
+                aggregateVolume = AudioEngine.SanitizeScalar(primary.Volume);
                 hasMixedVolume = false;
             }
 
@@ -137,7 +138,7 @@ internal static class SessionGroupingHelper
             grouped.Add(primary with
             {
                 GroupKey = groupKey,
-                Volume = Math.Clamp(aggregateVolume, 0f, 1f),
+                Volume = AudioEngine.SanitizeScalar(aggregateVolume),
                 State = anyActive ? AudioSessionVisualState.Active : primary.State,
                 IsMuted = isMuted,
                 HasMixedVolume = hasMixedVolume,

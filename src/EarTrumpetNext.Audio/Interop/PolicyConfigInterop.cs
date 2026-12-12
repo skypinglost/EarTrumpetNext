@@ -83,11 +83,23 @@ internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
     private const int SlotGetPersistedDefaultAudioEndpoint = 26;
     private const int SlotClearAllPersistedApplicationDefaultEndpoints = 27;
 
+    private readonly object _syncLock = new();
     private IntPtr _factoryPtr;
     private bool _roInitialized;
+    private int _roInitThreadId;
     private bool _disposed;
 
-    public bool IsSupported => _factoryPtr != IntPtr.Zero;
+    public bool IsSupported
+    {
+        get
+        {
+            lock (_syncLock)
+            {
+                return !_disposed && _factoryPtr != IntPtr.Zero;
+            }
+        }
+    }
+
     public int InitHResult { get; private set; }
 
     public AudioPolicyConfigBridge()
@@ -104,6 +116,7 @@ internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
             if (roHr == 0 || roHr == SFalse)
             {
                 _roInitialized = true;
+                _roInitThreadId = Environment.CurrentManagedThreadId;
             }
             else if (roHr != RpcEChangedMode)
             {
@@ -150,115 +163,144 @@ internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
             {
                 WindowsDeleteString(classNameHString);
             }
+
+            if (_factoryPtr == IntPtr.Zero)
+            {
+                UninitializeRoIfOnInitThread();
+            }
         }
     }
 
     public int SetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, string? mmDeviceId)
     {
-        if (_disposed || _factoryPtr == IntPtr.Zero)
-        {
-            return InitHResult != 0 ? InitHResult : ENotImpl;
-        }
-
         IntPtr hstrDeviceId = IntPtr.Zero;
-        try
+        lock (_syncLock)
         {
-            if (!string.IsNullOrWhiteSpace(mmDeviceId))
+            if (_disposed || _factoryPtr == IntPtr.Zero)
             {
-                string winrtDeviceId = $"{DeviceIdPrefix}{mmDeviceId}#{DevInterfaceRenderGuid}";
-                int createHr = WindowsCreateString(winrtDeviceId, (uint)winrtDeviceId.Length, out hstrDeviceId);
-                if (createHr != 0)
-                {
-                    return createHr;
-                }
+                return InitHResult != 0 ? InitHResult : ENotImpl;
             }
 
-            void** vtable = *(void***)_factoryPtr;
-            var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, EDataFlow, ERole, IntPtr, int>)vtable[SlotSetPersistedDefaultAudioEndpoint];
-            return fn(_factoryPtr, processId, flow, role, hstrDeviceId);
-        }
-        catch (Exception ex)
-        {
-            return ex.HResult != 0 ? ex.HResult : EFail;
-        }
-        finally
-        {
-            if (hstrDeviceId != IntPtr.Zero)
+            try
             {
-                WindowsDeleteString(hstrDeviceId);
+                if (!string.IsNullOrWhiteSpace(mmDeviceId))
+                {
+                    string winrtDeviceId = $"{DeviceIdPrefix}{mmDeviceId}#{DevInterfaceRenderGuid}";
+                    int createHr = WindowsCreateString(winrtDeviceId, (uint)winrtDeviceId.Length, out hstrDeviceId);
+                    if (createHr != 0)
+                    {
+                        return createHr;
+                    }
+                }
+
+                void** vtable = *(void***)_factoryPtr;
+                if (vtable == null || vtable[SlotSetPersistedDefaultAudioEndpoint] == null)
+                {
+                    return ENotImpl;
+                }
+
+                var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, EDataFlow, ERole, IntPtr, int>)vtable[SlotSetPersistedDefaultAudioEndpoint];
+                return fn(_factoryPtr, processId, flow, role, hstrDeviceId);
+            }
+            catch (Exception ex)
+            {
+                return ex.HResult != 0 ? ex.HResult : EFail;
+            }
+            finally
+            {
+                if (hstrDeviceId != IntPtr.Zero)
+                {
+                    WindowsDeleteString(hstrDeviceId);
+                }
             }
         }
     }
 
     public PersistedRouteQueryResult GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role)
     {
-        if (_disposed || _factoryPtr == IntPtr.Zero)
-        {
-            return new PersistedRouteQueryResult(PersistedRouteState.Unknown, null, InitHResult != 0 ? InitHResult : ENotImpl);
-        }
-
         IntPtr hstrResult = IntPtr.Zero;
-        try
+        lock (_syncLock)
         {
-            void** vtable = *(void***)_factoryPtr;
-            var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, EDataFlow, ERole, out IntPtr, int>)vtable[SlotGetPersistedDefaultAudioEndpoint];
-            int hr = fn(_factoryPtr, processId, flow, role, out hstrResult);
-            if (hr == ErrorNotFoundHr)
+            if (_disposed || _factoryPtr == IntPtr.Zero)
             {
-                return new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, hr);
+                return new PersistedRouteQueryResult(PersistedRouteState.Unknown, null, InitHResult != 0 ? InitHResult : ENotImpl);
             }
 
-            if (hr != 0)
+            try
             {
-                return new PersistedRouteQueryResult(PersistedRouteState.Unknown, null, hr);
-            }
+                void** vtable = *(void***)_factoryPtr;
+                if (vtable == null || vtable[SlotGetPersistedDefaultAudioEndpoint] == null)
+                {
+                    return new PersistedRouteQueryResult(PersistedRouteState.Unknown, null, ENotImpl);
+                }
 
-            if (hstrResult == IntPtr.Zero)
-            {
-                return new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, 0);
-            }
+                var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, EDataFlow, ERole, out IntPtr, int>)vtable[SlotGetPersistedDefaultAudioEndpoint];
+                int hr = fn(_factoryPtr, processId, flow, role, out hstrResult);
+                if (hr == ErrorNotFoundHr)
+                {
+                    return new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, hr);
+                }
 
-            IntPtr rawBuffer = WindowsGetStringRawBuffer(hstrResult, out uint length);
-            if (rawBuffer == IntPtr.Zero || length == 0)
-            {
-                return new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, 0);
-            }
+                if (hr != 0)
+                {
+                    return new PersistedRouteQueryResult(PersistedRouteState.Unknown, null, hr);
+                }
 
-            string raw = Marshal.PtrToStringUni(rawBuffer, (int)length);
-            string? extracted = ExtractMmDeviceId(raw);
-            return string.IsNullOrWhiteSpace(extracted)
-                ? new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, 0)
-                : new PersistedRouteQueryResult(PersistedRouteState.CustomDevice, extracted, 0);
-        }
-        catch (Exception ex)
-        {
-            return new PersistedRouteQueryResult(PersistedRouteState.Unknown, null, ex.HResult != 0 ? ex.HResult : EFail);
-        }
-        finally
-        {
-            if (hstrResult != IntPtr.Zero)
+                if (hstrResult == IntPtr.Zero)
+                {
+                    return new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, 0);
+                }
+
+                IntPtr rawBuffer = WindowsGetStringRawBuffer(hstrResult, out uint length);
+                if (rawBuffer == IntPtr.Zero || length == 0)
+                {
+                    return new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, 0);
+                }
+
+                string raw = Marshal.PtrToStringUni(rawBuffer, (int)length);
+                string? extracted = ExtractMmDeviceId(raw);
+                return string.IsNullOrWhiteSpace(extracted)
+                    ? new PersistedRouteQueryResult(PersistedRouteState.SystemDefault, null, 0)
+                    : new PersistedRouteQueryResult(PersistedRouteState.CustomDevice, extracted, 0);
+            }
+            catch (Exception ex)
             {
-                WindowsDeleteString(hstrResult);
+                return new PersistedRouteQueryResult(PersistedRouteState.Unknown, null, ex.HResult != 0 ? ex.HResult : EFail);
+            }
+            finally
+            {
+                if (hstrResult != IntPtr.Zero)
+                {
+                    WindowsDeleteString(hstrResult);
+                }
             }
         }
     }
 
     public int ClearAllPersistedEndpoints()
     {
-        if (_disposed || _factoryPtr == IntPtr.Zero)
+        lock (_syncLock)
         {
-            return InitHResult != 0 ? InitHResult : ENotImpl;
-        }
+            if (_disposed || _factoryPtr == IntPtr.Zero)
+            {
+                return InitHResult != 0 ? InitHResult : ENotImpl;
+            }
 
-        try
-        {
-            void** vtable = *(void***)_factoryPtr;
-            var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtable[SlotClearAllPersistedApplicationDefaultEndpoints];
-            return fn(_factoryPtr);
-        }
-        catch (Exception ex)
-        {
-            return ex.HResult != 0 ? ex.HResult : EFail;
+            try
+            {
+                void** vtable = *(void***)_factoryPtr;
+                if (vtable == null || vtable[SlotClearAllPersistedApplicationDefaultEndpoints] == null)
+                {
+                    return ENotImpl;
+                }
+
+                var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtable[SlotClearAllPersistedApplicationDefaultEndpoints];
+                return fn(_factoryPtr);
+            }
+            catch (Exception ex)
+            {
+                return ex.HResult != 0 ? ex.HResult : EFail;
+            }
         }
     }
 
@@ -281,23 +323,19 @@ internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
         return end > start ? winrtDeviceId[start..end] : winrtDeviceId[start..];
     }
 
-    public void Dispose()
+    private void UninitializeRoIfOnInitThread()
     {
-        if (_disposed)
+        if (!_roInitialized)
         {
             return;
         }
 
-        _disposed = true;
-        if (_factoryPtr != IntPtr.Zero)
-        {
-            Marshal.Release(_factoryPtr);
-            _factoryPtr = IntPtr.Zero;
-        }
+        _roInitialized = false;
+        int initThreadId = _roInitThreadId;
+        _roInitThreadId = 0;
 
-        if (_roInitialized)
+        if (Environment.CurrentManagedThreadId == initThreadId)
         {
-            _roInitialized = false;
             try
             {
                 RoUninitialize();
@@ -306,6 +344,26 @@ internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
             {
                 // Ignore
             }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_syncLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            if (_factoryPtr != IntPtr.Zero)
+            {
+                Marshal.Release(_factoryPtr);
+                _factoryPtr = IntPtr.Zero;
+            }
+
+            UninitializeRoIfOnInitThread();
         }
     }
 

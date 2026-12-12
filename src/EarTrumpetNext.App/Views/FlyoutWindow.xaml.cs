@@ -1,7 +1,9 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using EarTrumpetNext.App.Services;
 using EarTrumpetNext.App.ViewModels;
@@ -16,6 +18,8 @@ public partial class FlyoutWindow : Window
     private DateTime _lastDeactivatedUtc = DateTime.MinValue;
     private int _openContextMenuCount;
     private bool _allowClose;
+    private bool _isPreWarming;
+    private bool _isPositioning;
     private IntPtr _anchorMonitor;
 
     public FlyoutWindow(FlyoutViewModel viewModel, ThemeService themeService)
@@ -32,7 +36,7 @@ public partial class FlyoutWindow : Window
         {
             if (IsVisible)
             {
-                FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
+                PositionNearTrayGuarded();
             }
         };
         Deactivated += OnWindowDeactivated;
@@ -74,7 +78,7 @@ public partial class FlyoutWindow : Window
         {
             if (IsVisible)
             {
-                FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
+                PositionNearTrayGuarded();
             }
         });
     }
@@ -90,12 +94,23 @@ public partial class FlyoutWindow : Window
     /// </summary>
     public void PreWarm()
     {
-        Opacity = 0;
-        Left = -10000;
-        Top = -10000;
-        Show();
-        Hide();
-        Opacity = 1;
+        bool previousShowActivated = ShowActivated;
+        _isPreWarming = true;
+        try
+        {
+            ShowActivated = false;
+            Opacity = 0;
+            Left = -10000;
+            Top = -10000;
+            Show();
+            Hide();
+        }
+        finally
+        {
+            Opacity = 1;
+            ShowActivated = previousShowActivated;
+            _isPreWarming = false;
+        }
     }
 
     public void ToggleFlyout()
@@ -120,8 +135,13 @@ public partial class FlyoutWindow : Window
         _anchorMonitor = FlyoutPositioner.CaptureAnchorMonitor();
         _viewModel.OnFlyoutOpened();
         UpdateLayout();
-        FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
+        PositionNearTrayGuarded();
         Show();
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            SetForegroundWindow(hwnd);
+        }
         Activate();
         Focus();
         // Reposition once layout pass finishes so dynamic height aligns cleanly with taskbar
@@ -129,9 +149,27 @@ public partial class FlyoutWindow : Window
         {
             if (IsVisible)
             {
-                FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
+                PositionNearTrayGuarded();
             }
         });
+    }
+
+    private void PositionNearTrayGuarded()
+    {
+        if (_isPositioning)
+        {
+            return;
+        }
+
+        _isPositioning = true;
+        try
+        {
+            FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
+        }
+        finally
+        {
+            _isPositioning = false;
+        }
     }
 
     public void HideFlyout()
@@ -147,7 +185,7 @@ public partial class FlyoutWindow : Window
 
     private void OnWindowDeactivated(object? sender, EventArgs e)
     {
-        if (_openContextMenuCount > 0)
+        if (_isPreWarming || _openContextMenuCount > 0)
         {
             return;
         }
@@ -228,4 +266,8 @@ public partial class FlyoutWindow : Window
         menu.Closed += OnContextMenuClosed;
         menu.IsOpen = true;
     }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
 }

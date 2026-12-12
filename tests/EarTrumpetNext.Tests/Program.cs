@@ -61,6 +61,14 @@ internal static class Program
         Run("M2: Failed callback unregister avoids duplicate subscription and retains credential for retry", TestM2FailedUnregisterAvoidsDuplicatesAndRetries);
         Run("M3: Transient GetProcessId + GetMute failure reports IsMuteAvailable=false instead of stale true", TestM3TransientPidAndMuteFailureDoesNotReportAvailable);
         Run("M4: Single session GetProcessId failure does not block pruning of other disappeared sessions", TestM4SinglePidFailureDoesNotBlockUnrelatedPruning);
+        Run("R14: StateChanged subscriber exception does not kill worker, poison writes, or dispatch after dispose", TestR14StateChangedExceptionIsolationAndDisposeGuard);
+        Run("R15: IAudioSessionEvents with IntPtr.Zero EventContext does not throw NRE and triggers refresh", TestR15SessionEventsNullContextTriggersRefresh);
+        Run("R16: SanitizeScalar and AudioEngine reject NaN/Infinity and null collections safely", TestR16SanitizeScalarNonFiniteAndNullCollectionGuards);
+        Run("R17: SetDefaultDeviceAsync rejects null/empty/whitespace deviceId with EInvalidArg", TestR17SetDefaultDeviceRejectsBlankDeviceId);
+        Run("R18: ProcessInfoResolver skips zero-tick cache and isolates session DisplayName per session", TestR18ProcessInfoResolverCacheAndDisplayNameIsolation);
+        Run("R19: Device/Session mute failure rolls back UI IsMuted to snapshot and reports error", TestR19MuteFailureRollsBackUiAndReportsError);
+        Run("R20: FlyoutViewModel/AudioDeviceViewModel tolerate duplicate keys and guard post-Dispose callbacks", TestR20DuplicateKeysAndDisposeCallbackGuards);
+        Run("R21: SettingsService disk write failure rolls back Current and suppresses SettingsChanged", TestR21SettingsSaveFailureRollsBackAndSuppressesEvent);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -1847,6 +1855,369 @@ internal static class Program
         }
     }
 
+    private static void TestR14StateChangedExceptionIsolationAndDisposeGuard()
+    {
+        var sessionA = new FakeAudioSessionControl("inst-A", 999_801, "AppA", Guid.NewGuid(), volume: 0.5f);
+        var sm = new FakeAudioSessionManager2();
+        sm.SetSessions(sessionA);
+
+        var dev = new FakeMMDevice("dev-1", sessionManager: sm);
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        int goodCalls = 0;
+        engine.StateChanged += (_, _) => throw new InvalidOperationException("Simulated subscriber failure");
+        engine.StateChanged += (_, _) => Interlocked.Increment(ref goodCalls);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertTrue(Volatile.Read(ref goodCalls) >= 1, "Second subscriber must still receive initial state despite first throwing");
+
+            int callsBeforeWrite = Volatile.Read(ref goodCalls);
+            var writeRes = engine.SetDeviceVolumeAsync("dev-1", 0.42f).GetAwaiter().GetResult();
+            AssertTrue(writeRes.Succeeded, "Subscriber exception must not poison SetDeviceVolumeAsync return value");
+            AssertTrue(Math.Abs(dev.EndpointVolume.Volume - 0.42f) < 0.001f, "Device volume write should apply cleanly");
+            AssertTrue(Volatile.Read(ref goodCalls) > callsBeforeWrite, "Good subscriber should receive post-write snapshot");
+
+            // Worker thread must still be alive for subsequent commands
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(engine.CurrentState.IsConnected, "Engine must remain connected after subscriber exceptions");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        int callsAfterDispose = Volatile.Read(ref goodCalls);
+        var postDisposeRes = engine.SetDeviceVolumeAsync("dev-1", 0.9f).GetAwaiter().GetResult();
+        AssertTrue(!postDisposeRes.Succeeded, "Write after DisposeAsync must fail cleanly");
+        AssertEqual(callsAfterDispose, Volatile.Read(ref goodCalls), "Disposed engine must not dispatch StateChanged");
+    }
+
+    private static void TestR15SessionEventsNullContextTriggersRefresh()
+    {
+        var sessionA = new FakeAudioSessionControl("inst-A", 999_802, "AppA", Guid.NewGuid(), volume: 0.5f);
+        var sm = new FakeAudioSessionManager2();
+        sm.SetSessions(sessionA);
+
+        var dev = new FakeMMDevice("dev-1", sessionManager: sm);
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        var volumeUpdatedTcs = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.StateChanged += (_, snap) =>
+        {
+            var s = snap.Devices.FirstOrDefault()?.Sessions.FirstOrDefault(x => x.InstanceId == "inst-A");
+            if (s != null && Math.Abs(s.Volume - 0.25f) < 0.01f)
+            {
+                volumeUpdatedTcs.TrySetResult(snap);
+            }
+        };
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+
+            // Simulate external volume change with NULL (IntPtr.Zero) EventContext
+            sessionA.Volume = 0.25f;
+            int hr = sessionA.NotifySimpleVolumeChanged(0.25f, false, IntPtr.Zero);
+            AssertEqual(0, hr, "OnSimpleVolumeChanged(IntPtr.Zero) must return S_OK without NRE");
+
+            // Other IAudioSessionEvents callbacks with IntPtr.Zero EventContext must also succeed cleanly
+            AssertEqual(0, sessionA.NotifyDisplayNameChanged("AppA-New", IntPtr.Zero), "OnDisplayNameChanged(IntPtr.Zero) must return S_OK");
+            AssertEqual(0, sessionA.NotifyIconPathChanged(string.Empty, IntPtr.Zero), "OnIconPathChanged(IntPtr.Zero) must return S_OK");
+            AssertEqual(0, sessionA.NotifyChannelVolumeChanged(2, IntPtr.Zero, 0, IntPtr.Zero), "OnChannelVolumeChanged(IntPtr.Zero) must return S_OK");
+            var newGroup = Guid.NewGuid();
+            AssertEqual(0, sessionA.NotifyGroupingParamChanged(ref newGroup, IntPtr.Zero), "OnGroupingParamChanged(IntPtr.Zero) must return S_OK");
+
+            AssertTrue(volumeUpdatedTcs.Task.Wait(TimeSpan.FromSeconds(3)),
+                "OnSimpleVolumeChanged with IntPtr.Zero EventContext must schedule and publish refreshed volume");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestR16SanitizeScalarNonFiniteAndNullCollectionGuards()
+    {
+        const int eInvalidArg = unchecked((int)0x80070057);
+
+        // SanitizeScalar unit checks
+        AssertEqual(0f, AudioEngine.SanitizeScalar(float.NaN), "NaN should sanitize to 0");
+        AssertEqual(0f, AudioEngine.SanitizeScalar(float.PositiveInfinity), "+Infinity should sanitize to 0");
+        AssertEqual(0f, AudioEngine.SanitizeScalar(float.NegativeInfinity), "-Infinity should sanitize to 0");
+        AssertEqual(0f, AudioEngine.SanitizeScalar(-0.25f), "Negative scalar should clamp to 0");
+        AssertEqual(1f, AudioEngine.SanitizeScalar(1.75f), "Scalar > 1 should clamp to 1");
+        AssertEqual(0.42f, AudioEngine.SanitizeScalar(0.42f), "Finite in-range scalar should remain unchanged");
+
+        var sessionA = new FakeAudioSessionControl("inst-A", 999_803, "AppA", Guid.NewGuid(), volume: 0.5f);
+        var sm = new FakeAudioSessionManager2();
+        sm.SetSessions(sessionA);
+
+        var dev = new FakeMMDevice("dev-1", sessionManager: sm);
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+
+            // Non-finite volume rejected with EInvalidArg
+            foreach (float bad in new[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity })
+            {
+                var devRes = engine.SetDeviceVolumeAsync("dev-1", bad).GetAwaiter().GetResult();
+                AssertTrue(!devRes.Succeeded && devRes.HResult == eInvalidArg, $"SetDeviceVolumeAsync({bad}) must fail with EInvalidArg");
+
+                var sessRes = engine.SetSessionVolumeAsync("dev-1", new[] { "inst-A" }, bad).GetAwaiter().GetResult();
+                AssertTrue(!sessRes.Succeeded && sessRes.HResult == eInvalidArg, $"SetSessionVolumeAsync({bad}) must fail with EInvalidArg");
+            }
+
+            // Null collections fail safely with EInvalidArg (no NRE)
+            var nullVol = engine.SetSessionVolumeAsync("dev-1", null!, 0.5f).GetAwaiter().GetResult();
+            AssertTrue(!nullVol.Succeeded && nullVol.HResult == eInvalidArg, "SetSessionVolumeAsync(null) must fail with EInvalidArg");
+
+            var nullMute = engine.SetSessionMuteAsync("dev-1", null!, true).GetAwaiter().GetResult();
+            AssertTrue(!nullMute.Succeeded && nullMute.HResult == eInvalidArg, "SetSessionMuteAsync(null) must fail with EInvalidArg");
+
+            var nullRoute = engine.RouteProcessesToDeviceAsync(null!, "dev-1").GetAwaiter().GetResult();
+            AssertTrue(!nullRoute.Succeeded && nullRoute.HResult == eInvalidArg, "RouteProcessesToDeviceAsync(null) must fail with EInvalidArg");
+
+            // Driver returning NaN / Infinity must fall back to 0f in published snapshot
+            dev.EndpointVolume.Volume = float.NaN;
+            sessionA.Volume = float.PositiveInfinity;
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            var snapDev = engine.CurrentState.Devices.Single();
+            AssertEqual(0f, snapDev.Volume, "Driver NaN device volume must sanitize to 0f in snapshot");
+            AssertEqual(0f, snapDev.Sessions.Single().Volume, "Driver +Infinity session volume must sanitize to 0f in snapshot");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestR17SetDefaultDeviceRejectsBlankDeviceId()
+    {
+        const int eInvalidArg = unchecked((int)0x80070057);
+        var engine = new AudioEngine();
+        try
+        {
+            foreach (string? badId in new string?[] { null, "", "   " })
+            {
+                var res = engine.SetDefaultDeviceAsync(badId!).GetAwaiter().GetResult();
+                AssertTrue(!res.Succeeded && res.HResult == eInvalidArg, $"SetDefaultDeviceAsync('{badId ?? "<null>"}') must fail with EInvalidArg");
+            }
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestR18ProcessInfoResolverCacheAndDisplayNameIsolation()
+    {
+        // 1. CreationTimeUtcTicks == 0 must NOT be cached or false-hit across calls
+        long mockCreationTime = 0L;
+        var zeroTickResolver = new ProcessInfoResolver(_ => Volatile.Read(ref mockCreationTime));
+
+        var firstZero = zeroTickResolver.Resolve(999_811, "EphemeralSessionA", isSystemSounds: false);
+        AssertEqual("EphemeralSessionA", firstZero.DisplayName, "Session-specific name should be used for current call");
+        AssertEqual(0L, firstZero.CreationTimeUtcTicks, "Zero creation time should be preserved in result");
+
+        var secondZero = zeroTickResolver.Resolve(999_811, null, isSystemSounds: false);
+        AssertTrue(!string.Equals(secondZero.DisplayName, "EphemeralSessionA", StringComparison.Ordinal),
+            "Zero-tick entry must not pollute cache or leak previous session DisplayName");
+
+        // 2. Cached process entry (CreationTimeUtcTicks != 0) must not be polluted by a session-level DisplayName
+        var cachedResolver = new ProcessInfoResolver(_ => 123_456_789L);
+
+        var sessionWithCustomName = cachedResolver.Resolve(999_812, "Browser Tab Audio", isSystemSounds: false);
+        AssertEqual("Browser Tab Audio", sessionWithCustomName.DisplayName, "First session should receive its custom session DisplayName");
+
+        var siblingSessionNoName = cachedResolver.Resolve(999_812, null, isSystemSounds: false);
+        AssertTrue(!string.Equals(siblingSessionNoName.DisplayName, "Browser Tab Audio", StringComparison.Ordinal),
+            "Sibling session without DisplayName must not inherit another session's DisplayName from process cache");
+        AssertEqual("PID 999812", siblingSessionNoName.DisplayName, "Sibling session should fall back to process-level default DisplayName");
+
+        var thirdSessionOtherName = cachedResolver.Resolve(999_812, "Second Tab Audio", isSystemSounds: false);
+        AssertEqual("Second Tab Audio", thirdSessionOtherName.DisplayName, "Third session should receive its own session DisplayName");
+    }
+
+    private static void TestR19MuteFailureRollsBackUiAndReportsError()
+    {
+        var engine = new FakeAudioEngine(MakeState(isRoutingSupported: true,
+            MakeSession("inst-1", 999_821, "Player", @"C:\player.exe", Guid.Empty, isMuted: false)))
+        {
+            NextCommandResult = AudioCommandResult.Fail(unchecked((int)0x80070005), "静音命令被拒绝")
+        };
+
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            var devVm = vm.AllDevices[0];
+            var sessVm = devVm.Sessions[0];
+
+            // 1. AudioCommandResult.Fail -> UI IsMuted must roll back to false and report error
+            devVm.IsMuted = true;
+            AssertTrue(!devVm.IsMuted, "Device IsMuted must roll back to snapshot value (false) when SetDeviceMuteAsync fails");
+            AssertTrue(vm.HasStatusMessage && vm.StatusMessage!.Contains("静音命令被拒绝"),
+                "Device mute failure must surface error message");
+
+            sessVm.IsMuted = true;
+            AssertTrue(!sessVm.IsMuted, "Session IsMuted must roll back to snapshot value (false) when SetSessionMuteAsync fails");
+            AssertTrue(vm.HasStatusMessage && vm.StatusMessage!.Contains("静音命令被拒绝"),
+                "Session mute failure must surface error message");
+
+            // 2. Thrown exception -> UI IsMuted must also roll back and report error
+            engine.OnSetDeviceMute = _ => Task.FromException<AudioCommandResult>(new InvalidOperationException("设备静音异常"));
+            engine.OnSetSessionMute = _ => Task.FromException<AudioCommandResult>(new InvalidOperationException("会话静音异常"));
+
+            devVm.IsMuted = true;
+            AssertTrue(!devVm.IsMuted, "Device IsMuted must roll back when SetDeviceMuteAsync throws");
+            AssertTrue(vm.HasStatusMessage && vm.StatusMessage!.Contains("设备静音异常"),
+                "Device mute exception must surface error message");
+
+            sessVm.IsMuted = true;
+            AssertTrue(!sessVm.IsMuted, "Session IsMuted must roll back when SetSessionMuteAsync throws");
+            AssertTrue(vm.HasStatusMessage && vm.StatusMessage!.Contains("会话静音异常"),
+                "Session mute exception must surface error message");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestR20DuplicateKeysAndDisposeCallbackGuards()
+    {
+        // Duplicate GroupKey in sessions + duplicate DeviceId in snapshot
+        var dupSess1 = MakeSession("inst-1", 101, "AppA-1", @"C:\a.exe", Guid.Empty) with { GroupKey = "dup-group" };
+        var dupSess2 = MakeSession("inst-2", 102, "AppA-2", @"C:\a.exe", Guid.Empty) with { GroupKey = "dup-group" };
+        var otherSess = MakeSession("inst-3", 103, "AppB", @"C:\b.exe", Guid.Empty) with { GroupKey = "other-group" };
+
+        var dev1a = new AudioDeviceSnapshot(
+            "dev-1", "Speakers A", "Speakers", "Test", null, 0.5f, false, true, true, true,
+            new[] { dupSess1, dupSess2, otherSess }, true);
+        var dev1b = dev1a with { FriendlyName = "Speakers A Updated", Volume = 0.8f };
+        var dev2 = new AudioDeviceSnapshot(
+            "dev-2", "Headphones", "Headphones", "Test", null, 0.4f, false, false, false, true,
+            Array.Empty<AudioSessionSnapshot>(), true);
+
+        var dupState = new AudioStateSnapshot(
+            Version: 1,
+            Timestamp: DateTimeOffset.UtcNow,
+            IsConnected: true,
+            ErrorMessage: null,
+            DefaultMultimediaDeviceId: "dev-1",
+            DefaultCommunicationsDeviceId: "dev-1",
+            Devices: new[] { dev1a, dev1b, dev2 },
+            IsPerAppRoutingSupported: true,
+            PerAppRoutingInitHResult: 0);
+
+        var engine = new FakeAudioEngine(dupState);
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+
+            // Initial construction with duplicate DeviceId and duplicate GroupKey must not throw
+            AssertEqual(2, vm.AllDevices.Count, "Duplicate DeviceId should collapse to 2 unique devices");
+            AssertEqual("Speakers A Updated", vm.AllDevices[0].FriendlyName, "Duplicate DeviceId should update existing VM cleanly");
+            AssertEqual(2, vm.AllDevices[0].Sessions.Count, "Duplicate GroupKey should collapse to 2 unique session rows");
+
+            // Re-applying duplicate snapshot must also succeed without ArgumentException or ArgumentOutOfRangeException
+            vm.ApplySnapshot(dupState with { Version = 2 });
+            AssertEqual(2, vm.AllDevices.Count, "Re-applying duplicate DeviceId snapshot must keep 2 unique devices");
+            AssertEqual(2, vm.AllDevices[0].Sessions.Count, "Re-applying duplicate GroupKey sessions must keep 2 unique rows");
+
+            // Dispose FlyoutViewModel and verify callbacks short-circuit safely
+            vm.Dispose();
+            vm.ReportTransientError("post-dispose-error");
+            AssertTrue(!vm.HasStatusMessage, "ReportTransientError must short-circuit after Dispose");
+
+            vm.ApplySnapshot(dupState with { Version = 3, ErrorMessage = "post-dispose-engine-error", Devices = Array.Empty<AudioDeviceSnapshot>() });
+            AssertEqual(2, vm.AllDevices.Count, "ApplySnapshot must short-circuit after Dispose");
+            AssertTrue(!vm.HasStatusMessage, "Post-dispose ApplySnapshot must not mutate StatusMessage");
+
+            engine.RaiseStateChanged(dupState with { Version = 4, ErrorMessage = "post-dispose-event" });
+            settings.Current.ShowPeakMeters = false;
+            settings.Save();
+            AssertEqual(2, vm.AllDevices.Count, "Post-dispose engine/settings events must not mutate disposed FlyoutViewModel");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestR21SettingsSaveFailureRollsBackAndSuppressesEvent()
+    {
+        var settings = CreateTempSettings(out var tempDir, out var settingsPath);
+        try
+        {
+            // Persist initial valid state
+            settings.Current.ShowPeakMeters = true;
+            settings.Current.ShowInactiveSessions = true;
+            settings.Current.HiddenDeviceIds.Add("dev-keep");
+            AssertTrue(settings.Save(), "Initial save should succeed");
+
+            int settingsChangedCount = 0;
+            settings.SettingsChanged += (_, _) => settingsChangedCount++;
+
+            // Hold an exclusive lock on settings.json so atomic File.Replace / File.Move fails deterministically
+            using (new FileStream(settingsPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                settings.Current.ShowPeakMeters = false;
+                settings.Current.ShowInactiveSessions = false;
+                settings.Current.HiddenDeviceIds.Add("dev-unpersisted");
+
+                bool saved = settings.Save();
+                AssertTrue(!saved, "Save must return false when settings.json cannot be replaced on disk");
+            }
+
+            AssertEqual(0, settingsChangedCount, "SettingsChanged must NOT fire when disk write fails");
+            AssertTrue(settings.Current.ShowPeakMeters, "ShowPeakMeters must roll back to last persisted value (true)");
+            AssertTrue(settings.Current.ShowInactiveSessions, "ShowInactiveSessions must roll back to last persisted value (true)");
+            AssertTrue(settings.IsDeviceHidden("dev-keep"), "Previously persisted hidden device must remain after rollback");
+            AssertTrue(!settings.IsDeviceHidden("dev-unpersisted"), "Unpersisted hidden device must be rolled back");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);
 
     private static SettingsService CreateTempSettings(out string tempDir, out string settingsPath)
@@ -1935,14 +2306,23 @@ internal static class Program
         public AudioCommandResult NextCommandResult { get; set; } = AudioCommandResult.Ok();
         public Func<float, Task<AudioCommandResult>>? OnSetSessionVolume { get; set; }
         public Func<IReadOnlyList<string>, float, Task<AudioCommandResult>>? OnSetSessionVolumeDetailed { get; set; }
+        public Func<bool, Task<AudioCommandResult>>? OnSetDeviceMute { get; set; }
+        public Func<bool, Task<AudioCommandResult>>? OnSetSessionMute { get; set; }
 
-        public event EventHandler<AudioStateSnapshot>? StateChanged { add { } remove { } }
+        public event EventHandler<AudioStateSnapshot>? StateChanged;
         public event EventHandler<AudioPeakSnapshot>? PeaksUpdated { add { } remove { } }
+
+        public void RaiseStateChanged(AudioStateSnapshot snapshot)
+        {
+            CurrentState = snapshot;
+            StateChanged?.Invoke(this, snapshot);
+        }
 
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task RefreshAsync() => Task.CompletedTask;
         public Task<AudioCommandResult> SetDeviceVolumeAsync(string deviceId, float volume) => Task.FromResult(NextCommandResult);
-        public Task<AudioCommandResult> SetDeviceMuteAsync(string deviceId, bool isMuted) => Task.FromResult(NextCommandResult);
+        public Task<AudioCommandResult> SetDeviceMuteAsync(string deviceId, bool isMuted)
+            => OnSetDeviceMute != null ? OnSetDeviceMute(isMuted) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> SetDefaultDeviceAsync(string deviceId, bool includeCommunications = true) => Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> SetSessionVolumeAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, float volume)
             => OnSetSessionVolumeDetailed != null
@@ -1950,7 +2330,8 @@ internal static class Program
                 : OnSetSessionVolume != null
                     ? OnSetSessionVolume(volume)
                     : Task.FromResult(NextCommandResult);
-        public Task<AudioCommandResult> SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted) => Task.FromResult(NextCommandResult);
+        public Task<AudioCommandResult> SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted)
+            => OnSetSessionMute != null ? OnSetSessionMute(isMuted) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> RouteProcessesToDeviceAsync(IReadOnlyList<int> processIds, string? targetDeviceId, bool includeCommunications = true, IReadOnlyList<string>? expectedInstanceIds = null) => Task.FromResult(NextCommandResult);
         public void SetPeakMeteringEnabled(bool enabled) { }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -2348,6 +2729,31 @@ internal static class Program
         public void NotifyStateChanged(AudioSessionState newState)
         {
             Volatile.Read(ref _registeredEvents)?.OnStateChanged(newState);
+        }
+
+        public int NotifySimpleVolumeChanged(float newVolume, bool newMute, IntPtr eventContext)
+        {
+            return Volatile.Read(ref _registeredEvents)?.OnSimpleVolumeChanged(newVolume, newMute, eventContext) ?? -1;
+        }
+
+        public int NotifyDisplayNameChanged(string newDisplayName, IntPtr eventContext)
+        {
+            return Volatile.Read(ref _registeredEvents)?.OnDisplayNameChanged(newDisplayName, eventContext) ?? -1;
+        }
+
+        public int NotifyIconPathChanged(string newIconPath, IntPtr eventContext)
+        {
+            return Volatile.Read(ref _registeredEvents)?.OnIconPathChanged(newIconPath, eventContext) ?? -1;
+        }
+
+        public int NotifyChannelVolumeChanged(uint channelCount, IntPtr newChannelVolumeArray, uint changedChannel, IntPtr eventContext)
+        {
+            return Volatile.Read(ref _registeredEvents)?.OnChannelVolumeChanged(channelCount, newChannelVolumeArray, changedChannel, eventContext) ?? -1;
+        }
+
+        public int NotifyGroupingParamChanged(ref Guid newGroupingParam, IntPtr eventContext)
+        {
+            return Volatile.Read(ref _registeredEvents)?.OnGroupingParamChanged(ref newGroupingParam, eventContext) ?? -1;
         }
 
         public int GetState(out AudioSessionState pRetVal)

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using EarTrumpetNext.Audio.Interop;
@@ -172,7 +173,12 @@ public sealed class AudioEngine : IAudioEngine
 
     public Task<AudioCommandResult> SetDeviceVolumeAsync(string deviceId, float volume)
     {
-        float clamped = Math.Clamp(volume, 0f, 1f);
+        if (!float.IsFinite(volume))
+        {
+            return Task.FromResult(AudioCommandResult.Fail(EInvalidArg, "音量值无效"));
+        }
+
+        float clamped = SanitizeScalar(volume);
         return EnqueueAsync(() =>
         {
             if (!_trackedDevices.TryGetValue(deviceId, out var tracked) || tracked.EndpointVolume == null)
@@ -247,6 +253,11 @@ public sealed class AudioEngine : IAudioEngine
 
     public Task<AudioCommandResult> SetDefaultDeviceAsync(string deviceId, bool includeCommunications = true)
     {
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            return Task.FromResult(AudioCommandResult.Fail(EInvalidArg, "未指定有效的目标设备"));
+        }
+
         return EnqueueAsync(() =>
         {
             if (_policyConfig == null)
@@ -265,6 +276,7 @@ public sealed class AudioEngine : IAudioEngine
 
             int succeeded = 0;
             int lastErrorHr = 0;
+            bool fatal = false;
             foreach (var role in roles)
             {
                 int hr = _policyConfig.SetDefaultEndpoint(deviceId, role);
@@ -275,7 +287,18 @@ public sealed class AudioEngine : IAudioEngine
                 else
                 {
                     lastErrorHr = hr;
+                    if (IsFatalAudioError(hr))
+                    {
+                        fatal = true;
+                        break;
+                    }
                 }
+            }
+
+            if (fatal)
+            {
+                TriggerRecovery($"切换默认设备失败 (0x{lastErrorHr:X8})");
+                return AudioCommandResult.Fail(lastErrorHr, $"切换默认设备失败 (0x{lastErrorHr:X8})");
             }
 
             ScheduleDebouncedRefresh(30);
@@ -296,12 +319,17 @@ public sealed class AudioEngine : IAudioEngine
 
     public Task<AudioCommandResult> SetSessionVolumeAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, float volume)
     {
-        if (sessionInstanceIds.Count == 0)
+        if (sessionInstanceIds == null || sessionInstanceIds.Count == 0)
         {
             return Task.FromResult(AudioCommandResult.Fail(EInvalidArg, "未指定音频会话"));
         }
 
-        float clamped = Math.Clamp(volume, 0f, 1f);
+        if (!float.IsFinite(volume))
+        {
+            return Task.FromResult(AudioCommandResult.Fail(EInvalidArg, "音量值无效"));
+        }
+
+        float clamped = SanitizeScalar(volume);
         var idSet = new HashSet<string>(sessionInstanceIds, StringComparer.Ordinal);
         return EnqueueAsync(() =>
         {
@@ -396,7 +424,7 @@ public sealed class AudioEngine : IAudioEngine
 
     public Task<AudioCommandResult> SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted)
     {
-        if (sessionInstanceIds.Count == 0)
+        if (sessionInstanceIds == null || sessionInstanceIds.Count == 0)
         {
             return Task.FromResult(AudioCommandResult.Fail(EInvalidArg, "未指定音频会话"));
         }
@@ -498,7 +526,7 @@ public sealed class AudioEngine : IAudioEngine
         bool includeCommunications = true,
         IReadOnlyList<string>? expectedInstanceIds = null)
     {
-        if (processIds.Count == 0)
+        if (processIds == null || processIds.Count == 0)
         {
             return Task.FromResult(AudioCommandResult.Fail(EInvalidArg, "未指定有效的目标进程"));
         }
@@ -961,7 +989,19 @@ public sealed class AudioEngine : IAudioEngine
             var policyType = Type.GetTypeFromCLSID(CoreAudioGuids.ClsidPolicyConfigClient);
             if (policyType != null)
             {
-                _policyConfig = Activator.CreateInstance(policyType) as IPolicyConfig;
+                object? raw = Activator.CreateInstance(policyType);
+                if (raw is IPolicyConfig policyConfig)
+                {
+                    _policyConfig = policyConfig;
+                }
+                else
+                {
+                    if (raw != null)
+                    {
+                        ReleaseComObjectRaw(raw);
+                    }
+                    _policyConfig = null;
+                }
             }
         }
         catch
@@ -1103,8 +1143,8 @@ public sealed class AudioEngine : IAudioEngine
                         if (!_trackedDevices.TryGetValue(deviceId, out var tracked))
                         {
                             long gen = Interlocked.Increment(ref _deviceGenerationCounter);
+                            ownsMmDevice = false; // TrackedDevice.Create takes ownership of mmDevice (and disposes it on failure)
                             tracked = TrackedDevice.Create(deviceId, gen, mmDevice, this);
-                            ownsMmDevice = false; // TrackedDevice now owns mmDevice
                             _trackedDevices[deviceId] = tracked;
                             if (!tracked.IsHealthy)
                             {
@@ -1443,7 +1483,7 @@ public sealed class AudioEngine : IAudioEngine
     {
         Interlocked.Exchange(ref _peakSampleQueued, 0);
 
-        if (!_peakMeteringEnabled || _trackedDevices.Count == 0)
+        if (_disposed || !_peakMeteringEnabled || _trackedDevices.Count == 0)
         {
             return;
         }
@@ -1459,7 +1499,7 @@ public sealed class AudioEngine : IAudioEngine
                 {
                     if (tracked.MeterInfo.GetPeakValue(out float dPeak) == 0)
                     {
-                        devicePeaks[deviceId] = Math.Clamp(dPeak, 0f, 1f);
+                        devicePeaks[deviceId] = SanitizeScalar(dPeak);
                     }
                 }
                 catch
@@ -1479,7 +1519,7 @@ public sealed class AudioEngine : IAudioEngine
                 {
                     if (session.MeterInfo.GetPeakValue(out float sPeak) == 0)
                     {
-                        sessionPeaks[instanceId] = Math.Clamp(sPeak, 0f, 1f);
+                        sessionPeaks[instanceId] = SanitizeScalar(sPeak);
                     }
                 }
                 catch
@@ -1489,7 +1529,12 @@ public sealed class AudioEngine : IAudioEngine
             }
         }
 
-        PeaksUpdated?.Invoke(this, new AudioPeakSnapshot(devicePeaks, sessionPeaks));
+        if (_disposed)
+        {
+            return;
+        }
+
+        RaiseEventSafe(PeaksUpdated, new AudioPeakSnapshot(devicePeaks, sessionPeaks), nameof(PeaksUpdated));
     }
 
     internal void ScheduleDebouncedRefresh(int delayMs = DebounceMs, bool preserveEarlier = false)
@@ -1670,8 +1715,43 @@ public sealed class AudioEngine : IAudioEngine
 
     private void PublishState(AudioStateSnapshot snapshot)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         Volatile.Write(ref _currentState, snapshot);
-        StateChanged?.Invoke(this, snapshot);
+        RaiseEventSafe(StateChanged, snapshot, nameof(StateChanged));
+    }
+
+    private void RaiseEventSafe<T>(EventHandler<T>? handler, T payload, string eventName)
+    {
+        if (handler == null || _disposed)
+        {
+            return;
+        }
+
+        foreach (Delegate subscriber in handler.GetInvocationList())
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                ((EventHandler<T>)subscriber).Invoke(this, payload);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[AudioEngine] {eventName} subscriber threw exception: {ex}");
+            }
+        }
+    }
+
+    internal static float SanitizeScalar(float value)
+    {
+        return float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
     }
 
     private Task<AudioCommandResult> EnqueueAsync(Func<AudioCommandResult> action)
@@ -1939,30 +2019,32 @@ public sealed class AudioEngine : IAudioEngine
         Action? onDisconnected = null,
         Action? onExpired = null) : IAudioSessionEvents
     {
-        public int OnDisplayNameChanged(string newDisplayName, ref Guid eventContext)
+        public int OnDisplayNameChanged(string newDisplayName, IntPtr eventContext)
         {
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
 
-        public int OnIconPathChanged(string newIconPath, ref Guid eventContext)
+        public int OnIconPathChanged(string newIconPath, IntPtr eventContext)
         {
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
 
-        public int OnSimpleVolumeChanged(float newVolume, bool newMute, ref Guid eventContext)
+        public int OnSimpleVolumeChanged(float newVolume, bool newMute, IntPtr eventContext)
         {
-            if (eventContext != CoreAudioGuids.EventContext)
+            bool isSelfContext = eventContext != IntPtr.Zero &&
+                Marshal.PtrToStructure<Guid>(eventContext) == CoreAudioGuids.EventContext;
+            if (!isSelfContext)
             {
                 engine.ScheduleDebouncedRefresh(30);
             }
             return 0;
         }
 
-        public int OnChannelVolumeChanged(uint channelCount, IntPtr newChannelVolumeArray, uint changedChannel, ref Guid eventContext) => 0;
+        public int OnChannelVolumeChanged(uint channelCount, IntPtr newChannelVolumeArray, uint changedChannel, IntPtr eventContext) => 0;
 
-        public int OnGroupingParamChanged(ref Guid newGroupingParam, ref Guid eventContext)
+        public int OnGroupingParamChanged(ref Guid newGroupingParam, IntPtr eventContext)
         {
             engine.ScheduleDebouncedRefresh();
             return 0;
@@ -2113,8 +2195,16 @@ public sealed class AudioEngine : IAudioEngine
         public static TrackedDevice Create(string deviceId, long generation, IMMDevice device, AudioEngine engine)
         {
             var tracked = new TrackedDevice(deviceId, generation, device, engine);
-            tracked.ActivateInterfaces();
-            return tracked;
+            try
+            {
+                tracked.ActivateInterfaces();
+                return tracked;
+            }
+            catch
+            {
+                tracked.Dispose();
+                throw;
+            }
         }
 
         private void ActivateInterfaces()
@@ -2591,7 +2681,7 @@ public sealed class AudioEngine : IAudioEngine
                 int muteHr = EndpointVolume.GetMute(out bool readMute);
                 if (volHr == 0)
                 {
-                    volume = Math.Clamp(readVol, 0f, 1f);
+                    volume = SanitizeScalar(readVol);
                     volumeAvailable = true;
                 }
 
@@ -3080,7 +3170,7 @@ public sealed class AudioEngine : IAudioEngine
                 int muteHr = trackedSession.SimpleVolume.GetMute(out bool readMute);
                 if (volHr == 0)
                 {
-                    volume = Math.Clamp(readVol, 0f, 1f);
+                    volume = SanitizeScalar(readVol);
                     volumeAvailable = true;
                 }
 

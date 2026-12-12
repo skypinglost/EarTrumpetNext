@@ -304,6 +304,7 @@
 
                                         <controls:VolumeSlider Grid.Column="1"
                                                                Margin="4,0,2,0"
+                                                               IsEnabled="{Binding IsVolumeAvailable}"
                                                                Value="{Binding VolumePercent, Mode=TwoWay}"
                                                                PeakLevel="{Binding PeakLevel}"
                                                                IsMuted="{Binding IsEffectivelyMuted}"
@@ -460,7 +461,8 @@
                                                                 </StackPanel>
                                                             </Grid>
 
-                                                            <controls:VolumeSlider Value="{Binding VolumePercent, Mode=TwoWay}"
+                                                            <controls:VolumeSlider IsEnabled="{Binding IsVolumeAvailable}"
+                                                                                   Value="{Binding VolumePercent, Mode=TwoWay}"
                                                                                    PeakLevel="{Binding PeakLevel}"
                                                                                    IsMuted="{Binding ShowMutedIndicator}"
                                                                                    ShowPeakMeter="{Binding DataContext.ShowPeakMeters, RelativeSource={RelativeSource AncestorType=Window}}"

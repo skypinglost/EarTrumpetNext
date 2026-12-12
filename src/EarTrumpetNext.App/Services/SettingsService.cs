@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 
@@ -26,6 +27,7 @@ public sealed class SettingsService
         WriteIndented = true
     };
 
+    private readonly object _syncLock = new();
     private readonly string _settingsPath;
     private readonly string _backupPath;
     private readonly bool _enableRegistrySync;
@@ -34,6 +36,7 @@ public sealed class SettingsService
     private bool _lastAppliedStartupState;
     private bool _hasKnownStartupState;
     private bool _mainFileValidOnDisk;
+    private AppSettings _lastPersistedSnapshot = new();
 
     public AppSettings Current { get; private set; } = new();
 
@@ -84,38 +87,43 @@ public sealed class SettingsService
 
     public void Load()
     {
-        AppSettings? primary = TryLoadFile(_settingsPath);
-        if (primary != null)
+        lock (_syncLock)
         {
-            Current = primary;
-            _mainFileValidOnDisk = true;
-        }
-        else
-        {
-            AppSettings? backup = TryLoadFile(_backupPath);
-            Current = backup ?? new AppSettings();
-            // R11: Main file is missing or corrupted; do NOT overwrite .bak with the corrupted main file on next Save
-            _mainFileValidOnDisk = false;
-        }
-
-        if (_enableRegistrySync)
-        {
-            if (TryReadStartupRegistry(out bool actualStartup))
+            AppSettings? primary = TryLoadFile(_settingsPath);
+            if (primary != null)
             {
-                Current.StartWithWindows = actualStartup;
-                _lastAppliedStartupState = actualStartup;
-                _hasKnownStartupState = true;
+                Current = primary;
+                _mainFileValidOnDisk = true;
+            }
+            else
+            {
+                AppSettings? backup = TryLoadFile(_backupPath);
+                Current = backup ?? new AppSettings();
+                // R11: Main file is missing or corrupted; do NOT overwrite .bak with the corrupted main file on next Save
+                _mainFileValidOnDisk = false;
+            }
+
+            if (_enableRegistrySync)
+            {
+                if (TryReadStartupRegistry(out bool actualStartup))
+                {
+                    Current.StartWithWindows = actualStartup;
+                    _lastAppliedStartupState = actualStartup;
+                    _hasKnownStartupState = true;
+                }
+                else
+                {
+                    _lastAppliedStartupState = Current.StartWithWindows;
+                    _hasKnownStartupState = false;
+                }
             }
             else
             {
                 _lastAppliedStartupState = Current.StartWithWindows;
-                _hasKnownStartupState = false;
+                _hasKnownStartupState = true;
             }
-        }
-        else
-        {
-            _lastAppliedStartupState = Current.StartWithWindows;
-            _hasKnownStartupState = true;
+
+            _lastPersistedSnapshot = CloneSettings(Current);
         }
     }
 
@@ -124,120 +132,166 @@ public sealed class SettingsService
     public bool Save(bool startupExplicitlyChanged)
     {
         bool registryOk = true;
-        if (_enableRegistrySync)
-        {
-            bool requestedStartup = Current.StartWithWindows;
-            bool needWrite = startupExplicitlyChanged
-                || (_hasKnownStartupState && requestedStartup != _lastAppliedStartupState);
+        bool diskOk = false;
 
-            if (needWrite)
+        lock (_syncLock)
+        {
+            var previousSnapshot = CloneSettings(_lastPersistedSnapshot);
+
+            if (_enableRegistrySync)
             {
-                bool writeOk = _writeStartupRegistry(requestedStartup);
-                if (TryReadStartupRegistry(out bool actual))
+                bool requestedStartup = Current.StartWithWindows;
+                bool needWrite = startupExplicitlyChanged
+                    || (_hasKnownStartupState && requestedStartup != _lastAppliedStartupState);
+
+                if (needWrite)
                 {
-                    Current.StartWithWindows = actual;
-                    _lastAppliedStartupState = actual;
-                    _hasKnownStartupState = true;
-                    registryOk = writeOk && actual == requestedStartup;
-                }
-                else
-                {
-                    // F11: Read-back failed — do NOT silently overwrite StartWithWindows with false and claim success
-                    if (!writeOk)
+                    bool writeOk = _writeStartupRegistry(requestedStartup);
+                    if (TryReadStartupRegistry(out bool actual))
                     {
-                        Current.StartWithWindows = _lastAppliedStartupState;
+                        Current.StartWithWindows = actual;
+                        _lastAppliedStartupState = actual;
+                        _hasKnownStartupState = true;
+                        registryOk = writeOk && actual == requestedStartup;
                     }
                     else
                     {
-                        _lastAppliedStartupState = requestedStartup;
+                        // F11: Read-back failed — do NOT silently overwrite StartWithWindows with false and claim success
+                        if (!writeOk)
+                        {
+                            Current.StartWithWindows = _lastAppliedStartupState;
+                        }
+                        else
+                        {
+                            _lastAppliedStartupState = requestedStartup;
+                        }
+                        _hasKnownStartupState = false;
+                        registryOk = false;
                     }
-                    _hasKnownStartupState = false;
-                    registryOk = false;
-                }
-            }
-            else
-            {
-                // N6: Startup was not explicitly changed — never blindly write to registry.
-                // Perform a read-only probe to refresh state if registry access recovered or changed externally.
-                if (TryReadStartupRegistry(out bool probed))
-                {
-                    Current.StartWithWindows = probed;
-                    _lastAppliedStartupState = probed;
-                    _hasKnownStartupState = true;
                 }
                 else
                 {
-                    _hasKnownStartupState = false;
+                    // N6: Startup was not explicitly changed — never blindly write to registry.
+                    // Perform a read-only probe to refresh state if registry access recovered or changed externally.
+                    if (TryReadStartupRegistry(out bool probed))
+                    {
+                        Current.StartWithWindows = probed;
+                        _lastAppliedStartupState = probed;
+                        _hasKnownStartupState = true;
+                    }
+                    else
+                    {
+                        _hasKnownStartupState = false;
+                    }
                 }
             }
-        }
-
-        bool diskOk = false;
-        try
-        {
-            string? dir = Path.GetDirectoryName(_settingsPath);
-            if (!string.IsNullOrWhiteSpace(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-
-            string json = JsonSerializer.Serialize(Current, JsonOptions);
-            string tempPath = _settingsPath + $".{Guid.NewGuid():N}.tmp";
 
             try
             {
-                File.WriteAllText(tempPath, json);
-                if (File.Exists(_settingsPath) && _mainFileValidOnDisk)
+                string? dir = Path.GetDirectoryName(_settingsPath);
+                if (!string.IsNullOrWhiteSpace(dir))
                 {
-                    // Main file is known-good: rotate it into .bak atomically
-                    File.Replace(tempPath, _settingsPath, _backupPath, ignoreMetadataErrors: true);
-                }
-                else
-                {
-                    // R11: Main file was corrupted or absent — preserve existing valid .bak while replacing main
-                    File.Move(tempPath, _settingsPath, overwrite: true);
+                    Directory.CreateDirectory(dir);
                 }
 
-                _mainFileValidOnDisk = true;
-                diskOk = true;
+                string json = JsonSerializer.Serialize(Current, JsonOptions);
+                string tempPath = _settingsPath + $".{Guid.NewGuid():N}.tmp";
+
+                try
+                {
+                    byte[] utf8Bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(json);
+                    using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        fs.Write(utf8Bytes, 0, utf8Bytes.Length);
+                        fs.Flush(flushToDisk: true);
+                    }
+
+                    if (File.Exists(_settingsPath) && _mainFileValidOnDisk)
+                    {
+                        // Main file is known-good: rotate it into .bak atomically
+                        File.Replace(tempPath, _settingsPath, _backupPath, ignoreMetadataErrors: true);
+                    }
+                    else
+                    {
+                        // R11: Main file was corrupted or absent — preserve existing valid .bak while replacing main
+                        File.Move(tempPath, _settingsPath, overwrite: true);
+                    }
+
+                    _mainFileValidOnDisk = true;
+                    diskOk = true;
+                    _lastPersistedSnapshot = CloneSettings(Current);
+                }
+                finally
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        try { File.Delete(tempPath); } catch { }
+                    }
+                }
             }
-            finally
+            catch
             {
-                if (File.Exists(tempPath))
-                {
-                    try { File.Delete(tempPath); } catch { }
-                }
+                diskOk = false;
+                Current = previousSnapshot;
             }
         }
-        catch
+
+        bool succeeded = diskOk && registryOk;
+        if (succeeded)
         {
-            diskOk = false;
+            SettingsChanged?.Invoke(this, EventArgs.Empty);
         }
 
-        SettingsChanged?.Invoke(this, EventArgs.Empty);
-        return diskOk && registryOk;
+        return succeeded;
     }
 
     public bool SetStartWithWindows(bool enabled)
     {
-        Current.StartWithWindows = enabled;
+        lock (_syncLock)
+        {
+            Current.StartWithWindows = enabled;
+        }
+
         return Save(startupExplicitlyChanged: true);
     }
 
-    public bool IsDeviceHidden(string deviceId) => Current.HiddenDeviceIds.Contains(deviceId);
+    public bool IsDeviceHidden(string deviceId)
+    {
+        lock (_syncLock)
+        {
+            return Current.HiddenDeviceIds.Contains(deviceId);
+        }
+    }
 
     public void SetDeviceHidden(string deviceId, bool hidden)
     {
-        if (hidden)
+        lock (_syncLock)
         {
-            Current.HiddenDeviceIds.Add(deviceId);
-        }
-        else
-        {
-            Current.HiddenDeviceIds.Remove(deviceId);
+            if (hidden)
+            {
+                Current.HiddenDeviceIds.Add(deviceId);
+            }
+            else
+            {
+                Current.HiddenDeviceIds.Remove(deviceId);
+            }
         }
 
         Save();
+    }
+
+    private static AppSettings CloneSettings(AppSettings source)
+    {
+        return new AppSettings
+        {
+            HiddenDeviceIds = new HashSet<string>(
+                source.HiddenDeviceIds ?? Enumerable.Empty<string>(),
+                StringComparer.OrdinalIgnoreCase),
+            SyncCommunicationsDevice = source.SyncCommunicationsDevice,
+            ShowPeakMeters = source.ShowPeakMeters,
+            ShowInactiveSessions = source.ShowInactiveSessions,
+            StartWithWindows = source.StartWithWindows
+        };
     }
 
     private static AppSettings? TryLoadFile(string path)

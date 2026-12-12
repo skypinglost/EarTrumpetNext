@@ -368,19 +368,19 @@ internal interface IAudioSessionControl2
 internal interface IAudioSessionEvents
 {
     [PreserveSig]
-    int OnDisplayNameChanged([MarshalAs(UnmanagedType.LPWStr)] string newDisplayName, ref Guid eventContext);
+    int OnDisplayNameChanged([MarshalAs(UnmanagedType.LPWStr)] string newDisplayName, IntPtr eventContext);
 
     [PreserveSig]
-    int OnIconPathChanged([MarshalAs(UnmanagedType.LPWStr)] string newIconPath, ref Guid eventContext);
+    int OnIconPathChanged([MarshalAs(UnmanagedType.LPWStr)] string newIconPath, IntPtr eventContext);
 
     [PreserveSig]
-    int OnSimpleVolumeChanged(float newVolume, [MarshalAs(UnmanagedType.Bool)] bool newMute, ref Guid eventContext);
+    int OnSimpleVolumeChanged(float newVolume, [MarshalAs(UnmanagedType.Bool)] bool newMute, IntPtr eventContext);
 
     [PreserveSig]
-    int OnChannelVolumeChanged(uint channelCount, IntPtr newChannelVolumeArray, uint changedChannel, ref Guid eventContext);
+    int OnChannelVolumeChanged(uint channelCount, IntPtr newChannelVolumeArray, uint changedChannel, IntPtr eventContext);
 
     [PreserveSig]
-    int OnGroupingParamChanged(ref Guid newGroupingParam, ref Guid eventContext);
+    int OnGroupingParamChanged(ref Guid newGroupingParam, IntPtr eventContext);
 
     [PreserveSig]
     int OnStateChanged(AudioSessionState newState);

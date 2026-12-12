@@ -15,6 +15,7 @@ public partial class App : Application
     private const string SingleInstanceMutexName = @"Local\EarTrumpetNext_SingleInstance_Mutex";
 
     private Mutex? _singleInstanceMutex;
+    private bool _ownsSingleInstanceMutex;
     private IAudioEngine? _audioEngine;
     private SettingsService? _settingsService;
     private ThemeService? _themeService;
@@ -36,37 +37,51 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
-        _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out bool createdNew);
-        if (!createdNew)
+        try
         {
-            Shutdown();
-            return;
+            _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out bool createdNew);
+            _ownsSingleInstanceMutex = createdNew;
+            if (!createdNew)
+            {
+                Shutdown();
+                return;
+            }
+
+            _settingsService = new SettingsService();
+            _themeService = new ThemeService();
+            _themeService.ApplyCurrentTheme();
+            _iconCache = new AppIconCache();
+
+            _audioEngine = new AudioEngine();
+            await _audioEngine.StartAsync();
+
+            if (_isShuttingDown || _audioEngine == null || _themeService == null || _settingsService == null || _iconCache == null)
+            {
+                return;
+            }
+
+            _flyoutViewModel = new FlyoutViewModel(_audioEngine, _settingsService, _iconCache);
+            _flyoutViewModel.SettingsRequested += (_, _) => OpenSettingsWindow();
+
+            _flyoutWindow = new FlyoutWindow(_flyoutViewModel, _themeService);
+            _flyoutWindow.PreWarm();
+
+            _trayIconService = new TrayIconService();
+            _trayIconService.LeftClicked += (_, _) => Dispatcher.BeginInvoke(() => _flyoutWindow?.ToggleFlyout());
+            _trayIconService.MiddleClicked += (_, _) => Dispatcher.BeginInvoke(ToggleDefaultDeviceMute);
+            _trayIconService.RightClicked += (_, _) => Dispatcher.BeginInvoke(ShowTrayContextMenu);
+
+            // F9: Subscribe before initial tray initialization so no state/theme change can slip through
+            _audioEngine.StateChanged += OnAudioEngineStateChanged;
+            _themeService.ThemeChanged += OnThemeServiceChanged;
+
+            InitializeOrUpdateTrayFromLatest(forceRedraw: true);
         }
-
-        _settingsService = new SettingsService();
-        _themeService = new ThemeService();
-        _themeService.ApplyCurrentTheme();
-        _iconCache = new AppIconCache();
-
-        _audioEngine = new AudioEngine();
-        await _audioEngine.StartAsync();
-
-        _flyoutViewModel = new FlyoutViewModel(_audioEngine, _settingsService, _iconCache);
-        _flyoutViewModel.SettingsRequested += (_, _) => OpenSettingsWindow();
-
-        _flyoutWindow = new FlyoutWindow(_flyoutViewModel, _themeService);
-        _flyoutWindow.PreWarm();
-
-        _trayIconService = new TrayIconService();
-        _trayIconService.LeftClicked += (_, _) => Dispatcher.BeginInvoke(() => _flyoutWindow?.ToggleFlyout());
-        _trayIconService.MiddleClicked += (_, _) => ToggleDefaultDeviceMute();
-        _trayIconService.RightClicked += (_, _) => Dispatcher.BeginInvoke(ShowTrayContextMenu);
-
-        // F9: Subscribe before initial tray initialization so no state/theme change can slip through
-        _audioEngine.StateChanged += OnAudioEngineStateChanged;
-        _themeService.ThemeChanged += OnThemeServiceChanged;
-
-        InitializeOrUpdateTrayFromLatest(forceRedraw: true);
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[EarTrumpetNext] OnStartup failed: {ex}");
+            Shutdown(-1);
+        }
     }
 
     private void OnAudioEngineStateChanged(object? sender, AudioStateSnapshot snapshot)
@@ -162,7 +177,7 @@ public partial class App : Application
         // R13 / F9: Do not blindly toggle mute when endpoint volume or mute state is unavailable
         if (def != null && def.IsVolumeAvailable && def.IsMuteAvailable)
         {
-            _ = _audioEngine.SetDeviceMuteAsync(def.DeviceId, !def.IsMuted);
+            ObserveTask(_audioEngine.SetDeviceMuteAsync(def.DeviceId, !def.IsMuted));
         }
     }
 
@@ -170,13 +185,21 @@ public partial class App : Application
     {
         _flyoutWindow?.HideFlyout();
 
+        if (_trayContextMenu != null)
+        {
+            _trayContextMenu.IsOpen = false;
+            _trayContextMenu = null;
+        }
+
+        _trayIconService?.ActivateMessageWindow();
+
         _trayContextMenu = new ContextMenu();
 
         var openItem = new MenuItem { Header = "打开音量混音器" };
         openItem.Click += (_, _) => _flyoutWindow?.ShowFlyout();
 
         var refreshItem = new MenuItem { Header = "刷新音频设备" };
-        refreshItem.Click += (_, _) => _ = _audioEngine?.RefreshAsync();
+        refreshItem.Click += (_, _) => ObserveTask(_audioEngine?.RefreshAsync());
 
         var soundSettingsItem = new MenuItem { Header = "Windows 声音设置" };
         soundSettingsItem.Click += (_, _) =>
@@ -199,7 +222,7 @@ public partial class App : Application
         settingsItem.Click += (_, _) => OpenSettingsWindow();
 
         var exitItem = new MenuItem { Header = "退出 EarTrumpetNext" };
-        exitItem.Click += (_, _) => _ = RequestShutdownAsync();
+        exitItem.Click += (_, _) => ObserveTask(RequestShutdownAsync());
 
         _trayContextMenu.Items.Add(openItem);
         _trayContextMenu.Items.Add(refreshItem);
@@ -342,17 +365,42 @@ public partial class App : Application
 
         if (_singleInstanceMutex != null)
         {
-            try
+            if (_ownsSingleInstanceMutex)
             {
-                _singleInstanceMutex.ReleaseMutex();
-            }
-            catch
-            {
-                // Ignore
+                try
+                {
+                    _singleInstanceMutex.ReleaseMutex();
+                }
+                catch
+                {
+                    // Ignore
+                }
+                _ownsSingleInstanceMutex = false;
             }
             _singleInstanceMutex.Dispose();
+            _singleInstanceMutex = null;
         }
 
         base.OnExit(e);
+    }
+
+    private static void ObserveTask(Task? task)
+    {
+        if (task == null)
+        {
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static t =>
+            {
+                if (t.Exception != null)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[EarTrumpetNext] Background task failed: {t.Exception}");
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 }

@@ -20,6 +20,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     private bool _showHiddenDevices;
     private int _hiddenDeviceCount;
     private volatile bool _isFlyoutOpen;
+    private volatile bool _disposed;
 
     // M01: Coalesce latest snapshot & peak frame on UI thread so stale frames never pile up
     private AudioStateSnapshot? _pendingSnapshot;
@@ -180,12 +181,24 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         return list;
     }
 
-    private void ReportTransientError(string? message)
+    internal void ReportTransientError(string? message)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher != null && !dispatcher.CheckAccess())
         {
-            _ = dispatcher.BeginInvoke(() => ReportTransientError(message));
+            _ = dispatcher.BeginInvoke(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                ReportTransientError(message);
+            });
             return;
         }
 
@@ -203,6 +216,11 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
     private void OnTransientErrorTimerTick(object? sender, EventArgs e)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         _transientErrorTimer.Stop();
         _transientErrorMessage = null;
         OnPropertyChanged(nameof(StatusMessage));
@@ -212,6 +230,11 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
     private void OnEngineStateChanged(object? sender, AudioStateSnapshot snapshot)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         Interlocked.Exchange(ref _pendingSnapshot, snapshot);
         if (Interlocked.Exchange(ref _snapshotDispatchScheduled, 1) != 0)
         {
@@ -228,6 +251,11 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         _ = dispatcher.BeginInvoke(() =>
         {
             Interlocked.Exchange(ref _snapshotDispatchScheduled, 0);
+            if (_disposed)
+            {
+                return;
+            }
+
             var latest = Interlocked.Exchange(ref _pendingSnapshot, null);
             if (latest != null)
             {
@@ -238,7 +266,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
     private void OnEnginePeaksUpdated(object? sender, AudioPeakSnapshot peaks)
     {
-        if (!_isFlyoutOpen || !_settings.Current.ShowPeakMeters)
+        if (_disposed || !_isFlyoutOpen || !_settings.Current.ShowPeakMeters)
         {
             return;
         }
@@ -259,6 +287,11 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         _ = dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
         {
             Interlocked.Exchange(ref _peaksDispatchScheduled, 0);
+            if (_disposed)
+            {
+                return;
+            }
+
             var latest = Interlocked.Exchange(ref _pendingPeaks, null);
             if (!_isFlyoutOpen || latest == null)
             {
@@ -274,8 +307,18 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
     private void OnSettingsChanged(object? sender, EventArgs e)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         Application.Current?.Dispatcher.BeginInvoke(() =>
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             OnPropertyChanged(nameof(ShowPeakMeters));
             if (_isFlyoutOpen)
             {
@@ -285,8 +328,13 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         });
     }
 
-    private void ApplySnapshot(AudioStateSnapshot snapshot)
+    internal void ApplySnapshot(AudioStateSnapshot snapshot)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         IsConnected = snapshot.IsConnected;
         if (!string.Equals(_engineErrorMessage, snapshot.ErrorMessage, StringComparison.Ordinal))
         {
@@ -297,7 +345,11 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         }
 
         bool isRoutingSupported = snapshot.IsPerAppRoutingSupported;
-        var existingById = AllDevices.ToDictionary(d => d.DeviceId, StringComparer.OrdinalIgnoreCase);
+        var existingById = new Dictionary<string, AudioDeviceViewModel>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dev in AllDevices)
+        {
+            existingById.TryAdd(dev.DeviceId, dev);
+        }
         var incomingIds = new HashSet<string>(snapshot.Devices.Select(d => d.DeviceId), StringComparer.OrdinalIgnoreCase);
 
         for (int i = AllDevices.Count - 1; i >= 0; i--)
@@ -308,16 +360,27 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
             }
         }
 
+        int targetIndex = 0;
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < snapshot.Devices.Count; i++)
         {
             var snap = snapshot.Devices[i];
+            if (!seenIds.Add(snap.DeviceId))
+            {
+                if (existingById.TryGetValue(snap.DeviceId, out var dupExisting))
+                {
+                    dupExisting.UpdateFrom(snap, isRoutingSupported);
+                }
+                continue;
+            }
+
             if (existingById.TryGetValue(snap.DeviceId, out var existing))
             {
                 existing.UpdateFrom(snap, isRoutingSupported);
                 int currentIdx = AllDevices.IndexOf(existing);
-                if (currentIdx >= 0 && currentIdx != i)
+                if (currentIdx >= 0 && currentIdx != targetIndex && targetIndex < AllDevices.Count)
                 {
-                    AllDevices.Move(currentIdx, i);
+                    AllDevices.Move(currentIdx, targetIndex);
                 }
             }
             else
@@ -330,15 +393,18 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
                     _iconCache,
                     ReportTransientError);
 
-                if (i <= AllDevices.Count)
+                existingById[snap.DeviceId] = created;
+                if (targetIndex <= AllDevices.Count)
                 {
-                    AllDevices.Insert(i, created);
+                    AllDevices.Insert(targetIndex, created);
                 }
                 else
                 {
                     AllDevices.Add(created);
                 }
             }
+
+            targetIndex++;
         }
 
         int hiddenCount = 0;
@@ -407,6 +473,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         _transientErrorTimer.Stop();
         _transientErrorTimer.Tick -= OnTransientErrorTimerTick;
         _engine.StateChanged -= OnEngineStateChanged;

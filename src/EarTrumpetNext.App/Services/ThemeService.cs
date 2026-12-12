@@ -19,6 +19,8 @@ public sealed class ThemeService : IDisposable
     private const int DwmwcpRound = 2;
     private const int DwmsbtTransientWindow = 3; // Win11 Acrylic
 
+    private volatile bool _disposed;
+
     public bool IsLightTheme { get; private set; }
     public bool IsTaskbarLightTheme { get; private set; }
     public Color AccentColor { get; private set; } = Color.FromRgb(0x00, 0x67, 0xC0);
@@ -32,6 +34,11 @@ public sealed class ThemeService : IDisposable
 
     public void ApplyCurrentTheme()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         // Follow Windows shell / taskbar theme for tray flyouts (falls back to AppsUseLightTheme)
         IsTaskbarLightTheme = ReadRegistryBool(PersonalizeKey, "SystemUsesLightTheme", defaultValue: true);
         IsLightTheme = ReadRegistryBool(PersonalizeKey, "AppsUseLightTheme", defaultValue: IsTaskbarLightTheme);
@@ -53,15 +60,15 @@ public sealed class ThemeService : IDisposable
         };
 
         // Inject live Windows Accent Color
-        newDict["AccentBrush"] = new SolidColorBrush(AccentColor);
-        newDict["AccentHoverBrush"] = new SolidColorBrush(AdjustBrightness(AccentColor, IsLightTheme ? -0.10 : 0.10));
-        newDict["AccentSubtleBrush"] = new SolidColorBrush(Color.FromArgb(IsLightTheme ? (byte)0x20 : (byte)0x30, AccentColor.R, AccentColor.G, AccentColor.B));
-        newDict["PeakMeterBrush"] = new SolidColorBrush(Color.FromArgb(IsLightTheme ? (byte)0xB0 : (byte)0xC8, AccentColor.R, AccentColor.G, AccentColor.B));
-        newDict["InfoBannerBackgroundBrush"] = new SolidColorBrush(Color.FromArgb(IsLightTheme ? (byte)0x1A : (byte)0x28, AccentColor.R, AccentColor.G, AccentColor.B));
-        newDict["InfoBannerBorderBrush"] = new SolidColorBrush(Color.FromArgb(IsLightTheme ? (byte)0x4D : (byte)0x66, AccentColor.R, AccentColor.G, AccentColor.B));
+        newDict["AccentBrush"] = CreateFrozenBrush(AccentColor);
+        newDict["AccentHoverBrush"] = CreateFrozenBrush(AdjustBrightness(AccentColor, IsLightTheme ? -0.10 : 0.10));
+        newDict["AccentSubtleBrush"] = CreateFrozenBrush(Color.FromArgb(IsLightTheme ? (byte)0x20 : (byte)0x30, AccentColor.R, AccentColor.G, AccentColor.B));
+        newDict["PeakMeterBrush"] = CreateFrozenBrush(Color.FromArgb(IsLightTheme ? (byte)0xB0 : (byte)0xC8, AccentColor.R, AccentColor.G, AccentColor.B));
+        newDict["InfoBannerBackgroundBrush"] = CreateFrozenBrush(Color.FromArgb(IsLightTheme ? (byte)0x1A : (byte)0x28, AccentColor.R, AccentColor.G, AccentColor.B));
+        newDict["InfoBannerBorderBrush"] = CreateFrozenBrush(Color.FromArgb(IsLightTheme ? (byte)0x4D : (byte)0x66, AccentColor.R, AccentColor.G, AccentColor.B));
 
         double accentLuma = 0.2126 * AccentColor.R + 0.7152 * AccentColor.G + 0.0722 * AccentColor.B;
-        newDict["SwitchOnKnobBrush"] = new SolidColorBrush(accentLuma >= 140 ? Color.FromRgb(0x1A, 0x1A, 0x1A) : Colors.White);
+        newDict["SwitchOnKnobBrush"] = CreateFrozenBrush(accentLuma >= 140 ? Color.FromRgb(0x1A, 0x1A, 0x1A) : Colors.White);
 
         var merged = app.Resources.MergedDictionaries;
 
@@ -110,16 +117,16 @@ public sealed class ThemeService : IDisposable
         int borderColor = IsLightTheme ? 0x00CFCFCF : 0x003F3F3F;
         DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref borderColor, sizeof(int));
 
-        // Extend DWM glass frame into full client area for native Win11 Acrylic
-        var margins = new Margins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
-        DwmExtendFrameIntoClientArea(hwnd, ref margins);
-
         int backdrop = DwmsbtTransientWindow;
         int hr = DwmSetWindowAttribute(hwnd, DwmwaSystemBackdropType, ref backdrop, sizeof(int));
 
         var hwndSource = HwndSource.FromHwnd(hwnd);
         if (hr == 0)
         {
+            // Extend DWM glass frame into full client area for native Win11 Acrylic
+            var margins = new Margins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+            DwmExtendFrameIntoClientArea(hwnd, ref margins);
+
             if (hwndSource?.CompositionTarget != null)
             {
                 hwndSource.CompositionTarget.BackgroundColor = Colors.Transparent;
@@ -129,15 +136,35 @@ public sealed class ThemeService : IDisposable
         else
         {
             // Fallback for Windows 10 without DWMWA_SYSTEMBACKDROP_TYPE
+            var zeroMargins = new Margins { Left = 0, Right = 0, Top = 0, Bottom = 0 };
+            DwmExtendFrameIntoClientArea(hwnd, ref zeroMargins);
             window.SetResourceReference(Window.BackgroundProperty, "WindowFallbackBackgroundBrush");
         }
     }
 
+    private static SolidColorBrush CreateFrozenBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
     private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color)
         {
-            Application.Current?.Dispatcher.BeginInvoke(ApplyCurrentTheme);
+            Application.Current?.Dispatcher.BeginInvoke(() =>
+            {
+                if (!_disposed)
+                {
+                    ApplyCurrentTheme();
+                }
+            });
         }
     }
 
@@ -207,6 +234,7 @@ public sealed class ThemeService : IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
     }
 

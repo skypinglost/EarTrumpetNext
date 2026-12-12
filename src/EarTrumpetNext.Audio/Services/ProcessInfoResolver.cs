@@ -48,7 +48,9 @@ internal sealed class ProcessInfoResolver
             ? _processCreationTimeProvider(processId)
             : TryGetProcessCreationTime(processId);
 
-        if (_cache.TryGetValue(processId, out var cached) &&
+        if (liveCreationTime != 0 &&
+            _cache.TryGetValue(processId, out var cached) &&
+            cached.CreationTimeUtcTicks != 0 &&
             cached.CreationTimeUtcTicks == liveCreationTime)
         {
             if (!string.IsNullOrWhiteSpace(resolvedSessionName) &&
@@ -87,15 +89,27 @@ internal sealed class ProcessInfoResolver
             }
         }
 
-        string displayName = !string.IsNullOrWhiteSpace(resolvedSessionName)
-            ? resolvedSessionName
-            : !string.IsNullOrWhiteSpace(fileDescription)
-                ? fileDescription
-                : FormatProcessName(processName);
+        string defaultDisplayName = !string.IsNullOrWhiteSpace(fileDescription)
+            ? fileDescription
+            : FormatProcessName(processName);
 
-        var info = new ResolvedProcessInfo(displayName, processName, exePath, packageFamilyName, creationTime);
-        _cache[processId] = info;
-        return info;
+        var processInfo = new ResolvedProcessInfo(defaultDisplayName, processName, exePath, packageFamilyName, creationTime);
+        if (creationTime != 0)
+        {
+            _cache[processId] = processInfo;
+        }
+        else
+        {
+            _cache.TryRemove(processId, out _);
+        }
+
+        if (!string.IsNullOrWhiteSpace(resolvedSessionName) &&
+            !string.Equals(processInfo.DisplayName, resolvedSessionName, StringComparison.Ordinal))
+        {
+            return processInfo with { DisplayName = resolvedSessionName };
+        }
+
+        return processInfo;
     }
 
     public void Prune(HashSet<int> activeProcessIds)

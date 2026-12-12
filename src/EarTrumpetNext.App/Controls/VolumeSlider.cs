@@ -65,6 +65,11 @@ public class VolumeSlider : Slider
 
     protected override void OnPreviewMouseWheel(MouseWheelEventArgs e)
     {
+        if (!IsEnabled)
+        {
+            return;
+        }
+
         double step = (Keyboard.Modifiers & ModifierKeys.Shift) != 0 ? 1.0 : 2.0;
         double delta = e.Delta > 0 ? step : -step;
         Value = Math.Clamp(Math.Round(Value + delta), Minimum, Maximum);
