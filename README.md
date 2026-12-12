@@ -2,6 +2,10 @@
 
 基于 **.NET 10 + 现代 WPF（Windows 11 原生视觉）** 从零独立重写的轻量、高稳定 Windows 音量混音器与按应用音频路由工具。
 
+<p align="center">
+  <img src="docs/screenshots/flyout-light.jpg" alt="EarTrumpetNext Flyout Preview" width="420" />
+</p>
+
 ## 核心特性
 
 - **线程隔离 Core Audio 引擎**：所有 Windows Core Audio COM 对象严格隔离在专用 MTA 后台线程队列中执行，UI 线程仅消费不可变快照，彻底避免界面卡顿；支持设备热插拔恢复、端点/会话管理器局部自愈、单调序号移除证据防竞态与指数退避重连。
