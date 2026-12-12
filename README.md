@@ -1,5 +1,11 @@
 # EarTrumpetNext
 
+[![CI](https://github.com/skypinglost/EarTrumpetNext/actions/workflows/ci.yml/badge.svg)](https://github.com/skypinglost/EarTrumpetNext/actions/workflows/ci.yml)
+[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4?style=flat-square&logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/download/dotnet/10.0)
+[![Windows 11 x64](https://img.shields.io/badge/Windows-11%20x64-0078D6?style=flat-square)](https://github.com/skypinglost/EarTrumpetNext/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2EA44F?style=flat-square)](LICENSE)
+[![Built with Google Antigravity](https://img.shields.io/badge/Built%20with-Google%20Antigravity-4285F4?style=flat-square&logo=googlegemini&logoColor=white)](https://antigravity.google)
+
 基于 **.NET 10 + 现代 WPF（Windows 11 原生视觉）** 从零独立重写的轻量、高稳定 Windows 音量混音器与按应用音频路由工具。
 
 | 浅色模式（Light） | 深色模式（Dark） |
