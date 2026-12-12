@@ -2,9 +2,9 @@
 
 基于 **.NET 10 + 现代 WPF（Windows 11 原生视觉）** 从零独立重写的轻量、高稳定 Windows 音量混音器与按应用音频路由工具。
 
-<p align="center">
-  <img src="docs/screenshots/flyout-light.jpg" alt="EarTrumpetNext Flyout Preview" width="420" />
-</p>
+| 浅色模式（Light） | 深色模式（Dark） |
+| :---: | :---: |
+| <img src="docs/screenshots/flyout-light.jpg" alt="EarTrumpetNext Light Theme" width="320" /> | <img src="docs/screenshots/flyout-dark.jpg" alt="EarTrumpetNext Dark Theme" width="320" /> |
 
 ## 核心特性
 
