@@ -245,16 +245,6 @@ public sealed class SettingsService
         return succeeded;
     }
 
-    public bool SetStartWithWindows(bool enabled)
-    {
-        lock (_syncLock)
-        {
-            Current.StartWithWindows = enabled;
-        }
-
-        return Save(startupExplicitlyChanged: true);
-    }
-
     public bool IsDeviceHidden(string deviceId)
     {
         lock (_syncLock)

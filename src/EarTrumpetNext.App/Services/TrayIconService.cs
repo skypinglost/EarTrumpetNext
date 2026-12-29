@@ -6,7 +6,7 @@ using System.Windows.Threading;
 
 namespace EarTrumpetNext.App.Services;
 
-public sealed class TrayIconService : IDisposable
+public sealed partial class TrayIconService : IDisposable
 {
     private const uint WmNull = 0x0000;
     private const uint WmAppCallback = 0x8000 + 0x42;
@@ -72,8 +72,6 @@ public sealed class TrayIconService : IDisposable
         };
         _addRetryTimer.Tick += OnAddRetryTick;
     }
-
-    public bool IsAdded => _added;
 
     public void ActivateMessageWindow()
     {
@@ -170,11 +168,9 @@ public sealed class TrayIconService : IDisposable
             UId = 1,
             UFlags = flags,
             UCallbackMessage = WmAppCallback,
-            HIcon = _currentHIcon,
-            SzTip = _tooltip,
-            SzInfo = string.Empty,
-            SzInfoTitle = string.Empty
+            HIcon = _currentHIcon
         };
+        SetTip(ref data, _tooltip);
 
         bool ok = Shell_NotifyIconW(add ? NimAdd : NimModify, ref data);
         if (add)
@@ -282,6 +278,20 @@ public sealed class TrayIconService : IDisposable
             return "EarTrumpetNext";
         }
         return tip.Length > 120 ? tip[..120] : tip;
+    }
+
+    internal static unsafe void SetTip(ref NotifyIconData data, string? tip)
+    {
+        fixed (char* dst = data.SzTip)
+        {
+            var span = new Span<char>(dst, 128);
+            span.Clear();
+            if (!string.IsNullOrEmpty(tip))
+            {
+                int len = Math.Min(tip.Length, 127);
+                tip.AsSpan(0, len).CopyTo(span);
+            }
+        }
     }
 
     /// <summary>
@@ -406,7 +416,7 @@ public sealed class TrayIconService : IDisposable
 
             var iconInfo = new IconInfo
             {
-                FIcon = true,
+                FIcon = 1,
                 HbmColor = colorBitmap,
                 HbmMask = maskBitmap
             };
@@ -456,7 +466,7 @@ public sealed class TrayIconService : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    internal struct NotifyIconData
+    internal unsafe struct NotifyIconData
     {
         public uint CbSize;
         public IntPtr HWnd;
@@ -464,15 +474,12 @@ public sealed class TrayIconService : IDisposable
         public uint UFlags;
         public uint UCallbackMessage;
         public IntPtr HIcon;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
-        public string SzTip;
+        public fixed char SzTip[128];
         public uint DwState;
         public uint DwStateMask;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
-        public string SzInfo;
+        public fixed char SzInfo[256];
         public uint UTimeoutOrVersion;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
-        public string SzInfoTitle;
+        public fixed char SzInfoTitle[64];
         public uint DwInfoFlags;
         public Guid GuidItem;
         public IntPtr HBalloonIcon;
@@ -481,8 +488,7 @@ public sealed class TrayIconService : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     internal struct IconInfo
     {
-        [MarshalAs(UnmanagedType.Bool)]
-        public bool FIcon;
+        public int FIcon;
         public int XHotspot;
         public int YHotspot;
         public IntPtr HbmMask;
@@ -534,48 +540,48 @@ public sealed class TrayIconService : IDisposable
         public uint BReserved;
     }
 
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    [LibraryImport("shell32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool Shell_NotifyIconW(uint dwMessage, ref NotifyIconData lpData);
+    private static partial bool Shell_NotifyIconW(uint dwMessage, ref NotifyIconData lpData);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint RegisterWindowMessageW(string lpString);
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint RegisterWindowMessageW(string lpString);
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetDC(IntPtr hWnd);
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr GetDC(IntPtr hWnd);
 
-    [DllImport("user32.dll")]
-    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+    [LibraryImport("user32.dll")]
+    private static partial int ReleaseDC(IntPtr hWnd, IntPtr hDC);
 
-    [DllImport("gdi32.dll")]
-    private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BitmapV5Header pbmi, uint usage, out IntPtr ppvBits, IntPtr hSection, uint offset);
+    [LibraryImport("gdi32.dll")]
+    private static partial IntPtr CreateDIBSection(IntPtr hdc, ref BitmapV5Header pbmi, uint usage, out IntPtr ppvBits, IntPtr hSection, uint offset);
 
-    [DllImport("gdi32.dll")]
-    private static extern IntPtr CreateBitmap(int nWidth, int nHeight, uint nPlanes, uint nBitCount, byte[] lpBits);
+    [LibraryImport("gdi32.dll")]
+    private static partial IntPtr CreateBitmap(int nWidth, int nHeight, uint nPlanes, uint nBitCount, byte[] lpBits);
 
-    [DllImport("gdi32.dll")]
+    [LibraryImport("gdi32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DeleteObject(IntPtr hObject);
+    private static partial bool DeleteObject(IntPtr hObject);
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr CreateIconIndirect(ref IconInfo piconinfo);
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr CreateIconIndirect(ref IconInfo piconinfo);
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DestroyIcon(IntPtr hIcon);
+    private static partial bool DestroyIcon(IntPtr hIcon);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr LoadIconW(IntPtr hInstance, IntPtr lpIconName);
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr LoadIconW(IntPtr hInstance, IntPtr lpIconName);
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
+    private static partial bool SetForegroundWindow(IntPtr hWnd);
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    private static partial bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ChangeWindowMessageFilterEx(IntPtr hwnd, uint message, uint action, IntPtr pChangeFilterStruct);
+    private static partial bool ChangeWindowMessageFilterEx(IntPtr hwnd, uint message, uint action, IntPtr pChangeFilterStruct);
 }

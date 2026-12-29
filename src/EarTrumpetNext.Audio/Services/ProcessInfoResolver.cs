@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace EarTrumpetNext.Audio.Services;
 
@@ -13,7 +12,7 @@ internal sealed record ResolvedProcessInfo(
     string? PackageFamilyName,
     long CreationTimeUtcTicks);
 
-internal sealed class ProcessInfoResolver
+internal sealed partial class ProcessInfoResolver
 {
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const int ErrorInsufficientBuffer = 122;
@@ -135,11 +134,13 @@ internal sealed class ProcessInfoResolver
             return input.Trim();
         }
 
-        var buffer = new StringBuilder(512);
-        int hr = SHLoadIndirectString(input, buffer, (uint)buffer.Capacity, IntPtr.Zero);
+        Span<char> buffer = stackalloc char[512];
+        int hr = SHLoadIndirectString(input, buffer, (uint)buffer.Length, IntPtr.Zero);
         if (hr == 0)
         {
-            string result = buffer.ToString().Trim();
+            int nullIndex = buffer.IndexOf('\0');
+            ReadOnlySpan<char> slice = nullIndex >= 0 ? buffer[..nullIndex] : buffer;
+            string result = slice.Trim().ToString();
             return string.IsNullOrWhiteSpace(result) ? null : result;
         }
 
@@ -203,11 +204,22 @@ internal sealed class ProcessInfoResolver
         try
         {
             string? exePath = null;
-            var buffer = new StringBuilder(1024);
-            uint size = (uint)buffer.Capacity;
+            Span<char> buffer = stackalloc char[1024];
+            uint size = (uint)buffer.Length;
             if (QueryFullProcessImageNameW(handle, 0, buffer, ref size) && size > 0)
             {
-                exePath = buffer.ToString(0, (int)size);
+                int count = (int)Math.Min(size, (uint)buffer.Length);
+                ReadOnlySpan<char> slice = buffer[..count];
+                int nullIndex = slice.IndexOf('\0');
+                if (nullIndex >= 0)
+                {
+                    slice = slice[..nullIndex];
+                }
+
+                if (!slice.IsEmpty)
+                {
+                    exePath = slice.ToString();
+                }
             }
 
             long creation = 0;
@@ -227,17 +239,25 @@ internal sealed class ProcessInfoResolver
         try
         {
             uint length = 0;
-            int err = GetPackageFamilyName(processHandle, ref length, null);
-            if (err != ErrorInsufficientBuffer || length == 0)
+            int err = GetPackageFamilyName(processHandle, ref length, Span<char>.Empty);
+            if (err != ErrorInsufficientBuffer || length == 0 || length > int.MaxValue)
             {
                 return null;
             }
 
-            var sb = new StringBuilder((int)length);
-            err = GetPackageFamilyName(processHandle, ref length, sb);
-            if (err == 0 && sb.Length > 0)
+            char[] buffer = new char[(int)length];
+            err = GetPackageFamilyName(processHandle, ref length, buffer);
+            if (err == 0 && length > 0)
             {
-                return sb.ToString();
+                int count = (int)Math.Min(length, (uint)buffer.Length);
+                ReadOnlySpan<char> slice = buffer.AsSpan(0, count);
+                int nullIndex = slice.IndexOf('\0');
+                if (nullIndex >= 0)
+                {
+                    slice = slice[..nullIndex];
+                }
+
+                return slice.IsEmpty ? null : slice.ToString();
             }
 
             return null;
@@ -281,21 +301,24 @@ internal sealed class ProcessInfoResolver
         return char.ToUpperInvariant(name[0]) + name[1..];
     }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, Span<char> lpExeName, ref uint lpdwSize);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetPackageFamilyName(IntPtr hProcess, ref uint packageFamilyNameLength, StringBuilder? packageFamilyName);
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int GetPackageFamilyName(IntPtr hProcess, ref uint packageFamilyNameLength, Span<char> packageFamilyName);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr hObject);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseHandle(IntPtr hObject);
 
-    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHLoadIndirectString(string pszSource, StringBuilder pszOutBuf, uint cchOutBuf, IntPtr ppvReserved);
+    [LibraryImport("shlwapi.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int SHLoadIndirectString(string pszSource, Span<char> pszOutBuf, uint cchOutBuf, IntPtr ppvReserved);
 }
