@@ -44,6 +44,7 @@ public sealed class AudioEngine : IAudioEngine
     private readonly object _timerLock = new();
     private readonly object _lifecycleLock = new();
     private readonly ConcurrentDictionary<string, long> _confirmedRemovedDeviceIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _dirtyPropertyDeviceIds = new(StringComparer.OrdinalIgnoreCase);
 
     private Thread? _workerThread;
     private Task? _startTask;
@@ -60,6 +61,7 @@ public sealed class AudioEngine : IAudioEngine
     private long _snapshotVersion;
     private long _deviceGenerationCounter;
     private long _deviceEventSeq;
+    private long _routeCacheEpoch;
     private int _reconnectAttempt;
     private int _peakSampleQueued;
     private int _refreshQueued;
@@ -166,6 +168,7 @@ public sealed class AudioEngine : IAudioEngine
     {
         return EnqueueAsync(() =>
         {
+            InvalidateRouteCache();
             RebuildAllDevicesAndPublish();
             return AudioCommandResult.Ok();
         });
@@ -723,6 +726,8 @@ public sealed class AudioEngine : IAudioEngine
                 }
             }
 
+            InvalidateRouteCache();
+
             // Give Windows Audio Policy a brief moment to migrate active sessions
             ScheduleDebouncedRefresh(120);
 
@@ -1018,6 +1023,8 @@ public sealed class AudioEngine : IAudioEngine
         }
         _trackedDevices.Clear();
         _confirmedRemovedDeviceIds.Clear();
+        _dirtyPropertyDeviceIds.Clear();
+        InvalidateRouteCache();
 
         if (_enumerator != null && _notificationClient != null)
         {
@@ -1057,6 +1064,26 @@ public sealed class AudioEngine : IAudioEngine
         {
             _confirmedRemovedDeviceIds.TryRemove(deviceId, out _);
         }
+    }
+
+    internal void MarkDevicePropertiesDirty(string? deviceId)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceId))
+        {
+            _dirtyPropertyDeviceIds[deviceId] = 1;
+        }
+    }
+
+    internal bool ConsumeDevicePropertiesDirty(string deviceId)
+    {
+        return _dirtyPropertyDeviceIds.TryRemove(deviceId, out _);
+    }
+
+    internal long CurrentRouteCacheEpoch => Volatile.Read(ref _routeCacheEpoch);
+
+    internal void InvalidateRouteCache()
+    {
+        Interlocked.Increment(ref _routeCacheEpoch);
     }
 
     private void RebuildAllDevicesAndPublish()
@@ -1210,6 +1237,7 @@ public sealed class AudioEngine : IAudioEngine
                 {
                     if (_trackedDevices.Remove(kv.Key, out var old))
                     {
+                        _dirtyPropertyDeviceIds.TryRemove(kv.Key, out _);
                         old.Dispose();
                     }
                 }
@@ -1239,6 +1267,7 @@ public sealed class AudioEngine : IAudioEngine
             {
                 if (_trackedDevices.Remove(removedId, out var old))
                 {
+                    _dirtyPropertyDeviceIds.TryRemove(removedId, out _);
                     old.Dispose();
                 }
             }
@@ -1933,6 +1962,7 @@ public sealed class AudioEngine : IAudioEngine
                 engine.MarkDeviceRemovedOrInactive(pwstrDeviceId);
             }
 
+            engine.InvalidateRouteCache();
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
@@ -1940,6 +1970,7 @@ public sealed class AudioEngine : IAudioEngine
         public int OnDeviceAdded(string pwstrDeviceId)
         {
             engine.ClearDeviceRemovedMarker(pwstrDeviceId);
+            engine.InvalidateRouteCache();
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
@@ -1947,6 +1978,7 @@ public sealed class AudioEngine : IAudioEngine
         public int OnDeviceRemoved(string pwstrDeviceId)
         {
             engine.MarkDeviceRemovedOrInactive(pwstrDeviceId);
+            engine.InvalidateRouteCache();
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
@@ -1955,6 +1987,7 @@ public sealed class AudioEngine : IAudioEngine
         {
             if (flow == EDataFlow.Render)
             {
+                engine.InvalidateRouteCache();
                 engine.ScheduleDebouncedRefresh(30);
             }
             return 0;
@@ -1965,6 +1998,7 @@ public sealed class AudioEngine : IAudioEngine
             // L03: Match exact PROPERTYKEY (FmtId + Pid) for tracked device metadata
             if (CoreAudioGuids.IsTrackedDeviceProperty(key))
             {
+                engine.MarkDevicePropertiesDirty(pwstrDeviceId);
                 engine.ScheduleDebouncedRefresh(120);
             }
             return 0;
@@ -2087,6 +2121,12 @@ public sealed class AudioEngine : IAudioEngine
         public long ProcessCreationTimeUtcTicks => _pinnedProcessCreationTimeUtcTicks;
         public bool IsProcessIdentityCompromised { get; private set; }
 
+        private PersistedRouteState _cachedRouteState = PersistedRouteState.Unknown;
+        private string? _cachedRouteDeviceId;
+        private long _cachedRouteEpoch = -1;
+        private int _cachedRoutePid;
+        private long _cachedRouteCreationTimeUtcTicks;
+
         private SessionEventsCallback? _events;
 
         public TrackedSession(IAudioSessionControl2 control, AudioEngine engine, bool isNotificationCreated = false)
@@ -2134,6 +2174,53 @@ public sealed class AudioEngine : IAudioEngine
             }
         }
 
+        public bool TryGetCachedRoute(
+            long epoch,
+            int processId,
+            long creationTimeUtcTicks,
+            out PersistedRouteState routeState,
+            out string? persistedDeviceId)
+        {
+            if (creationTimeUtcTicks != 0 &&
+                _cachedRouteState != PersistedRouteState.Unknown &&
+                _cachedRouteEpoch == epoch &&
+                _cachedRoutePid == processId &&
+                _cachedRouteCreationTimeUtcTicks == creationTimeUtcTicks)
+            {
+                routeState = _cachedRouteState;
+                persistedDeviceId = _cachedRouteDeviceId;
+                return true;
+            }
+
+            routeState = PersistedRouteState.Unknown;
+            persistedDeviceId = null;
+            return false;
+        }
+
+        public void UpdateCachedRoute(
+            long epoch,
+            int processId,
+            long creationTimeUtcTicks,
+            PersistedRouteState routeState,
+            string? persistedDeviceId)
+        {
+            if (creationTimeUtcTicks == 0 || routeState == PersistedRouteState.Unknown)
+            {
+                _cachedRouteState = PersistedRouteState.Unknown;
+                _cachedRouteDeviceId = null;
+                _cachedRouteEpoch = -1;
+                _cachedRoutePid = 0;
+                _cachedRouteCreationTimeUtcTicks = 0;
+                return;
+            }
+
+            _cachedRouteState = routeState;
+            _cachedRouteDeviceId = persistedDeviceId;
+            _cachedRouteEpoch = epoch;
+            _cachedRoutePid = processId;
+            _cachedRouteCreationTimeUtcTicks = creationTimeUtcTicks;
+        }
+
         public void Dispose()
         {
             if (_events != null)
@@ -2173,6 +2260,11 @@ public sealed class AudioEngine : IAudioEngine
         private bool _sessionNotificationRegistered;
         private bool _endpointVolumeFaulted;
         private bool _sessionManagerFaulted;
+        private string _cachedFriendlyName;
+        private string _cachedShortName;
+        private string _cachedDescription = string.Empty;
+        private string? _cachedIconPath;
+        private bool _propertiesLoaded;
 
         public bool IsHealthy =>
             !_endpointVolumeFaulted &&
@@ -2190,6 +2282,8 @@ public sealed class AudioEngine : IAudioEngine
             Generation = generation;
             Device = device;
             _engine = engine;
+            _cachedFriendlyName = deviceId;
+            _cachedShortName = deviceId;
         }
 
         public static TrackedDevice Create(string deviceId, long generation, IMMDevice device, AudioEngine engine)
@@ -2650,25 +2744,36 @@ public sealed class AudioEngine : IAudioEngine
             IAudioPolicyConfigBridge? policyBridge,
             HashSet<int> activePids)
         {
-            string friendlyName = DeviceId;
-            string shortName = DeviceId;
-            string description = string.Empty;
-            string? iconPath = null;
-
-            if (Device.OpenPropertyStore(ClsCtx.StgmRead, out var propStore) == 0 && propStore != null)
+            bool propertiesDirty = _engine.ConsumeDevicePropertiesDirty(DeviceId);
+            if (!_propertiesLoaded || propertiesDirty)
             {
-                try
+                _propertiesLoaded = false;
+                if (Device.OpenPropertyStore(ClsCtx.StgmRead, out var propStore) == 0 && propStore != null)
                 {
-                    friendlyName = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceFriendlyName) ?? friendlyName;
-                    shortName = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceDesc) ?? friendlyName;
-                    description = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceInterfaceFriendlyName) ?? string.Empty;
-                    iconPath = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceClassIconPath);
-                }
-                finally
-                {
-                    _engine.ReleaseComObjectRaw(propStore);
+                    try
+                    {
+                        string readFriendlyName = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceFriendlyName) ?? DeviceId;
+                        string readShortName = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceDesc) ?? readFriendlyName;
+                        string readDescription = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceInterfaceFriendlyName) ?? string.Empty;
+                        string? readIconPath = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceClassIconPath);
+
+                        _cachedFriendlyName = readFriendlyName;
+                        _cachedShortName = readShortName;
+                        _cachedDescription = readDescription;
+                        _cachedIconPath = readIconPath;
+                        _propertiesLoaded = true;
+                    }
+                    finally
+                    {
+                        _engine.ReleaseComObjectRaw(propStore);
+                    }
                 }
             }
+
+            string friendlyName = _cachedFriendlyName;
+            string shortName = _cachedShortName;
+            string description = _cachedDescription;
+            string? iconPath = _cachedIconPath;
 
             // F8: Track volume and mute availability independently
             float volume = 0f;
@@ -3306,9 +3411,14 @@ public sealed class AudioEngine : IAudioEngine
             string? persistedDeviceId = null;
             if (!isSystemSounds && !isMultiProcess && processId > 0 && policyBridge != null)
             {
-                var query = policyBridge.GetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, ERole.Multimedia);
-                routeState = query.State;
-                persistedDeviceId = query.DeviceId;
+                long routeEpoch = _engine.CurrentRouteCacheEpoch;
+                if (!trackedSession.TryGetCachedRoute(routeEpoch, processId, procInfo.CreationTimeUtcTicks, out routeState, out persistedDeviceId))
+                {
+                    var query = policyBridge.GetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, ERole.Multimedia);
+                    routeState = query.State;
+                    persistedDeviceId = query.DeviceId;
+                    trackedSession.UpdateCachedRoute(routeEpoch, processId, procInfo.CreationTimeUtcTicks, routeState, persistedDeviceId);
+                }
             }
 
             var snap = new AudioSessionSnapshot(

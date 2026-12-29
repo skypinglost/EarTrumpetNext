@@ -69,6 +69,9 @@ internal static class Program
         Run("R19: Device/Session mute failure rolls back UI IsMuted to snapshot and reports error", TestR19MuteFailureRollsBackUiAndReportsError);
         Run("R20: FlyoutViewModel/AudioDeviceViewModel tolerate duplicate keys and guard post-Dispose callbacks", TestR20DuplicateKeysAndDisposeCallbackGuards);
         Run("R21: SettingsService disk write failure rolls back Current and suppresses SettingsChanged", TestR21SettingsSaveFailureRollsBackAndSuppressesEvent);
+        Run("P1: TrackedDevice caches properties across refreshes, retries after failure, and invalidates on L03 key", TestDevicePropertyCachingAndL03Invalidation);
+        Run("P2: ProcessInfoResolver uses single handle on miss and bounds indirect string cache", TestProcessResolverSingleHandleAndBoundedIndirectStringCache);
+        Run("P3: Persisted session routes cache across refreshes and invalidate on topology, route-write, refresh, and F3 PID reuse", TestPersistedRouteCachingAndEpochInvalidation);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -2218,6 +2221,300 @@ internal static class Program
         }
     }
 
+    private static void TestDevicePropertyCachingAndL03Invalidation()
+    {
+        var propStore = new FakePropertyStore
+        {
+            FriendlyName = "Speakers (Initial)",
+            DeviceDesc = "Speakers",
+            InterfaceFriendlyName = "USB Audio",
+            IconPath = @"%windir%\system32\mmres.dll,-3010"
+        };
+
+        int failPropertyStore = 1;
+        var dev = new FakeMMDevice("dev-1");
+        dev.OpenPropertyStoreHandler = () =>
+            Volatile.Read(ref failPropertyStore) != 0
+                ? (unchecked((int)0x80004005), null)
+                : (0, propStore);
+
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            // 1. Initial OpenPropertyStore failure must NOT mark properties loaded
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertEqual(1, dev.OpenPropertyStoreCount, "Initial load should attempt OpenPropertyStore once");
+            AssertEqual("dev-1", engine.CurrentState.Devices.Single().FriendlyName, "Failed property read should fall back to DeviceId");
+
+            // 2. Next refresh retries automatically and caches loaded metadata
+            Volatile.Write(ref failPropertyStore, 0);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertEqual(2, dev.OpenPropertyStoreCount, "Refresh after failure should retry OpenPropertyStore");
+            var loaded = engine.CurrentState.Devices.Single();
+            AssertEqual("Speakers (Initial)", loaded.FriendlyName, "FriendlyName should be loaded after retry");
+            AssertEqual("Speakers", loaded.ShortName, "ShortName should be loaded after retry");
+            AssertEqual("USB Audio", loaded.Description, "Description should be loaded after retry");
+            AssertEqual(@"%windir%\system32\mmres.dll,-3010", loaded.IconPath, "IconPath should be loaded after retry");
+
+            // 3. Steady-state refresh must reuse cached properties without calling OpenPropertyStore
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertEqual(2, dev.OpenPropertyStoreCount, "Steady-state refresh must reuse cached device properties");
+
+            // 4. L03: Unrelated PROPERTYKEY must NOT invalidate cache
+            var unrelatedKey = new PropertyKey(CoreAudioGuids.PkeyDeviceFriendlyName.FmtId, 999);
+            enumerator.NotifyPropertyValueChanged("dev-1", unrelatedKey);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertEqual(2, dev.OpenPropertyStoreCount, "Unrelated PropertyKey must not mark device properties dirty");
+
+            // 5. L03: Tracked PROPERTYKEY marks device dirty and reloads updated metadata
+            propStore.FriendlyName = "Speakers (Renamed)";
+            propStore.DeviceDesc = "Desk Speakers";
+            enumerator.NotifyPropertyValueChanged("dev-1", CoreAudioGuids.PkeyDeviceFriendlyName);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertEqual(3, dev.OpenPropertyStoreCount, "Tracked PropertyKey must trigger OpenPropertyStore reload");
+            var renamed = engine.CurrentState.Devices.Single();
+            AssertEqual("Speakers (Renamed)", renamed.FriendlyName, "FriendlyName should reflect updated property store value");
+            AssertEqual("Desk Speakers", renamed.ShortName, "ShortName should reflect updated property store value");
+
+            // 6. Subsequent refresh uses newly cached metadata again
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertEqual(3, dev.OpenPropertyStoreCount, "Refresh after dirty reload should reuse newly cached properties");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestProcessResolverSingleHandleAndBoundedIndirectStringCache()
+    {
+        // 1. Single-handle miss + cache hit + PID reuse + R18 zero-tick skipping
+        int openCalls = 0;
+        int closeCalls = 0;
+        int creationCalls = 0;
+        int identityCalls = 0;
+        long currentCreation = 55_000L;
+        string currentExe = @"C:\Apps\player.exe";
+        IntPtr lastOpenedHandle = IntPtr.Zero;
+        IntPtr lastIdentityHandle = IntPtr.Zero;
+
+        var resolver = new ProcessInfoResolver(
+            processCreationTimeProvider: null,
+            openProcessQueryHandle: _ =>
+            {
+                int n = Interlocked.Increment(ref openCalls);
+                lastOpenedHandle = new IntPtr(100 + n);
+                return lastOpenedHandle;
+            },
+            getProcessCreationTimeFromHandle: handle =>
+            {
+                Interlocked.Increment(ref creationCalls);
+                AssertEqual(lastOpenedHandle, handle, "Creation time query must use the opened handle");
+                return Volatile.Read(ref currentCreation);
+            },
+            queryProcessIdentityFromHandle: handle =>
+            {
+                Interlocked.Increment(ref identityCalls);
+                lastIdentityHandle = handle;
+                return (currentExe, "Vendor.Player_123");
+            },
+            closeProcessHandle: handle =>
+            {
+                if (handle != IntPtr.Zero)
+                {
+                    Interlocked.Increment(ref closeCalls);
+                }
+            });
+
+        var first = resolver.Resolve(4242, "Tab One", isSystemSounds: false);
+        AssertEqual(1, openCalls, "Cache miss must open process handle only once");
+        AssertEqual(1, creationCalls, "Cache miss must query creation time once");
+        AssertEqual(1, identityCalls, "Cache miss must query process identity once");
+        AssertEqual(lastOpenedHandle, lastIdentityHandle, "Identity query must reuse the same handle");
+        AssertEqual(1, closeCalls, "Opened handle must be closed");
+        AssertEqual("Tab One", first.DisplayName, "Session display name should be applied");
+        AssertEqual("player", first.ProcessName, "Process name should derive from exe path");
+
+        // Cache hit: opens once to validate creation time, skips identity query, isolates display name
+        var second = resolver.Resolve(4242, null, isSystemSounds: false);
+        AssertEqual(2, openCalls, "Cache hit should open handle once for F3 creation-time check");
+        AssertEqual(1, identityCalls, "Cache hit must not re-query process identity");
+        AssertEqual(2, closeCalls, "Cache hit handle must be closed");
+        AssertEqual("Player", second.DisplayName, "Cache hit without session name must not inherit previous session DisplayName");
+
+        // F3 PID reuse: creation time changes -> misses cache and re-queries identity on same handle
+        Volatile.Write(ref currentCreation, 66_000L);
+        currentExe = @"C:\Apps\browser.exe";
+        var reused = resolver.Resolve(4242, null, isSystemSounds: false);
+        AssertEqual(3, openCalls, "PID reuse miss must still open only one handle");
+        AssertEqual(2, identityCalls, "PID reuse must re-query process identity");
+        AssertEqual(lastOpenedHandle, lastIdentityHandle, "PID reuse identity query must reuse the same handle");
+        AssertEqual(3, closeCalls, "PID reuse handle must be closed");
+        AssertEqual("browser", reused.ProcessName, "PID reuse must return new process name");
+
+        // R18: zero-tick creation time must never cache
+        Volatile.Write(ref currentCreation, 0L);
+        var zero1 = resolver.Resolve(4243, "Transient", isSystemSounds: false);
+        var zero2 = resolver.Resolve(4243, null, isSystemSounds: false);
+        AssertEqual(0L, zero1.CreationTimeUtcTicks, "Zero creation time should be preserved");
+        AssertEqual(4, identityCalls, "Zero-tick entries must not be cached across calls");
+        AssertTrue(!string.Equals(zero2.DisplayName, "Transient", StringComparison.Ordinal), "Zero-tick entry must not leak session DisplayName");
+
+        // 2. Bounded indirect string cache for '@'-prefixed inputs
+        var cache = new ConcurrentDictionary<string, string?>(StringComparer.Ordinal);
+        int loaderCalls = 0;
+        string? FakeLoader(string key)
+        {
+            Interlocked.Increment(ref loaderCalls);
+            return key == "@missing.dll,-1" ? null : $"Resolved:{key}";
+        }
+
+        // Plain strings bypass loader and cache
+        AssertEqual("Plain App", ProcessInfoResolver.ResolveIndirectString("  Plain App  ", FakeLoader, cache, maxEntries: 3), "Plain string should trim directly");
+        AssertEqual(0, loaderCalls, "Plain string must not invoke indirect loader");
+        AssertEqual(0, cache.Count, "Plain string must not be stored in indirect cache");
+
+        // '@'-prefixed strings cache hits (including null result)
+        AssertEqual("Resolved:@a.dll,-1", ProcessInfoResolver.ResolveIndirectString("@a.dll,-1", FakeLoader, cache, maxEntries: 3), "First @-string should resolve via loader");
+        AssertEqual("Resolved:@a.dll,-1", ProcessInfoResolver.ResolveIndirectString("@a.dll,-1", FakeLoader, cache, maxEntries: 3), "Second @-string should hit cache");
+        AssertEqual(1, loaderCalls, "Cached @-string must not re-invoke loader");
+
+        AssertEqual<string?>(null, ProcessInfoResolver.ResolveIndirectString("@missing.dll,-1", FakeLoader, cache, maxEntries: 3), "Missing @-string should return null");
+        AssertEqual<string?>(null, ProcessInfoResolver.ResolveIndirectString("@missing.dll,-1", FakeLoader, cache, maxEntries: 3), "Cached missing @-string should return null");
+        AssertEqual(2, loaderCalls, "Cached null @-string must not re-invoke loader");
+
+        // Overflow beyond maxEntries (3) clears cache and bounds size
+        AssertEqual("Resolved:@b.dll,-2", ProcessInfoResolver.ResolveIndirectString("@b.dll,-2", FakeLoader, cache, maxEntries: 3), "Third entry fills cache to maxEntries");
+        AssertEqual(3, cache.Count, "Cache should hold maxEntries items before overflow");
+
+        AssertEqual("Resolved:@c.dll,-3", ProcessInfoResolver.ResolveIndirectString("@c.dll,-3", FakeLoader, cache, maxEntries: 3), "Fourth entry should trigger clear-on-overflow");
+        AssertEqual(1, cache.Count, "Cache should clear on overflow and hold only the newest entry");
+        AssertEqual(4, loaderCalls, "Overflow entry should invoke loader once");
+
+        // Previously evicted entry must re-invoke loader
+        AssertEqual("Resolved:@a.dll,-1", ProcessInfoResolver.ResolveIndirectString("@a.dll,-1", FakeLoader, cache, maxEntries: 3), "Evicted entry should reload");
+        AssertEqual(5, loaderCalls, "Evicted entry should invoke loader again after overflow clear");
+    }
+
+    private static void TestPersistedRouteCachingAndEpochInvalidation()
+    {
+        const int targetPid = 999_850;
+        long creationTicks = 100_000L;
+        var sessionA = new FakeAudioSessionControl("inst-route-A", targetPid, "AppRoute", Guid.NewGuid(), volume: 0.5f);
+        var sm = new FakeAudioSessionManager2();
+        sm.SetSessions(sessionA);
+
+        var dev1 = new FakeMMDevice("dev-1", sessionManager: sm);
+        var dev2 = new FakeMMDevice("dev-2");
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev1);
+        enumerator.Devices.Add(dev2);
+
+        PersistedRouteQueryResult nextRoute = new(PersistedRouteState.CustomDevice, "dev-1", 0);
+        var policyBridge = new FakeAudioPolicyConfigBridge
+        {
+            GetPersistedRouteHandler = (_, _, _) => nextRoute
+        };
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: policyBridge,
+            processCreationTimeProvider: _ => Volatile.Read(ref creationTicks));
+
+        TaskCompletionSource<AudioStateSnapshot>? nextStateTcs = null;
+        engine.StateChanged += (_, snap) =>
+        {
+            var tcs = Volatile.Read(ref nextStateTcs);
+            tcs?.TrySetResult(snap);
+        };
+
+        void TriggerDebouncedSessionRefreshAndWait(float nextVol)
+        {
+            var tcs = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref nextStateTcs, tcs);
+            sessionA.Volume = nextVol;
+            AssertEqual(0, sessionA.NotifySimpleVolumeChanged(nextVol, false, IntPtr.Zero), "OnSimpleVolumeChanged should succeed");
+            AssertTrue(tcs.Task.Wait(TimeSpan.FromSeconds(3)), "Debounced session refresh should publish snapshot");
+            Volatile.Write(ref nextStateTcs, null);
+        }
+
+        try
+        {
+            // 1. Initial StartAsync populates route cache
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertEqual(1, policyBridge.CountGetCallsForPid(targetPid), "Initial load should query persisted route once");
+            AssertEqual(PersistedRouteState.CustomDevice, engine.CurrentState.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Single().RouteState, "Initial route state should be CustomDevice");
+
+            // 2. Steady-state debounced refresh reuses cached route without calling policyBridge
+            TriggerDebouncedSessionRefreshAndWait(0.6f);
+            AssertEqual(1, policyBridge.CountGetCallsForPid(targetPid), "Steady-state refresh must reuse cached persisted route");
+
+            // 3. Topology callback invalidates route cache
+            nextRoute = new(PersistedRouteState.SystemDefault, null, 0);
+            var topoTcs = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref nextStateTcs, topoTcs);
+            enumerator.NotifyDefaultDeviceChanged(EDataFlow.Render, ERole.Multimedia, "dev-2");
+            AssertTrue(topoTcs.Task.Wait(TimeSpan.FromSeconds(3)), "Topology callback should trigger refresh");
+            Volatile.Write(ref nextStateTcs, null);
+            AssertEqual(2, policyBridge.CountGetCallsForPid(targetPid), "OnDefaultDeviceChanged(Render) must invalidate route cache");
+            AssertEqual(PersistedRouteState.SystemDefault, engine.CurrentState.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Single().RouteState, "Snapshot should reflect refreshed SystemDefault route");
+
+            // 4. RouteProcessesToDeviceAsync invalidates route cache
+            nextRoute = new(PersistedRouteState.CustomDevice, "dev-2", 0);
+            var routeTcs = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref nextStateTcs, routeTcs);
+            var routeRes = engine.RouteProcessesToDeviceAsync(new[] { targetPid }, "dev-2", includeCommunications: false, expectedInstanceIds: new[] { "inst-route-A" }).GetAwaiter().GetResult();
+            AssertTrue(routeRes.Succeeded, "RouteProcessesToDeviceAsync should succeed");
+            AssertTrue(routeTcs.Task.Wait(TimeSpan.FromSeconds(3)), "Route write should schedule and publish refresh");
+            Volatile.Write(ref nextStateTcs, null);
+            AssertEqual(3, policyBridge.CountGetCallsForPid(targetPid), "RouteProcessesToDeviceAsync must invalidate route cache");
+            AssertEqual("dev-2", engine.CurrentState.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Single().PersistedDeviceId, "Snapshot should reflect updated custom route");
+
+            // 5. Explicit RefreshAsync invalidates route cache
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertEqual(4, policyBridge.CountGetCallsForPid(targetPid), "Explicit RefreshAsync must invalidate route cache");
+
+            // 6. F3 PID reuse (creation time changes) invalidates cached route on steady-state refresh
+            Volatile.Write(ref creationTicks, 200_000L);
+            TriggerDebouncedSessionRefreshAndWait(0.4f);
+            AssertEqual(5, policyBridge.CountGetCallsForPid(targetPid), "F3 PID reuse (creation time change) must invalidate cached route");
+
+            // 7. PersistedRouteState.Unknown must NOT be cached
+            nextRoute = new(PersistedRouteState.Unknown, null, unchecked((int)0x80004005));
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertEqual(6, policyBridge.CountGetCallsForPid(targetPid), "Refresh should observe Unknown route");
+            TriggerDebouncedSessionRefreshAndWait(0.3f);
+            AssertEqual(7, policyBridge.CountGetCallsForPid(targetPid), "PersistedRouteState.Unknown must never be cached");
+
+            // 8. Zero-tick creation time must NOT be cached
+            nextRoute = new(PersistedRouteState.SystemDefault, null, 0);
+            Volatile.Write(ref creationTicks, 0L);
+            TriggerDebouncedSessionRefreshAndWait(0.25f);
+            AssertEqual(8, policyBridge.CountGetCallsForPid(targetPid), "Zero-tick creation time should query route");
+            TriggerDebouncedSessionRefreshAndWait(0.2f);
+            AssertEqual(9, policyBridge.CountGetCallsForPid(targetPid), "Zero-tick creation time must never cache route");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);
 
     private static SettingsService CreateTempSettings(out string tempDir, out string settingsPath)
@@ -2359,6 +2656,21 @@ internal static class Program
             Volatile.Read(ref _registeredClient)?.OnDeviceAdded(deviceId);
         }
 
+        public void NotifyDeviceStateChanged(string deviceId, DeviceState newState)
+        {
+            Volatile.Read(ref _registeredClient)?.OnDeviceStateChanged(deviceId, newState);
+        }
+
+        public void NotifyDefaultDeviceChanged(EDataFlow flow, ERole role, string? defaultDeviceId)
+        {
+            Volatile.Read(ref _registeredClient)?.OnDefaultDeviceChanged(flow, role, defaultDeviceId);
+        }
+
+        public void NotifyPropertyValueChanged(string deviceId, PropertyKey key)
+        {
+            Volatile.Read(ref _registeredClient)?.OnPropertyValueChanged(deviceId, key);
+        }
+
         public int EnumAudioEndpoints(EDataFlow dataFlow, DeviceState dwStateMask, out IMMDeviceCollection ppDevices)
         {
             OnBeforeEnumAudioEndpoints?.Invoke();
@@ -2453,6 +2765,7 @@ internal static class Program
     private sealed class FakeMMDevice : IMMDevice
     {
         private int _activateSessionManagerCount;
+        private int _openPropertyStoreCount;
 
         public string DeviceId { get; }
         public FakeAudioEndpointVolume EndpointVolume { get; }
@@ -2460,7 +2773,9 @@ internal static class Program
         public Func<IAudioEndpointVolume>? EndpointVolumeFactory { get; set; }
         public Func<(int Hr, IAudioEndpointVolume? Volume)>? EndpointVolumeActivateHandler { get; set; }
         public Func<IAudioSessionManager2>? SessionManagerFactory { get; set; }
+        public Func<(int Hr, IPropertyStore? Store)>? OpenPropertyStoreHandler { get; set; }
         public int ActivateSessionManagerCount => Volatile.Read(ref _activateSessionManagerCount);
+        public int OpenPropertyStoreCount => Volatile.Read(ref _openPropertyStoreCount);
 
         public FakeMMDevice(
             string deviceId,
@@ -2500,6 +2815,14 @@ internal static class Program
 
         public int OpenPropertyStore(uint stgmAccess, out IPropertyStore ppProperties)
         {
+            Interlocked.Increment(ref _openPropertyStoreCount);
+            if (OpenPropertyStoreHandler != null)
+            {
+                var (hr, store) = OpenPropertyStoreHandler();
+                ppProperties = store!;
+                return hr;
+            }
+
             ppProperties = null!;
             return unchecked((int)0x80004001);
         }
@@ -2798,12 +3121,62 @@ internal static class Program
         public int GetMute(out bool pbMute) { pbMute = Muted; return GetMuteHResult; }
     }
 
+    private sealed class FakePropertyStore : IPropertyStore
+    {
+        public string? FriendlyName { get; set; }
+        public string? DeviceDesc { get; set; }
+        public string? InterfaceFriendlyName { get; set; }
+        public string? IconPath { get; set; }
+
+        public int GetCount(out uint cProps) { cProps = 4; return 0; }
+        public int GetAt(uint iProp, out PropertyKey pkey) { pkey = default; return unchecked((int)0x80004001); }
+
+        public int GetValue(ref PropertyKey key, out PropVariant pv)
+        {
+            string? value = null;
+            if (key.Equals(CoreAudioGuids.PkeyDeviceFriendlyName))
+            {
+                value = FriendlyName;
+            }
+            else if (key.Equals(CoreAudioGuids.PkeyDeviceDesc))
+            {
+                value = DeviceDesc;
+            }
+            else if (key.Equals(CoreAudioGuids.PkeyDeviceInterfaceFriendlyName))
+            {
+                value = InterfaceFriendlyName;
+            }
+            else if (key.Equals(CoreAudioGuids.PkeyDeviceClassIconPath))
+            {
+                value = IconPath;
+            }
+
+            if (value != null)
+            {
+                pv = new PropVariant
+                {
+                    Vt = 31, // VT_LPWSTR
+                    PointerValue = Marshal.StringToCoTaskMemUni(value)
+                };
+                return 0;
+            }
+
+            pv = default;
+            return 0;
+        }
+
+        public int SetValue(ref PropertyKey key, ref PropVariant propvar) => unchecked((int)0x80004001);
+        public int Commit() => 0;
+    }
+
     private sealed class FakeAudioPolicyConfigBridge : IAudioPolicyConfigBridge
     {
         private readonly ConcurrentQueue<(uint ProcessId, EDataFlow Flow, ERole Role, string? DeviceId)> _setCalls = new();
+        private readonly ConcurrentQueue<(uint ProcessId, EDataFlow Flow, ERole Role)> _getCalls = new();
 
         public bool IsSupported => true;
         public int InitHResult => 0;
+        public Func<uint, EDataFlow, ERole, PersistedRouteQueryResult>? GetPersistedRouteHandler { get; set; }
 
         public int SetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, string? mmDeviceId)
         {
@@ -2812,7 +3185,12 @@ internal static class Program
         }
 
         public PersistedRouteQueryResult GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role)
-            => new(PersistedRouteState.SystemDefault, null, 0);
+        {
+            _getCalls.Enqueue((processId, flow, role));
+            return GetPersistedRouteHandler != null
+                ? GetPersistedRouteHandler(processId, flow, role)
+                : new(PersistedRouteState.SystemDefault, null, 0);
+        }
 
         public int ClearAllPersistedEndpoints() => 0;
         public void Dispose() { }
@@ -2823,9 +3201,18 @@ internal static class Program
             return _setCalls.Count(c => c.ProcessId == target);
         }
 
+        public int CountGetCallsForPid(int pid)
+        {
+            uint target = unchecked((uint)pid);
+            return _getCalls.Count(c => c.ProcessId == target);
+        }
+
         public void ClearCalls()
         {
             while (_setCalls.TryDequeue(out _))
+            {
+            }
+            while (_getCalls.TryDequeue(out _))
             {
             }
         }
