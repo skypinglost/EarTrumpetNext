@@ -5,6 +5,7 @@
         xmlns:vm="clr-namespace:EarTrumpetNext.App.ViewModels"
         Title="EarTrumpetNext"
         Width="372"
+        MinHeight="140"
         MaxHeight="720"
         SizeToContent="Height"
         WindowStyle="None"

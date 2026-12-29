@@ -20,6 +20,7 @@ public partial class FlyoutWindow : Window
     private bool _allowClose;
     private bool _isPreWarming;
     private bool _isPositioning;
+    private bool _postShowRepositionPending;
     private bool _backdropDirty;
     private IntPtr _anchorMonitor;
 
@@ -41,6 +42,7 @@ public partial class FlyoutWindow : Window
         {
             if (IsVisible && !_isPreWarming)
             {
+                ClearPendingPostShowReposition(ref _postShowRepositionPending);
                 PositionNearTrayGuarded();
             }
         };
@@ -101,6 +103,41 @@ public partial class FlyoutWindow : Window
     internal static void MarkBackdropAppliedOnSourceInitialized(ref bool backdropDirty)
     {
         backdropDirty = false;
+    }
+
+    internal static bool ShouldSchedulePostShowReposition(
+        bool positionedWithValidBounds,
+        ref bool postShowRepositionPending)
+    {
+        if (positionedWithValidBounds)
+        {
+            postShowRepositionPending = false;
+            return false;
+        }
+
+        if (postShowRepositionPending)
+        {
+            return false;
+        }
+
+        postShowRepositionPending = true;
+        return true;
+    }
+
+    internal static bool ConsumePendingPostShowReposition(ref bool postShowRepositionPending)
+    {
+        if (!postShowRepositionPending)
+        {
+            return false;
+        }
+
+        postShowRepositionPending = false;
+        return true;
+    }
+
+    internal static void ClearPendingPostShowReposition(ref bool postShowRepositionPending)
+    {
+        postShowRepositionPending = false;
     }
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
@@ -173,8 +210,10 @@ public partial class FlyoutWindow : Window
     {
         _anchorMonitor = FlyoutPositioner.CaptureAnchorMonitor();
         _viewModel.OnFlyoutOpened();
-        UpdateLayout();
-        PositionNearTrayGuarded();
+        bool positionedWithValidBounds = PositionNearTrayGuarded();
+        bool schedulePostShow = ShouldSchedulePostShowReposition(
+            positionedWithValidBounds,
+            ref _postShowRepositionPending);
         if (ConsumePendingBackdropUpdate(ref _backdropDirty))
         {
             _themeService.ApplyWindowBackdrop(this);
@@ -187,27 +226,30 @@ public partial class FlyoutWindow : Window
         }
         Activate();
         Focus();
-        // Reposition once layout pass finishes so dynamic height aligns cleanly with taskbar
-        Dispatcher.BeginInvoke(() =>
+        // Fallback reposition only if pre-show positioning lacked valid measured bounds and SizeChanged has not repositioned yet
+        if (schedulePostShow && _postShowRepositionPending)
         {
-            if (IsVisible)
+            Dispatcher.BeginInvoke(() =>
             {
-                PositionNearTrayGuarded();
-            }
-        });
+                if (ConsumePendingPostShowReposition(ref _postShowRepositionPending) && IsVisible)
+                {
+                    PositionNearTrayGuarded();
+                }
+            });
+        }
     }
 
-    private void PositionNearTrayGuarded()
+    private bool PositionNearTrayGuarded()
     {
         if (_isPositioning)
         {
-            return;
+            return false;
         }
 
         _isPositioning = true;
         try
         {
-            FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
+            return FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
         }
         finally
         {
@@ -217,6 +259,7 @@ public partial class FlyoutWindow : Window
 
     public void HideFlyout()
     {
+        ClearPendingPostShowReposition(ref _postShowRepositionPending);
         if (!IsVisible)
         {
             return;

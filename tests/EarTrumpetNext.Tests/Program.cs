@@ -83,6 +83,9 @@ internal static class Program
         Run("AudioEngine: Empty targets, unrestricted sampling and silent frames", TestPeakFrames);
         Run("PeakLevel: Quantized changes and exact zero", TestPeakQuantization);
         Run("FlyoutViewModel: Meter targets follow visible, active rows", TestFlyoutPeakTargets);
+        Run("FlyoutViewModel: Skips unchanged snapshot on open while restoring peak targets", TestFlyoutViewModelSnapshotVersionGating);
+        Run("FlyoutPositioner: Runs layout only when bounds changed, layout is invalid, or size is zero", TestFlyoutPositionerLayoutDirtyState);
+        Run("FlyoutWindow: Skips post-show reposition on valid bounds and coalesces with SizeChanged", TestFlyoutWindowPostShowRepositionCoalescing);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -2766,6 +2769,204 @@ internal static class Program
         AssertTrue(!dirty, "SourceInitialized must clear dirty flag");
         AssertTrue(!FlyoutWindow.ConsumePendingBackdropUpdate(ref dirty),
             "ShowFlyout after SourceInitialized must not run duplicate backdrop update");
+    }
+
+    private static void TestFlyoutViewModelSnapshotVersionGating()
+    {
+        // Pure helper branches including initial Version == 0
+        AssertTrue(
+            FlyoutViewModel.ShouldApplySnapshot(
+                incomingVersion: 0,
+                lastAppliedVersion: 0,
+                hasAppliedSnapshot: false,
+                hasPendingSnapshot: false,
+                settingsChanged: false),
+            "Initial snapshot with Version == 0 must be applied when no snapshot was applied yet");
+        AssertTrue(
+            !FlyoutViewModel.ShouldApplySnapshot(
+                incomingVersion: 0,
+                lastAppliedVersion: 0,
+                hasAppliedSnapshot: true,
+                hasPendingSnapshot: false,
+                settingsChanged: false),
+            "Unchanged version with no pending snapshot or settings change must be skipped");
+        AssertTrue(
+            FlyoutViewModel.ShouldApplySnapshot(
+                incomingVersion: 2,
+                lastAppliedVersion: 1,
+                hasAppliedSnapshot: true,
+                hasPendingSnapshot: false,
+                settingsChanged: false),
+            "New snapshot version must be applied");
+        AssertTrue(
+            FlyoutViewModel.ShouldApplySnapshot(
+                incomingVersion: 1,
+                lastAppliedVersion: 1,
+                hasAppliedSnapshot: true,
+                hasPendingSnapshot: false,
+                settingsChanged: true),
+            "Settings change must trigger snapshot reconciliation");
+        AssertTrue(
+            FlyoutViewModel.ShouldApplySnapshot(
+                incomingVersion: 1,
+                lastAppliedVersion: 1,
+                hasAppliedSnapshot: true,
+                hasPendingSnapshot: true,
+                settingsChanged: false),
+            "Pending snapshot from StateChanged must be applied");
+
+        // Behavioral check: unchanged open skips ApplySnapshot while restoring peak meter targets
+        var active = MakeSession("inst-1", 101, "Player", @"C:\player.exe", Guid.Empty);
+        var initial = MakeState(isRoutingSupported: false, active) with { Version = 0 };
+        var engine = new FakeAudioEngine(initial);
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            int propertyChangedCount = 0;
+            vm.PropertyChanged += (_, _) => propertyChangedCount++;
+
+            // Open with unchanged Version == 0: must skip ApplySnapshot but restore peak targets
+            vm.OnFlyoutOpened();
+            AssertEqual(0, propertyChangedCount, "Opening with unchanged snapshot must skip ApplySnapshot notifications");
+            AssertTrue(engine.Metering, "Opening must enable peak metering when ShowPeakMeters is true");
+            AssertTrue(engine.Targets.DeviceIds.Contains("dev-1") &&
+                engine.Targets.SessionIdsByDevice["dev-1"].Contains("inst-1"),
+                "Opening with unchanged snapshot must still populate peak meter targets");
+
+            // Close and reopen with no changes: targets must be cleared on close and restored on reopen without ApplySnapshot
+            vm.OnFlyoutClosed();
+            AssertTrue(engine.Targets.IsEmpty && !engine.Metering, "Closing must clear peak targets and stop metering");
+
+            vm.OnFlyoutOpened();
+            AssertEqual(0, propertyChangedCount, "Reopening with unchanged snapshot must not re-run ApplySnapshot");
+            AssertTrue(engine.Metering, "Reopening must re-enable peak metering");
+            AssertTrue(engine.Targets.DeviceIds.Contains("dev-1") &&
+                engine.Targets.SessionIdsByDevice["dev-1"].Contains("inst-1"),
+                "Reopening with unchanged snapshot must restore peak meter targets");
+
+            // Close, publish new version while hidden, then reopen -> must apply
+            vm.OnFlyoutClosed();
+            var second = MakeSession("inst-2", 102, "Browser", @"C:\browser.exe", Guid.NewGuid());
+            engine.RaiseStateChanged(MakeState(isRoutingSupported: false, active, second) with { Version = 2 });
+
+            vm.OnFlyoutOpened();
+            AssertTrue(propertyChangedCount > 0, "Opening with a new snapshot version must run ApplySnapshot");
+            AssertEqual(2, vm.VisibleDevices[0].Sessions.Count, "New version session must be applied on open");
+
+            // Close, change settings while hidden, then reopen -> must apply settings change
+            vm.OnFlyoutClosed();
+            int beforeSettingsOpen = propertyChangedCount;
+            settings.Current.ShowPeakMeters = false;
+            settings.Save();
+
+            vm.OnFlyoutOpened();
+            AssertTrue(propertyChangedCount > beforeSettingsOpen, "Opening after settings change must apply changes");
+            AssertTrue(!vm.ShowPeakMeters && !engine.Metering && engine.Targets.IsEmpty,
+                "Settings change while hidden must take effect on open");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestFlyoutPositionerLayoutDirtyState()
+    {
+        AssertTrue(FlyoutPositioner.HasValidMeasuredBounds(372.0, 240.0), "Positive finite dimensions are valid");
+        AssertTrue(!FlyoutPositioner.HasValidMeasuredBounds(0.0, 240.0), "Zero width is invalid");
+        AssertTrue(!FlyoutPositioner.HasValidMeasuredBounds(372.0, 0.0), "Zero height is invalid");
+        AssertTrue(!FlyoutPositioner.HasValidMeasuredBounds(-10.0, 240.0), "Negative width is invalid");
+        AssertTrue(!FlyoutPositioner.HasValidMeasuredBounds(double.NaN, 240.0), "NaN width is invalid");
+        AssertTrue(!FlyoutPositioner.HasValidMeasuredBounds(372.0, double.PositiveInfinity), "Infinite height is invalid");
+
+        AssertTrue(
+            !FlyoutPositioner.ShouldRunLayoutBeforePositioning(
+                boundsChanged: false,
+                isMeasureValid: true,
+                isArrangeValid: true,
+                actualWidth: 372.0,
+                actualHeight: 240.0),
+            "Clean layout with valid measured bounds must skip UpdateLayout");
+        AssertTrue(
+            FlyoutPositioner.ShouldRunLayoutBeforePositioning(
+                boundsChanged: true,
+                isMeasureValid: true,
+                isArrangeValid: true,
+                actualWidth: 372.0,
+                actualHeight: 240.0),
+            "Changed bounds must trigger UpdateLayout");
+        AssertTrue(
+            FlyoutPositioner.ShouldRunLayoutBeforePositioning(
+                boundsChanged: false,
+                isMeasureValid: false,
+                isArrangeValid: true,
+                actualWidth: 372.0,
+                actualHeight: 240.0),
+            "Invalid measure must trigger UpdateLayout");
+        AssertTrue(
+            FlyoutPositioner.ShouldRunLayoutBeforePositioning(
+                boundsChanged: false,
+                isMeasureValid: true,
+                isArrangeValid: false,
+                actualWidth: 372.0,
+                actualHeight: 240.0),
+            "Invalid arrange must trigger UpdateLayout");
+        AssertTrue(
+            FlyoutPositioner.ShouldRunLayoutBeforePositioning(
+                boundsChanged: false,
+                isMeasureValid: true,
+                isArrangeValid: true,
+                actualWidth: 0.0,
+                actualHeight: 240.0),
+            "Zero measured width must trigger UpdateLayout");
+        AssertTrue(
+            FlyoutPositioner.ShouldRunLayoutBeforePositioning(
+                boundsChanged: false,
+                isMeasureValid: true,
+                isArrangeValid: true,
+                actualWidth: 372.0,
+                actualHeight: 0.0),
+            "Zero measured height must trigger UpdateLayout");
+    }
+
+    private static void TestFlyoutWindowPostShowRepositionCoalescing()
+    {
+        bool pending = false;
+
+        // Valid pre-show bounds skip post-show reposition
+        AssertTrue(!FlyoutWindow.ShouldSchedulePostShowReposition(positionedWithValidBounds: true, ref pending),
+            "Valid pre-show bounds must skip scheduling post-show reposition");
+        AssertTrue(!pending, "Pending flag must stay false when skipped");
+
+        // Zero/invalid pre-show bounds schedule post-show reposition once
+        AssertTrue(FlyoutWindow.ShouldSchedulePostShowReposition(positionedWithValidBounds: false, ref pending),
+            "Invalid pre-show bounds must schedule fallback post-show reposition");
+        AssertTrue(pending, "Pending flag must be set when scheduled");
+        AssertTrue(!FlyoutWindow.ShouldSchedulePostShowReposition(positionedWithValidBounds: false, ref pending),
+            "Duplicate schedule while already pending must coalesce");
+        AssertTrue(pending, "Pending flag must remain set after coalesced schedule");
+
+        // SizeChanged clears pending flag so queued post-show callback becomes a no-op
+        FlyoutWindow.ClearPendingPostShowReposition(ref pending);
+        AssertTrue(!pending, "SizeChanged must clear pending post-show reposition flag");
+        AssertTrue(!FlyoutWindow.ConsumePendingPostShowReposition(ref pending),
+            "Queued post-show callback must skip reposition after SizeChanged already repositioned");
+
+        // Fallback path when SizeChanged does not fire: consume once and clear
+        AssertTrue(FlyoutWindow.ShouldSchedulePostShowReposition(positionedWithValidBounds: false, ref pending),
+            "Should schedule again on next open with invalid bounds");
+        AssertTrue(FlyoutWindow.ConsumePendingPostShowReposition(ref pending),
+            "Fallback post-show callback must execute when still pending");
+        AssertTrue(!pending, "Consuming pending reposition must clear the flag");
+        AssertTrue(!FlyoutWindow.ConsumePendingPostShowReposition(ref pending),
+            "Second consume must be a no-op");
+
+        // Subsequent open with valid bounds clears any stale pending flag
+        pending = true;
+        AssertTrue(!FlyoutWindow.ShouldSchedulePostShowReposition(positionedWithValidBounds: true, ref pending),
+            "Valid bounds on subsequent open must not schedule post-show reposition");
+        AssertTrue(!pending, "Valid bounds on subsequent open must clear any stale pending flag");
     }
 
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);

@@ -24,6 +24,8 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
     // M01: Coalesce latest snapshot & peak frame on UI thread so stale frames never pile up
     private AudioStateSnapshot? _pendingSnapshot;
+    private bool _hasAppliedSnapshot;
+    private long _lastAppliedSnapshotVersion = -1;
     private int _pendingSettingsRefresh;
     private int _snapshotDispatchScheduled;
     private AudioPeakSnapshot? _pendingPeaks;
@@ -283,6 +285,19 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         });
     }
 
+    internal static bool ShouldApplySnapshot(
+        long incomingVersion,
+        long lastAppliedVersion,
+        bool hasAppliedSnapshot,
+        bool hasPendingSnapshot,
+        bool settingsChanged)
+    {
+        return !hasAppliedSnapshot
+            || settingsChanged
+            || hasPendingSnapshot
+            || incomingVersion != lastAppliedVersion;
+    }
+
     private void ApplyPendingChanges(bool opening)
     {
         if (opening)
@@ -298,7 +313,20 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         }
         if (opening || snapshot != null || settingsChanged)
         {
-            ApplySnapshot(snapshot ?? _engine.CurrentState);
+            var candidate = snapshot ?? _engine.CurrentState;
+            if (ShouldApplySnapshot(
+                candidate.Version,
+                _lastAppliedSnapshotVersion,
+                _hasAppliedSnapshot,
+                hasPendingSnapshot: snapshot != null,
+                settingsChanged: settingsChanged))
+            {
+                ApplySnapshot(candidate);
+            }
+            else if (opening)
+            {
+                UpdatePeakMeterTargets();
+            }
         }
         if (opening || settingsChanged)
         {
@@ -529,6 +557,8 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsEmptyDueToHiddenDevices));
         OnPropertyChanged(nameof(EmptyStateTitle));
         OnPropertyChanged(nameof(EmptyStateDescription));
+        _hasAppliedSnapshot = true;
+        _lastAppliedSnapshotVersion = snapshot.Version;
         UpdatePeakMeterTargets();
     }
 

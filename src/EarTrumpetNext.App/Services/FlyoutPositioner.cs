@@ -38,6 +38,25 @@ public static partial class FlyoutPositioner
         return (width, maxHeight, minHeight, marginX, marginY);
     }
 
+    internal static bool HasValidMeasuredBounds(double actualWidth, double actualHeight)
+    {
+        return double.IsFinite(actualWidth) && actualWidth > 0.0
+            && double.IsFinite(actualHeight) && actualHeight > 0.0;
+    }
+
+    internal static bool ShouldRunLayoutBeforePositioning(
+        bool boundsChanged,
+        bool isMeasureValid,
+        bool isArrangeValid,
+        double actualWidth,
+        double actualHeight)
+    {
+        return boundsChanged
+            || !isMeasureValid
+            || !isArrangeValid
+            || !HasValidMeasuredBounds(actualWidth, actualHeight);
+    }
+
     public static IntPtr CaptureAnchorMonitor()
     {
         if (GetCursorPos(out var cursor))
@@ -52,7 +71,7 @@ public static partial class FlyoutPositioner
         return MonitorFromPoint(new PointStruct { X = 0, Y = 0 }, MonitorDefaultToPrimary);
     }
 
-    public static void PositionNearTray(Window window, IntPtr anchorMonitor = default)
+    public static bool PositionNearTray(Window window, IntPtr anchorMonitor = default)
     {
         var mi = new MonitorInfo { CbSize = (uint)Marshal.SizeOf<MonitorInfo>() };
         IntPtr monitor = anchorMonitor;
@@ -63,7 +82,7 @@ public static partial class FlyoutPositioner
             monitor = CaptureAnchorMonitor();
             if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref mi))
             {
-                return;
+                return false;
             }
         }
 
@@ -114,10 +133,17 @@ public static partial class FlyoutPositioner
             }
         }
 
-        if (layoutChanged)
+        if (ShouldRunLayoutBeforePositioning(
+            layoutChanged,
+            window.IsMeasureValid,
+            window.IsArrangeValid,
+            window.ActualWidth,
+            window.ActualHeight))
         {
             window.UpdateLayout();
         }
+
+        bool hasValidMeasuredBounds = HasValidMeasuredBounds(window.ActualWidth, window.ActualHeight);
 
         int marginPxX = (int)Math.Round(bounds.MarginX * scaleX);
         int marginPxY = (int)Math.Round(bounds.MarginY * scaleY);
@@ -198,6 +224,8 @@ public static partial class FlyoutPositioner
                 window.Top = yPx / scaleY;
             }
         }
+
+        return hasValidMeasuredBounds;
     }
 
     [StructLayout(LayoutKind.Sequential)]
