@@ -26,8 +26,8 @@ public sealed partial class TrayIconService : IDisposable
     private readonly HwndSource _messageWindow;
     private readonly uint _taskbarCreatedMsg;
     private readonly DispatcherTimer _addRetryTimer;
+    private readonly IconHandleCache _iconCache = new(CreateSpeakerIcon, static handle => DestroyIcon(handle));
     private IntPtr _currentHIcon;
-    private bool _ownsCurrentHIcon;
     private bool _added;
     private bool _disposed;
     private int _addRetryCount;
@@ -96,7 +96,7 @@ public sealed partial class TrayIconService : IDisposable
         _lastMuted = isMuted;
         _lastLightTaskbar = isLightTaskbar;
 
-        UpdateHIcon(volume, isMuted, isLightTaskbar);
+        UpdateHIcon(GetVolumeBucket(volume, isMuted), isLightTaskbar);
         EnsureFallbackIconIfNeeded();
         AddOrUpdateIcon(add: true);
     }
@@ -128,7 +128,7 @@ public sealed partial class TrayIconService : IDisposable
 
         if (iconChanged)
         {
-            UpdateHIcon(volume, isMuted, isLightTaskbar);
+            UpdateHIcon(newBucket, isLightTaskbar);
             EnsureFallbackIconIfNeeded();
         }
 
@@ -229,22 +229,15 @@ public sealed partial class TrayIconService : IDisposable
         return IntPtr.Zero;
     }
 
-    private void UpdateHIcon(float volume, bool isMuted, bool isLightTaskbar)
+    private void UpdateHIcon(int bucket, bool isLightTaskbar)
     {
-        IntPtr newIcon = CreateSpeakerIcon(volume, isMuted, isLightTaskbar);
+        IntPtr newIcon = _iconCache.GetOrCreate(bucket, isLightTaskbar);
         if (newIcon == IntPtr.Zero)
         {
             return;
         }
 
-        IntPtr oldIcon = _currentHIcon;
-        bool ownedOld = _ownsCurrentHIcon;
         _currentHIcon = newIcon;
-        _ownsCurrentHIcon = true;
-        if (ownedOld && oldIcon != IntPtr.Zero)
-        {
-            DestroyIcon(oldIcon);
-        }
     }
 
     private void EnsureFallbackIconIfNeeded()
@@ -259,7 +252,6 @@ public sealed partial class TrayIconService : IDisposable
         if (fallback != IntPtr.Zero)
         {
             _currentHIcon = fallback;
-            _ownsCurrentHIcon = false;
         }
     }
 
@@ -298,7 +290,7 @@ public sealed partial class TrayIconService : IDisposable
     /// Draws a crisp 32x32 vector speaker icon via WPF DrawingVisual and converts it to a Win32 HICON.
     /// Zero System.Drawing / WinForms dependency!
     /// </summary>
-    private static IntPtr CreateSpeakerIcon(float volume, bool isMuted, bool isLightTaskbar)
+    private static IntPtr CreateSpeakerIcon(int bucket, bool isLightTaskbar)
     {
         const int size = 32;
         var fgColor = isLightTaskbar ? Color.FromRgb(0x1B, 0x1B, 0x1B) : Color.FromRgb(0xFF, 0xFF, 0xFF);
@@ -330,7 +322,6 @@ public sealed partial class TrayIconService : IDisposable
             cone.Freeze();
             dc.DrawGeometry(fgBrush, null, cone);
 
-            int bucket = GetVolumeBucket(volume, isMuted);
             if (bucket == 0)
             {
                 // Muted X
@@ -454,15 +445,80 @@ public sealed partial class TrayIconService : IDisposable
             _added = false;
         }
 
-        if (_ownsCurrentHIcon && _currentHIcon != IntPtr.Zero)
-        {
-            DestroyIcon(_currentHIcon);
-        }
         _currentHIcon = IntPtr.Zero;
-        _ownsCurrentHIcon = false;
+        _iconCache.Dispose();
 
         _messageWindow.RemoveHook(WndProc);
         _messageWindow.Dispose();
+    }
+
+    internal sealed class IconHandleCache : IDisposable
+    {
+        private const int BucketCount = 4;
+        private const int SlotCount = BucketCount * 2;
+
+        private readonly IntPtr[] _handles = new IntPtr[SlotCount];
+        private readonly Func<int, bool, IntPtr> _createIcon;
+        private readonly Action<IntPtr> _destroyIcon;
+        private bool _disposed;
+
+        internal IconHandleCache(Func<int, bool, IntPtr> createIcon, Action<IntPtr> destroyIcon)
+        {
+            _createIcon = createIcon ?? throw new ArgumentNullException(nameof(createIcon));
+            _destroyIcon = destroyIcon ?? throw new ArgumentNullException(nameof(destroyIcon));
+        }
+
+        internal static int GetSlotIndex(int bucket, bool isLightTaskbar)
+        {
+            if ((uint)bucket >= BucketCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(bucket), bucket, "Volume bucket must be between 0 and 3.");
+            }
+
+            return (isLightTaskbar ? BucketCount : 0) + bucket;
+        }
+
+        internal IntPtr GetOrCreate(int bucket, bool isLightTaskbar)
+        {
+            int index = GetSlotIndex(bucket, isLightTaskbar);
+            if (_disposed)
+            {
+                return IntPtr.Zero;
+            }
+
+            IntPtr existing = _handles[index];
+            if (existing != IntPtr.Zero)
+            {
+                return existing;
+            }
+
+            IntPtr created = _createIcon(bucket, isLightTaskbar);
+            if (created != IntPtr.Zero)
+            {
+                _handles[index] = created;
+            }
+
+            return created;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            for (int i = 0; i < _handles.Length; i++)
+            {
+                IntPtr handle = _handles[i];
+                if (handle != IntPtr.Zero)
+                {
+                    _handles[i] = IntPtr.Zero;
+                    _destroyIcon(handle);
+                }
+            }
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
