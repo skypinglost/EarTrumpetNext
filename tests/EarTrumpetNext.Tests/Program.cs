@@ -49,6 +49,8 @@ internal static class Program
         Run("F10: Concurrent AudioEngine.DisposeAsync calls all complete cleanly without exceptions", TestF10ConcurrentDisposeAsync);
         Run("F11: SettingsService.Save returns false when startup registry write succeeds but read-back fails", TestF11SettingsSaveReadBackFailureReturnsFalse);
         Run("F12: Shared EXE empty-icon rows adopt cached or asynchronously loaded icon", TestF12SharedExeIconCacheAdoption);
+        Run("F12b: AppIconCache applies exponential backoff (30s, 60s, 120s) and caps retries permanently", TestAppIconCacheExponentialBackoffAndPermanentCap);
+        Run("F12c: AppIconCache late recovery resets failure state and deduplicates concurrent retries", TestAppIconCacheLateRecoveryAndInFlightDeduplication);
         Run("F13: FlyoutPositioner.ComputeLayoutBounds clamps dimensions for tiny work areas", TestF13FlyoutPositionerSmallScreenBounds);
         Run("N1: Transient GetProcessId failure preserves trusted raw session baseline and group", TestN1TransientGetProcessIdPreservesBaseline);
         Run("N2: Notification session survives 4+ transient E_FAILs and cleans up on OnStateChanged(Expired)", TestN2NotificationSessionTransientSurvivalAndExpiredCallback);
@@ -1145,6 +1147,151 @@ internal static class Program
         {
             releaseLoader.Set();
             TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestAppIconCacheExponentialBackoffAndPermanentCap()
+    {
+        const string iconlessExe = @"C:\Apps\IconlessProcess.exe";
+        var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        int loadCalls = 0;
+
+        var iconCache = new AppIconCache(
+            _ =>
+            {
+                int call = Interlocked.Increment(ref loadCalls);
+                if (call == 2)
+                {
+                    throw new InvalidOperationException("Simulated loader failure");
+                }
+                return null;
+            },
+            () => now);
+
+        AssertTrue(iconCache.ShouldRetryLoad(iconlessExe), "Uncached path should be eligible for initial load");
+
+        // Attempt 1 (initial failure): 30s backoff
+        var first = iconCache.GetIconAsync(iconlessExe).GetAwaiter().GetResult();
+        AssertTrue(first == null, "Initial null load should return null");
+        AssertEqual(1, Volatile.Read(ref loadCalls), "Initial load should invoke loader once");
+        AssertTrue(!iconCache.ShouldRetryLoad(iconlessExe), "Should not retry immediately after failure 1");
+
+        now = now.AddSeconds(29);
+        AssertTrue(!iconCache.ShouldRetryLoad(iconlessExe), "Should not retry before 30s backoff elapses");
+        AssertTrue(iconCache.GetIconAsync(iconlessExe).GetAwaiter().GetResult() == null, "Cached negative entry should return null before 30s");
+        AssertEqual(1, Volatile.Read(ref loadCalls), "Loader must not run before 30s backoff elapses");
+
+        now = now.AddSeconds(1); // t = 30s
+        AssertTrue(iconCache.ShouldRetryLoad(iconlessExe), "Should allow retry 1 at 30s");
+
+        // Attempt 2 (retry 1 throws): 60s backoff
+        var second = iconCache.GetIconAsync(iconlessExe).GetAwaiter().GetResult();
+        AssertTrue(second == null, "Exception during load should resolve to null");
+        AssertEqual(2, Volatile.Read(ref loadCalls), "Retry 1 should invoke loader");
+        AssertTrue(!iconCache.ShouldRetryLoad(iconlessExe), "Should not retry immediately after failure 2");
+
+        now = now.AddSeconds(59); // t = 89s
+        AssertTrue(!iconCache.ShouldRetryLoad(iconlessExe), "Should not retry before 60s backoff elapses");
+        AssertTrue(iconCache.GetIconAsync(iconlessExe).GetAwaiter().GetResult() == null, "Cached negative entry should return null before 60s");
+        AssertEqual(2, Volatile.Read(ref loadCalls), "Loader must not run before 60s backoff elapses");
+
+        now = now.AddSeconds(1); // t = 90s
+        AssertTrue(iconCache.ShouldRetryLoad(iconlessExe), "Should allow retry 2 at +60s");
+
+        // Attempt 3 (retry 2 returns null): 120s backoff
+        var third = iconCache.GetIconAsync(iconlessExe).GetAwaiter().GetResult();
+        AssertTrue(third == null, "Retry 2 null load should return null");
+        AssertEqual(3, Volatile.Read(ref loadCalls), "Retry 2 should invoke loader");
+        AssertTrue(!iconCache.ShouldRetryLoad(iconlessExe), "Should not retry immediately after failure 3");
+
+        now = now.AddSeconds(119); // t = 209s
+        AssertTrue(!iconCache.ShouldRetryLoad(iconlessExe), "Should not retry before 120s backoff elapses");
+        AssertTrue(iconCache.GetIconAsync(iconlessExe).GetAwaiter().GetResult() == null, "Cached negative entry should return null before 120s");
+        AssertEqual(3, Volatile.Read(ref loadCalls), "Loader must not run before 120s backoff elapses");
+
+        now = now.AddSeconds(1); // t = 210s
+        AssertTrue(iconCache.ShouldRetryLoad(iconlessExe), "Should allow retry 3 at +120s");
+
+        // Attempt 4 (retry 3 returns null): reaches cap -> permanent negative cache until LRU eviction
+        var fourth = iconCache.GetIconAsync(iconlessExe).GetAwaiter().GetResult();
+        AssertTrue(fourth == null, "Retry 3 null load should return null");
+        AssertEqual(4, Volatile.Read(ref loadCalls), "Retry 3 should invoke loader");
+        AssertTrue(!iconCache.ShouldRetryLoad(iconlessExe), "Should stop retrying after max retries");
+
+        now = now.AddDays(365);
+        AssertTrue(!iconCache.ShouldRetryLoad(iconlessExe), "Permanently capped path must stay non-retriable even after long elapsed time");
+        AssertTrue(iconCache.GetIconAsync(iconlessExe).GetAwaiter().GetResult() == null, "Permanently capped path must return cached null");
+        AssertEqual(4, Volatile.Read(ref loadCalls), "Permanently capped path must never invoke loader again");
+    }
+
+    private static void TestAppIconCacheLateRecoveryAndInFlightDeduplication()
+    {
+        var fakeIcon = BitmapSource.Create(
+            1, 1, 96, 96,
+            PixelFormats.Bgra32,
+            null,
+            new byte[] { 0, 255, 0, 255 },
+            4);
+        fakeIcon.Freeze();
+
+        const string recoveringExe = @"C:\Apps\RecoveringApp.exe";
+        var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        int loadCalls = 0;
+        using var retryStarted = new ManualResetEventSlim(false);
+        using var releaseRetry = new ManualResetEventSlim(false);
+
+        var iconCache = new AppIconCache(
+            _ =>
+            {
+                int call = Interlocked.Increment(ref loadCalls);
+                if (call == 1)
+                {
+                    return null;
+                }
+
+                retryStarted.Set();
+                releaseRetry.Wait(TimeSpan.FromSeconds(5));
+                return fakeIcon;
+            },
+            () => now);
+
+        try
+        {
+            // Initial load fails
+            var first = iconCache.GetIconAsync(recoveringExe).GetAwaiter().GetResult();
+            AssertTrue(first == null, "Initial load should return null");
+            AssertEqual(1, Volatile.Read(ref loadCalls), "Initial load should invoke loader once");
+            AssertTrue(!iconCache.ShouldRetryLoad(recoveringExe), "Backoff should block immediate retry");
+
+            // Advance past 30s backoff and trigger two concurrent retries (R10 deduplication)
+            now = now.AddSeconds(30);
+            AssertTrue(iconCache.ShouldRetryLoad(recoveringExe), "Retry should be allowed after 30s");
+
+            var retryTask1 = iconCache.GetIconAsync(recoveringExe);
+            AssertTrue(retryStarted.Wait(TimeSpan.FromSeconds(5)), "Retry loader should start");
+            var retryTask2 = iconCache.GetIconAsync(recoveringExe);
+
+            releaseRetry.Set();
+            var recovered1 = retryTask1.GetAwaiter().GetResult();
+            var recovered2 = retryTask2.GetAwaiter().GetResult();
+
+            AssertTrue(ReferenceEquals(fakeIcon, recovered1), "First concurrent retry waiter must receive recovered icon");
+            AssertTrue(ReferenceEquals(fakeIcon, recovered2), "Second concurrent retry waiter must receive recovered icon");
+            AssertEqual(2, Volatile.Read(ref loadCalls), "Concurrent retries must be deduplicated into a single loader call");
+
+            // Verify recovered icon is cached and stays valid without re-loading
+            AssertTrue(ReferenceEquals(fakeIcon, iconCache.TryGetCachedIcon(recoveringExe)), "TryGetCachedIcon should return recovered icon");
+            AssertTrue(!iconCache.ShouldRetryLoad(recoveringExe), "ShouldRetryLoad must be false after recovery");
+
+            now = now.AddDays(7);
+            AssertTrue(!iconCache.ShouldRetryLoad(recoveringExe), "Recovered icon must remain cached without retry");
+            var cachedAgain = iconCache.GetIconAsync(recoveringExe).GetAwaiter().GetResult();
+            AssertTrue(ReferenceEquals(fakeIcon, cachedAgain), "GetIconAsync should return cached recovered icon");
+            AssertEqual(2, Volatile.Read(ref loadCalls), "Recovered cached icon must not re-invoke loader");
+        }
+        finally
+        {
+            releaseRetry.Set();
         }
     }
 

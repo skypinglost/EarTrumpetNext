@@ -15,23 +15,32 @@ public sealed class AppIconCache
     private const uint CoInitApartmentThreaded = 0x2;
     private const int MaxCacheEntries = 128;
     internal static readonly TimeSpan FailureRetryTtl = TimeSpan.FromSeconds(30);
-    private static readonly object ShellFallbackLock = new();
+    internal const int MaxFailureRetries = 3;
+    private static readonly TimeSpan ShellWorkerIdleTimeout = TimeSpan.FromSeconds(30);
+    private static readonly ShellFallbackStaWorker ShellFallbackWorker = new(ShellWorkerIdleTimeout);
 
-    private sealed record CacheEntry(ImageSource? Icon, DateTime CachedAtUtc, long LastAccessTicks);
+    private sealed record CacheEntry(
+        ImageSource? Icon,
+        DateTime CachedAtUtc,
+        long LastAccessTicks,
+        int FailureCount,
+        DateTime NextRetryUtc);
 
     private readonly ConcurrentDictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<ImageSource?>> _inFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _concurrencyGate = new(4, 4);
-    private readonly Func<string, ImageSource?> _iconLoader;
+    private readonly Func<string, ImageSource?>? _customIconLoader;
+    private readonly Func<DateTime> _utcNowProvider;
 
     public AppIconCache()
-        : this(LoadIcon)
+        : this(null, null)
     {
     }
 
-    internal AppIconCache(Func<string, ImageSource?> iconLoader)
+    internal AppIconCache(Func<string, ImageSource?>? iconLoader, Func<DateTime>? utcNowProvider = null)
     {
-        _iconLoader = iconLoader ?? LoadIcon;
+        _customIconLoader = iconLoader;
+        _utcNowProvider = utcNowProvider ?? (() => DateTime.UtcNow);
     }
 
     public ImageSource? TryGetCachedIcon(string? executablePath)
@@ -43,9 +52,10 @@ public sealed class AppIconCache
 
         if (_cache.TryGetValue(executablePath, out var entry))
         {
-            if (entry.Icon != null || (DateTime.UtcNow - entry.CachedAtUtc) < FailureRetryTtl)
+            var now = _utcNowProvider();
+            if (entry.Icon != null || entry.NextRetryUtc == DateTime.MaxValue || now < entry.NextRetryUtc)
             {
-                _cache[executablePath] = entry with { LastAccessTicks = DateTime.UtcNow.Ticks };
+                _cache[executablePath] = entry with { LastAccessTicks = now.Ticks };
                 return entry.Icon;
             }
         }
@@ -65,7 +75,9 @@ public sealed class AppIconCache
             return true;
         }
 
-        return entry.Icon == null && (DateTime.UtcNow - entry.CachedAtUtc) >= FailureRetryTtl;
+        return entry.Icon == null &&
+               entry.NextRetryUtc != DateTime.MaxValue &&
+               _utcNowProvider() >= entry.NextRetryUtc;
     }
 
     public Task<ImageSource?> GetIconAsync(string? executablePath)
@@ -77,9 +89,10 @@ public sealed class AppIconCache
 
         if (_cache.TryGetValue(executablePath, out var entry))
         {
-            if (entry.Icon != null || (DateTime.UtcNow - entry.CachedAtUtc) < FailureRetryTtl)
+            var now = _utcNowProvider();
+            if (entry.Icon != null || entry.NextRetryUtc == DateTime.MaxValue || now < entry.NextRetryUtc)
             {
-                _cache[executablePath] = entry with { LastAccessTicks = DateTime.UtcNow.Ticks };
+                _cache[executablePath] = entry with { LastAccessTicks = now.Ticks };
                 return Task.FromResult(entry.Icon);
             }
         }
@@ -104,10 +117,21 @@ public sealed class AppIconCache
             await _concurrencyGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                var icon = await Task.Run(() => _iconLoader(path)).ConfigureAwait(false);
+                ImageSource? icon;
+                try
+                {
+                    icon = await LoadIconAsyncCore(path).ConfigureAwait(false);
+                }
+                catch
+                {
+                    icon = null;
+                }
+
                 EvictIfNeeded();
-                var now = DateTime.UtcNow;
-                _cache[path] = new CacheEntry(icon, now, now.Ticks);
+                var now = _utcNowProvider();
+                _cache[path] = icon != null
+                    ? new CacheEntry(icon, now, now.Ticks, 0, DateTime.MaxValue)
+                    : CreateFailureEntry(path, now);
                 tcs.TrySetResult(icon);
             }
             finally
@@ -123,6 +147,27 @@ public sealed class AppIconCache
         {
             _inFlight.TryRemove(new KeyValuePair<string, TaskCompletionSource<ImageSource?>>(path, tcs));
         }
+    }
+
+    private CacheEntry CreateFailureEntry(string path, DateTime now)
+    {
+        int previousFailures = _cache.TryGetValue(path, out var existing) && existing.Icon == null
+            ? existing.FailureCount
+            : 0;
+        int failureCount = previousFailures + 1;
+        DateTime nextRetryUtc = ComputeNextRetryUtc(now, failureCount);
+        return new CacheEntry(null, now, now.Ticks, failureCount, nextRetryUtc);
+    }
+
+    private static DateTime ComputeNextRetryUtc(DateTime now, int failureCount)
+    {
+        if (failureCount > MaxFailureRetries)
+        {
+            return DateTime.MaxValue;
+        }
+
+        var delay = TimeSpan.FromTicks(FailureRetryTtl.Ticks << (failureCount - 1));
+        return delay >= DateTime.MaxValue - now ? DateTime.MaxValue : now + delay;
     }
 
     private void EvictIfNeeded()
@@ -145,22 +190,36 @@ public sealed class AppIconCache
         }
     }
 
-    private static ImageSource? LoadIcon(string path)
+    private async Task<ImageSource?> LoadIconAsyncCore(string path)
     {
-        if (!File.Exists(path))
+        if (_customIconLoader != null)
+        {
+            return await Task.Run(() => _customIconLoader(path)).ConfigureAwait(false);
+        }
+
+        var (exists, extracted) = await Task.Run(() =>
+        {
+            if (!File.Exists(path))
+            {
+                return (false, (ImageSource?)null);
+            }
+
+            // Fast, pure Win32 icon extraction without COM/STA requirements.
+            return (true, TryExtractIconEx(path));
+        }).ConfigureAwait(false);
+
+        if (!exists)
         {
             return null;
         }
 
-        // Fast, pure Win32 icon extraction without COM/STA requirements.
-        var extracted = TryExtractIconEx(path);
         if (extracted != null)
         {
             return extracted;
         }
 
-        // Fallback to SHGetFileInfoW on a serialized STA thread to avoid MTA concurrency failures.
-        return LoadIconViaShellFallback(path);
+        // Fallback to SHGetFileInfoW on a lazy reusable STA worker without blocking a ThreadPool worker.
+        return await ShellFallbackWorker.EnqueueAsync(path).ConfigureAwait(false);
     }
 
     private static ImageSource? TryExtractIconEx(string path)
@@ -188,70 +247,184 @@ public sealed class AppIconCache
         }
     }
 
-    private static ImageSource? LoadIconViaShellFallback(string path)
-    {
-        lock (ShellFallbackLock)
-        {
-            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
-            {
-                return LoadIconWithShGetFileInfoCore(path);
-            }
-
-            ImageSource? result = null;
-            var staThread = new Thread(() =>
-            {
-                try
-                {
-                    result = LoadIconWithShGetFileInfoCore(path);
-                }
-                catch
-                {
-                    result = null;
-                }
-            })
-            {
-                IsBackground = true,
-                Name = "EarTrumpetNext.IconShellFallback"
-            };
-            staThread.SetApartmentState(ApartmentState.STA);
-            staThread.Start();
-            staThread.Join();
-            return result;
-        }
-    }
-
     private static ImageSource? LoadIconWithShGetFileInfoCore(string path)
     {
-        int hr = CoInitializeEx(IntPtr.Zero, CoInitApartmentThreaded);
-        bool shouldUninitialize = hr >= 0;
+        var shfi = new ShFileInfo();
+        IntPtr res = SHGetFileInfoW(path, 0, ref shfi, (uint)Marshal.SizeOf<ShFileInfo>(), ShgfiIcon | ShgfiLargeIcon);
+        if (shfi.HIcon == IntPtr.Zero)
+        {
+            return null;
+        }
+
         try
         {
-            var shfi = new ShFileInfo();
-            IntPtr res = SHGetFileInfoW(path, 0, ref shfi, (uint)Marshal.SizeOf<ShFileInfo>(), ShgfiIcon | ShgfiLargeIcon);
-            if (shfi.HIcon == IntPtr.Zero)
+            if (res == IntPtr.Zero)
             {
                 return null;
             }
 
-            try
-            {
-                if (res == IntPtr.Zero)
-                {
-                    return null;
-                }
-
-                return CreateBitmapSourceFromHIcon(shfi.HIcon);
-            }
-            finally
-            {
-                DestroyIcon(shfi.HIcon);
-            }
+            return CreateBitmapSourceFromHIcon(shfi.HIcon);
         }
         finally
         {
-            if (shouldUninitialize)
+            DestroyIcon(shfi.HIcon);
+        }
+    }
+
+    private sealed class ShellFallbackStaWorker
+    {
+        private readonly record struct WorkItem(string Path, TaskCompletionSource<ImageSource?> Completion);
+
+        private readonly object _sync = new();
+        private readonly Queue<WorkItem> _queue = new();
+        private readonly TimeSpan _idleTimeout;
+        private Thread? _workerThread;
+
+        public ShellFallbackStaWorker(TimeSpan idleTimeout)
+        {
+            _idleTimeout = idleTimeout;
+        }
+
+        public Task<ImageSource?> EnqueueAsync(string path)
+        {
+            var tcs = new TaskCompletionSource<ImageSource?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Thread? threadToStart = null;
+
+            lock (_sync)
             {
-                CoUninitialize();
+                _queue.Enqueue(new WorkItem(path, tcs));
+                if (_workerThread == null)
+                {
+                    var thread = new Thread(RunWorkerLoop)
+                    {
+                        IsBackground = true,
+                        Name = "EarTrumpetNext.IconShellFallback"
+                    };
+                    thread.SetApartmentState(ApartmentState.STA);
+                    _workerThread = thread;
+                    threadToStart = thread;
+                }
+                else
+                {
+                    Monitor.Pulse(_sync);
+                }
+            }
+
+            if (threadToStart != null)
+            {
+                try
+                {
+                    threadToStart.Start();
+                }
+                catch
+                {
+                    List<WorkItem>? failed = null;
+                    lock (_sync)
+                    {
+                        if (ReferenceEquals(_workerThread, threadToStart))
+                        {
+                            _workerThread = null;
+                            if (_queue.Count > 0)
+                            {
+                                failed = new List<WorkItem>(_queue.Count);
+                                while (_queue.Count > 0)
+                                {
+                                    failed.Add(_queue.Dequeue());
+                                }
+                            }
+                        }
+                    }
+
+                    if (failed != null)
+                    {
+                        foreach (var item in failed)
+                        {
+                            item.Completion.TrySetResult(null);
+                        }
+                    }
+                }
+            }
+
+            return tcs.Task;
+        }
+
+        private void RunWorkerLoop()
+        {
+            int hr = CoInitializeEx(IntPtr.Zero, CoInitApartmentThreaded);
+            bool shouldUninitialize = hr >= 0;
+            try
+            {
+                while (true)
+                {
+                    WorkItem item;
+                    lock (_sync)
+                    {
+                        if (_queue.Count == 0)
+                        {
+                            long deadlineTicks = Environment.TickCount64 + (long)_idleTimeout.TotalMilliseconds;
+                            while (_queue.Count == 0)
+                            {
+                                long remainingMs = deadlineTicks - Environment.TickCount64;
+                                if (remainingMs <= 0)
+                                {
+                                    if (ReferenceEquals(_workerThread, Thread.CurrentThread))
+                                    {
+                                        _workerThread = null;
+                                    }
+                                    return;
+                                }
+
+                                Monitor.Wait(_sync, (int)Math.Min(remainingMs, int.MaxValue));
+                            }
+                        }
+
+                        item = _queue.Dequeue();
+                    }
+
+                    ImageSource? result = null;
+                    try
+                    {
+                        result = LoadIconWithShGetFileInfoCore(item.Path);
+                    }
+                    catch
+                    {
+                        result = null;
+                    }
+
+                    item.Completion.TrySetResult(result);
+                }
+            }
+            finally
+            {
+                List<WorkItem>? stranded = null;
+                lock (_sync)
+                {
+                    if (ReferenceEquals(_workerThread, Thread.CurrentThread))
+                    {
+                        _workerThread = null;
+                        if (_queue.Count > 0)
+                        {
+                            stranded = new List<WorkItem>(_queue.Count);
+                            while (_queue.Count > 0)
+                            {
+                                stranded.Add(_queue.Dequeue());
+                            }
+                        }
+                    }
+                }
+
+                if (stranded != null)
+                {
+                    foreach (var item in stranded)
+                    {
+                        item.Completion.TrySetResult(null);
+                    }
+                }
+
+                if (shouldUninitialize)
+                {
+                    CoUninitialize();
+                }
             }
         }
     }
