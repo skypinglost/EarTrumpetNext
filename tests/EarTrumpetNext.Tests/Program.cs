@@ -6,6 +6,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using EarTrumpetNext.App.Services;
 using EarTrumpetNext.App.ViewModels;
+using EarTrumpetNext.App.Views;
 using EarTrumpetNext.Audio;
 using EarTrumpetNext.Audio.Interop;
 using EarTrumpetNext.Audio.Models;
@@ -69,6 +70,9 @@ internal static class Program
         Run("R19: Device/Session mute failure rolls back UI IsMuted to snapshot and reports error", TestR19MuteFailureRollsBackUiAndReportsError);
         Run("R20: FlyoutViewModel/AudioDeviceViewModel tolerate duplicate keys and guard post-Dispose callbacks", TestR20DuplicateKeysAndDisposeCallbackGuards);
         Run("R21: SettingsService disk write failure rolls back Current and suppresses SettingsChanged", TestR21SettingsSaveFailureRollsBackAndSuppressesEvent);
+        Run("ThemeService: Coalesces preference dispatches, allows mid-reload follow-up, and guards Dispose", TestThemeServiceCoalescing);
+        Run("ThemeService: ShouldReloadTheme forces initial apply, suppresses no-ops, and detects single-field changes", TestThemeServiceChangeDetection);
+        Run("FlyoutWindow: Defers hidden backdrop updates until ShowFlyout and clears dirty flag on SourceInitialized", TestFlyoutWindowDeferredBackdropStateTransitions);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -2216,6 +2220,169 @@ internal static class Program
         {
             TryDeleteDir(tempDir);
         }
+    }
+
+    private static void TestThemeServiceCoalescing()
+    {
+        using var service = new ThemeService();
+        var queue = new Queue<Action>();
+        int reloadCount = 0;
+
+        // Burst of 3 preference notifications before UI dispatcher runs -> only 1 dispatch queued
+        AssertTrue(service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++), "First broadcast should schedule a dispatch");
+        AssertTrue(!service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++), "Second burst broadcast should be coalesced");
+        AssertTrue(!service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++), "Third burst broadcast should be coalesced");
+        AssertEqual(1, queue.Count, "Burst should queue exactly one UI dispatch");
+
+        // Mid-reload broadcast schedules exactly one follow-up pass because flag is reset before reload runs
+        bool midReloadFirstScheduled = false;
+        bool midReloadSecondScheduled = true;
+        var firstCallback = queue.Dequeue();
+        firstCallback();
+        AssertEqual(1, reloadCount, "First queued dispatch should invoke reload once");
+
+        AssertTrue(service.TryScheduleThemeReload(queue.Enqueue, () =>
+        {
+            reloadCount++;
+            midReloadFirstScheduled = service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++);
+            midReloadSecondScheduled = service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++);
+        }), "New broadcast after completion should schedule");
+        AssertEqual(1, queue.Count, "Should have one queued callback");
+
+        queue.Dequeue()();
+        AssertEqual(2, reloadCount, "Outer reload should have executed");
+        AssertTrue(midReloadFirstScheduled, "Broadcast arriving mid-reload must schedule a follow-up pass");
+        AssertTrue(!midReloadSecondScheduled, "Second mid-reload broadcast must coalesce into the follow-up pass");
+        AssertEqual(1, queue.Count, "Exactly one follow-up dispatch should be queued");
+
+        queue.Dequeue()();
+        AssertEqual(3, reloadCount, "Follow-up dispatch should invoke reload once");
+        AssertEqual(0, queue.Count, "Queue should now be empty");
+
+        // If dispatch throws, the flag must be reset so subsequent broadcasts are not permanently blocked
+        bool threw = false;
+        try
+        {
+            service.TryScheduleThemeReload(_ => throw new InvalidOperationException("dispatch failed"), () => reloadCount++);
+        }
+        catch (InvalidOperationException)
+        {
+            threw = true;
+        }
+        AssertTrue(threw, "Dispatch exception should propagate");
+        AssertTrue(service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++),
+            "Coalescing flag must reset if dispatch throws");
+        AssertEqual(1, queue.Count, "Recovery schedule should queue one callback");
+
+        // Dispose prevents queued callback from executing reload and rejects new schedules
+        service.Dispose();
+        queue.Dequeue()();
+        AssertEqual(3, reloadCount, "Queued callback must not run reload after Dispose");
+        AssertTrue(!service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++),
+            "TryScheduleThemeReload must return false after Dispose");
+    }
+
+    private static void TestThemeServiceChangeDetection()
+    {
+        var accentA = Color.FromRgb(0x00, 0x67, 0xC0);
+        var accentB = Color.FromRgb(0x60, 0xCD, 0xFF);
+
+        // Initial apply must always reload even when incoming values match current/default values
+        AssertTrue(
+            ThemeService.ShouldReloadTheme(
+                hasAppliedTheme: false,
+                currentTaskbarLight: false,
+                currentLight: false,
+                currentAccent: accentA,
+                nextTaskbarLight: false,
+                nextLight: false,
+                nextAccent: accentA),
+            "Initial apply must reload even when values match defaults");
+
+        // Unchanged values after initial apply must be suppressed
+        AssertTrue(
+            !ThemeService.ShouldReloadTheme(
+                hasAppliedTheme: true,
+                currentTaskbarLight: true,
+                currentLight: false,
+                currentAccent: accentA,
+                nextTaskbarLight: true,
+                nextLight: false,
+                nextAccent: accentA),
+            "Unchanged theme values must suppress reload");
+
+        // Single-field change: IsTaskbarLightTheme
+        AssertTrue(
+            ThemeService.ShouldReloadTheme(
+                hasAppliedTheme: true,
+                currentTaskbarLight: true,
+                currentLight: false,
+                currentAccent: accentA,
+                nextTaskbarLight: false,
+                nextLight: false,
+                nextAccent: accentA),
+            "IsTaskbarLightTheme change must trigger reload");
+
+        // Single-field change: IsLightTheme
+        AssertTrue(
+            ThemeService.ShouldReloadTheme(
+                hasAppliedTheme: true,
+                currentTaskbarLight: true,
+                currentLight: false,
+                currentAccent: accentA,
+                nextTaskbarLight: true,
+                nextLight: true,
+                nextAccent: accentA),
+            "IsLightTheme change must trigger reload");
+
+        // Single-field change: AccentColor
+        AssertTrue(
+            ThemeService.ShouldReloadTheme(
+                hasAppliedTheme: true,
+                currentTaskbarLight: true,
+                currentLight: false,
+                currentAccent: accentA,
+                nextTaskbarLight: true,
+                nextLight: false,
+                nextAccent: accentB),
+            "AccentColor change must trigger reload");
+    }
+
+    private static void TestFlyoutWindowDeferredBackdropStateTransitions()
+    {
+        bool dirty = false;
+
+        // Theme change while hidden defers backdrop and sets dirty flag
+        AssertTrue(!FlyoutWindow.ShouldApplyBackdropOnThemeChanged(isVisible: false, ref dirty),
+            "Hidden flyout must defer backdrop update on ThemeChanged");
+        AssertTrue(dirty, "Hidden flyout must mark backdrop dirty");
+
+        // Repeated theme change while still hidden stays deferred and dirty
+        AssertTrue(!FlyoutWindow.ShouldApplyBackdropOnThemeChanged(isVisible: false, ref dirty),
+            "Repeated ThemeChanged while hidden must stay deferred");
+        AssertTrue(dirty, "Dirty flag must remain set while hidden");
+
+        // ShowFlyout consumes pending update once and clears dirty flag
+        AssertTrue(FlyoutWindow.ConsumePendingBackdropUpdate(ref dirty),
+            "ShowFlyout must apply pending backdrop when dirty");
+        AssertTrue(!dirty, "Dirty flag must be cleared after ShowFlyout consumes it");
+        AssertTrue(!FlyoutWindow.ConsumePendingBackdropUpdate(ref dirty),
+            "Subsequent ShowFlyout without theme change must not re-apply backdrop");
+
+        // Theme change while visible applies immediately and keeps dirty flag clear
+        dirty = true;
+        AssertTrue(FlyoutWindow.ShouldApplyBackdropOnThemeChanged(isVisible: true, ref dirty),
+            "Visible flyout must apply backdrop immediately on ThemeChanged");
+        AssertTrue(!dirty, "Immediate apply on visible flyout must clear dirty flag");
+
+        // SourceInitialized clears any pending dirty flag to avoid duplicate DWM calls
+        AssertTrue(!FlyoutWindow.ShouldApplyBackdropOnThemeChanged(isVisible: false, ref dirty),
+            "ThemeChanged before SourceInitialized marks dirty");
+        AssertTrue(dirty, "Dirty flag should be set prior to SourceInitialized");
+        FlyoutWindow.MarkBackdropAppliedOnSourceInitialized(ref dirty);
+        AssertTrue(!dirty, "SourceInitialized must clear dirty flag");
+        AssertTrue(!FlyoutWindow.ConsumePendingBackdropUpdate(ref dirty),
+            "ShowFlyout after SourceInitialized must not run duplicate backdrop update");
     }
 
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);

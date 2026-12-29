@@ -20,6 +20,7 @@ public partial class FlyoutWindow : Window
     private bool _allowClose;
     private bool _isPreWarming;
     private bool _isPositioning;
+    private bool _backdropDirty;
     private IntPtr _anchorMonitor;
 
     public FlyoutWindow(FlyoutViewModel viewModel, ThemeService themeService)
@@ -31,7 +32,11 @@ public partial class FlyoutWindow : Window
 
         _themeService.ConfigureWindowChrome(this);
 
-        SourceInitialized += (_, _) => _themeService.ApplyWindowBackdrop(this);
+        SourceInitialized += (_, _) =>
+        {
+            MarkBackdropAppliedOnSourceInitialized(ref _backdropDirty);
+            _themeService.ApplyWindowBackdrop(this);
+        };
         SizeChanged += (_, _) =>
         {
             if (IsVisible)
@@ -64,7 +69,38 @@ public partial class FlyoutWindow : Window
 
     private void OnThemeChanged(object? sender, EventArgs e)
     {
-        _themeService.ApplyWindowBackdrop(this);
+        if (ShouldApplyBackdropOnThemeChanged(IsVisible, ref _backdropDirty))
+        {
+            _themeService.ApplyWindowBackdrop(this);
+        }
+    }
+
+    internal static bool ShouldApplyBackdropOnThemeChanged(bool isVisible, ref bool backdropDirty)
+    {
+        if (isVisible)
+        {
+            backdropDirty = false;
+            return true;
+        }
+
+        backdropDirty = true;
+        return false;
+    }
+
+    internal static bool ConsumePendingBackdropUpdate(ref bool backdropDirty)
+    {
+        if (!backdropDirty)
+        {
+            return false;
+        }
+
+        backdropDirty = false;
+        return true;
+    }
+
+    internal static void MarkBackdropAppliedOnSourceInitialized(ref bool backdropDirty)
+    {
+        backdropDirty = false;
     }
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
@@ -136,6 +172,10 @@ public partial class FlyoutWindow : Window
         _viewModel.OnFlyoutOpened();
         UpdateLayout();
         PositionNearTrayGuarded();
+        if (ConsumePendingBackdropUpdate(ref _backdropDirty))
+        {
+            _themeService.ApplyWindowBackdrop(this);
+        }
         Show();
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd != IntPtr.Zero)
