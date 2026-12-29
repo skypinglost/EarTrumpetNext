@@ -33,6 +33,17 @@ public sealed class AudioDeviceViewModel : ObservableObject
     private long _lastCompletedVolumePushSequence;
     private double? _lastSnapshotVolumePercent;
     private bool? _lastSnapshotMuted;
+    private readonly Dictionary<string, AudioSessionViewModel> _sessionsByKey = new(StringComparer.Ordinal);
+    private readonly List<AudioSessionSnapshot> _filteredSessions = new();
+    private readonly HashSet<string> _incomingSessionKeys = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _seenSessionKeys = new(StringComparer.Ordinal);
+    private AudioDeviceSnapshot? _lastSnapshot;
+    private IReadOnlyList<AudioSessionSnapshot>? _lastSessions;
+    private bool _lastIsRoutingSupported;
+    private bool _lastShowInactiveSessions;
+
+    internal int AllDevicesIndex { get; set; } = -1;
+    internal int VisibleDevicesIndex { get; set; } = -1;
 
     public string DeviceId { get; }
 
@@ -249,9 +260,21 @@ public sealed class AudioDeviceViewModel : ObservableObject
 
     public void UpdateFrom(AudioDeviceSnapshot snapshot, bool isRoutingSupported)
     {
+        bool isHidden = _settings.IsDeviceHidden(DeviceId);
+        bool showInactive = _settings.Current.ShowInactiveSessions;
+
+        if (ReferenceEquals(_lastSnapshot, snapshot) &&
+            _lastIsRoutingSupported == isRoutingSupported &&
+            _isHidden == isHidden &&
+            _lastShowInactiveSessions == showInactive &&
+            !HasActiveVolumePush)
+        {
+            return;
+        }
+
         FriendlyName = snapshot.FriendlyName;
         IsDefaultMultimedia = snapshot.IsDefaultMultimedia;
-        IsHidden = _settings.IsDeviceHidden(DeviceId);
+        IsHidden = isHidden;
         IsVolumeAvailable = snapshot.IsVolumeAvailable;
         IsMuteAvailable = snapshot.IsMuteAvailable;
 
@@ -286,58 +309,91 @@ public sealed class AudioDeviceViewModel : ObservableObject
             _suppressAudioPush = false;
         }
 
-        ReconcileSessions(snapshot.Sessions, isRoutingSupported);
+        if (!ReferenceEquals(_lastSessions, snapshot.Sessions) ||
+            _lastIsRoutingSupported != isRoutingSupported ||
+            _lastShowInactiveSessions != showInactive)
+        {
+            ReconcileSessions(snapshot.Sessions, isRoutingSupported, showInactive);
+            _lastSessions = snapshot.Sessions;
+        }
+
+        _lastIsRoutingSupported = isRoutingSupported;
+        _lastShowInactiveSessions = showInactive;
+        _lastSnapshot = HasActiveVolumePush ? null : snapshot;
     }
 
-    private void ReconcileSessions(IReadOnlyList<AudioSessionSnapshot> incoming, bool isRoutingSupported)
+    private void ReconcileSessions(IReadOnlyList<AudioSessionSnapshot> incoming, bool isRoutingSupported, bool showInactive)
     {
-        bool showInactive = _settings.Current.ShowInactiveSessions;
-        var filtered = showInactive
-            ? incoming
-            : incoming.Where(s => s.State == AudioSessionVisualState.Active || s.IsSystemSounds).ToList();
+        bool hadSessions = Sessions.Count > 0;
+        IReadOnlyList<AudioSessionSnapshot> filtered;
+        if (showInactive)
+        {
+            filtered = incoming;
+        }
+        else
+        {
+            _filteredSessions.Clear();
+            for (int i = 0; i < incoming.Count; i++)
+            {
+                var s = incoming[i];
+                if (s.State == AudioSessionVisualState.Active || s.IsSystemSounds)
+                {
+                    _filteredSessions.Add(s);
+                }
+            }
+            filtered = _filteredSessions;
+        }
 
         // M04: Match existing rows by stable GroupKey so multi-stream apps don't jump or lose focus
-        var existingByKey = new Dictionary<string, AudioSessionViewModel>(StringComparer.Ordinal);
-        foreach (var session in Sessions)
+        _incomingSessionKeys.Clear();
+        for (int i = 0; i < filtered.Count; i++)
         {
-            existingByKey.TryAdd(session.GroupKey, session);
+            var snap = filtered[i];
+            _incomingSessionKeys.Add(string.IsNullOrWhiteSpace(snap.GroupKey) ? snap.InstanceId : snap.GroupKey);
         }
-        var incomingKeys = new HashSet<string>(
-            filtered.Select(s => string.IsNullOrWhiteSpace(s.GroupKey) ? s.InstanceId : s.GroupKey),
-            StringComparer.Ordinal);
 
         // Remove gone sessions
+        bool removedAny = false;
         for (int i = Sessions.Count - 1; i >= 0; i--)
         {
-            if (!incomingKeys.Contains(Sessions[i].GroupKey))
+            var session = Sessions[i];
+            if (!_incomingSessionKeys.Contains(session.GroupKey))
             {
+                _sessionsByKey.Remove(session.GroupKey);
+                session.SessionListIndex = -1;
                 Sessions.RemoveAt(i);
+                removedAny = true;
             }
+        }
+        if (removedAny)
+        {
+            RefreshSessionIndices(0, Sessions.Count - 1);
         }
 
         // Update or insert in order
         int targetIndex = 0;
-        var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+        _seenSessionKeys.Clear();
         for (int i = 0; i < filtered.Count; i++)
         {
             var snap = filtered[i];
             string key = string.IsNullOrWhiteSpace(snap.GroupKey) ? snap.InstanceId : snap.GroupKey;
-            if (!seenKeys.Add(key))
+            if (!_seenSessionKeys.Add(key))
             {
-                if (existingByKey.TryGetValue(key, out var dupExisting))
+                if (_sessionsByKey.TryGetValue(key, out var dupExisting))
                 {
                     dupExisting.UpdateFrom(snap, isRoutingSupported);
                 }
                 continue;
             }
 
-            if (existingByKey.TryGetValue(key, out var existing))
+            if (_sessionsByKey.TryGetValue(key, out var existing))
             {
                 existing.UpdateFrom(snap, isRoutingSupported);
-                int currentIndex = Sessions.IndexOf(existing);
+                int currentIndex = existing.SessionListIndex;
                 if (currentIndex >= 0 && currentIndex != targetIndex && targetIndex < Sessions.Count)
                 {
                     Sessions.Move(currentIndex, targetIndex);
+                    RefreshSessionIndices(Math.Min(currentIndex, targetIndex), Math.Max(currentIndex, targetIndex));
                 }
             }
             else
@@ -351,21 +407,38 @@ public sealed class AudioDeviceViewModel : ObservableObject
                     _reportTransientError,
                     _updatePeakMeterTargets);
 
-                existingByKey[key] = created;
+                _sessionsByKey[key] = created;
                 if (targetIndex <= Sessions.Count)
                 {
                     Sessions.Insert(targetIndex, created);
+                    RefreshSessionIndices(targetIndex, Sessions.Count - 1);
                 }
                 else
                 {
                     Sessions.Add(created);
+                    created.SessionListIndex = Sessions.Count - 1;
                 }
             }
 
             targetIndex++;
         }
 
-        OnPropertyChanged(nameof(HasSessions));
+        _filteredSessions.Clear();
+        _incomingSessionKeys.Clear();
+        _seenSessionKeys.Clear();
+
+        if ((Sessions.Count > 0) != hadSessions)
+        {
+            OnPropertyChanged(nameof(HasSessions));
+        }
+    }
+
+    private void RefreshSessionIndices(int startIndex, int endIndex)
+    {
+        for (int i = startIndex; i <= endIndex; i++)
+        {
+            Sessions[i].SessionListIndex = i;
+        }
     }
 
     public void ApplyPeaks(AudioPeakSnapshot peaks)
