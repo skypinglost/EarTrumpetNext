@@ -50,6 +50,9 @@ internal static class Program
         Run("F10: Concurrent AudioEngine.DisposeAsync calls all complete cleanly without exceptions", TestF10ConcurrentDisposeAsync);
         Run("F11: SettingsService.Save returns false when startup registry write succeeds but read-back fails", TestF11SettingsSaveReadBackFailureReturnsFalse);
         Run("F12: Shared EXE empty-icon rows adopt cached or asynchronously loaded icon", TestF12SharedExeIconCacheAdoption);
+        Run("AppIconCache: Failures back off, stop after three retries and reset on success", TestIconRetryBackoff);
+        Run("AppIconCache: Negative hits do not refresh LRU position", TestNegativeIconEviction);
+        Run("ShellFallbackStaWorker: STA reuse, failure isolation and idle restart", TestShellFallbackStaWorker);
         Run("F13: FlyoutPositioner.ComputeLayoutBounds clamps dimensions for tiny work areas", TestF13FlyoutPositionerSmallScreenBounds);
         Run("N1: Transient GetProcessId failure preserves trusted raw session baseline and group", TestN1TransientGetProcessIdPreservesBaseline);
         Run("N2: Notification session survives 4+ transient E_FAILs and cleans up on OnStateChanged(Expired)", TestN2NotificationSessionTransientSurvivalAndExpiredCallback);
@@ -1330,7 +1333,133 @@ internal static class Program
         }
     }
 
-    private static void TestF12SharedExeIconCacheAdoption()
+    private static void TestIconRetryBackoff()
+    {
+        const string missing = "missing.exe";
+        const string transient = "transient.exe";
+        var now = DateTime.UnixEpoch;
+        var icon = CreateFrozenIcon();
+        int attempts = 0;
+        bool recovered = false;
+        var cache = new AppIconCache(path =>
+        {
+            if (path == transient)
+            {
+                return recovered ? icon : null;
+            }
+
+            if (++attempts == 2)
+            {
+                throw new IOException("Transient icon failure");
+            }
+
+            return null;
+        }, () => now);
+
+        foreach (int seconds in new[] { 30, 60, 120 })
+        {
+            AssertTrue(cache.ShouldRetryLoad(missing), "Load should be eligible at the deadline");
+            AssertTrue(cache.GetIconAsync(missing).GetAwaiter().GetResult() == null, "Expected a failed load");
+            var deadline = now.AddSeconds(seconds);
+            var entry = cache.GetEntry(missing) ?? throw new InvalidOperationException("Failure was not cached");
+            AssertEqual(attempts, entry.FailureCount);
+            AssertEqual(deadline, entry.NextRetryUtc);
+
+            now = deadline.AddTicks(-1);
+            AssertTrue(!cache.ShouldRetryLoad(missing), "Retry allowed one tick too early");
+            AssertTrue(cache.GetIconAsync(missing).GetAwaiter().GetResult() == null, "Expected a negative hit");
+            AssertEqual(entry.FailureCount, attempts, "Early lookup invoked the loader");
+            now = deadline;
+        }
+
+        cache.GetIconAsync(missing).GetAwaiter().GetResult();
+        var capped = cache.GetEntry(missing) ?? throw new InvalidOperationException("Missing capped entry");
+        AssertEqual(4, capped.FailureCount);
+        AssertEqual(DateTime.MaxValue, capped.NextRetryUtc);
+
+        cache.GetIconAsync(transient).GetAwaiter().GetResult();
+        AssertEqual<int?>(1, cache.GetEntry(transient)?.FailureCount);
+        recovered = true;
+        now = now.AddSeconds(30);
+        AssertTrue(ReferenceEquals(icon, cache.GetIconAsync(transient).GetAwaiter().GetResult()), "Retry should succeed");
+        AssertEqual<int?>(0, cache.GetEntry(transient)?.FailureCount);
+
+        now = DateTime.MaxValue;
+        AssertTrue(!cache.ShouldRetryLoad(missing), "Capped failures must wait for eviction");
+        cache.GetIconAsync(missing).GetAwaiter().GetResult();
+        AssertEqual(4, attempts, "A capped entry must never load again");
+    }
+
+    private static void TestNegativeIconEviction()
+    {
+        const string missing = "missing.exe";
+        var now = DateTime.UnixEpoch;
+        var icon = CreateFrozenIcon();
+        var cache = new AppIconCache(path => path == missing ? null : icon, () => now);
+        foreach (int seconds in new[] { 0, 30, 60, 120 })
+        {
+            now = now.AddSeconds(seconds);
+            cache.GetIconAsync(missing).GetAwaiter().GetResult();
+        }
+
+        var capped = cache.GetEntry(missing) ?? throw new InvalidOperationException("Missing negative entry");
+        AssertEqual(DateTime.MaxValue, capped.NextRetryUtc);
+        for (int i = 1; i < AppIconCache.MaxCacheEntries; i++)
+        {
+            now = now.AddTicks(1);
+            cache.GetIconAsync($"app{i}.exe").GetAwaiter().GetResult();
+        }
+
+        for (int i = 0; i < 10; i++)
+        {
+            now = now.AddTicks(1);
+            AssertTrue(cache.TryGetCachedIcon(missing) == null, "Expected a synchronous negative hit");
+            AssertTrue(cache.GetIconAsync(missing).GetAwaiter().GetResult() == null, "Expected an async negative hit");
+            AssertTrue(ReferenceEquals(capped, cache.GetEntry(missing)), "Negative hits must not rewrite the entry");
+        }
+
+        // The oldest quarter should include the failure, leaving this first survivor intact.
+        string survivor = $"app{AppIconCache.MaxCacheEntries / 4}.exe";
+        cache.GetIconAsync("new.exe").GetAwaiter().GetResult();
+        AssertTrue(cache.GetEntry(missing) == null && cache.ShouldRetryLoad(missing), "Permanent failure should have been evicted");
+        AssertTrue(ReferenceEquals(icon, cache.TryGetCachedIcon(survivor)), "Valid icon displaced by negative hits");
+    }
+
+    private static void TestShellFallbackStaWorker()
+    {
+        static Thread CaptureThread()
+        {
+            var thread = Thread.CurrentThread;
+            AssertTrue(thread.IsBackground, "Shell worker should run in the background");
+            AssertEqual(ApartmentState.STA, thread.GetApartmentState());
+            return thread;
+        }
+
+        var worker = new ShellFallbackStaWorker(TimeSpan.FromMilliseconds(80));
+        var timeout = TimeSpan.FromSeconds(5);
+        var expected = new IOException("Shell request failed");
+        using var release = new ManualResetEventSlim();
+        var first = worker.RunAsync(() =>
+        {
+            AssertTrue(release.Wait(timeout), "Timed out queuing shell requests");
+            return CaptureThread();
+        });
+        var failed = worker.RunAsync<int>(() => throw expected);
+        var next = worker.RunAsync(CaptureThread);
+        release.Set();
+
+        var original = first.WaitAsync(timeout).GetAwaiter().GetResult();
+        var reused = next.WaitAsync(timeout).GetAwaiter().GetResult();
+        AssertTrue(ReferenceEquals(original, reused), "Worker should survive a failed request");
+        AssertTrue(ReferenceEquals(expected, failed.Exception?.InnerException), "Worker should propagate the original exception");
+        AssertTrue(original.Join(timeout), "Idle shell thread should exit");
+
+        var restarted = worker.RunAsync(CaptureThread).WaitAsync(timeout).GetAwaiter().GetResult();
+        AssertTrue(!ReferenceEquals(original, restarted), "A new request should start a fresh STA thread");
+        AssertTrue(restarted.Join(timeout), "Restarted shell thread should also exit when idle");
+    }
+
+    private static BitmapSource CreateFrozenIcon()
     {
         var fakeIcon = BitmapSource.Create(
             1, 1, 96, 96,
@@ -1339,7 +1468,12 @@ internal static class Program
             new byte[] { 255, 0, 0, 255 },
             4);
         fakeIcon.Freeze();
+        return fakeIcon;
+    }
 
+    private static void TestF12SharedExeIconCacheAdoption()
+    {
+        var fakeIcon = CreateFrozenIcon();
         const string sharedExe = @"C:\Apps\SharedIconApp.exe";
         int loadCalls = 0;
         using var loaderStarted = new ManualResetEventSlim(false);
