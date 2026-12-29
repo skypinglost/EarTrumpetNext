@@ -57,7 +57,6 @@ internal interface IAudioPolicyConfigBridge : IDisposable
 
     int SetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, string? mmDeviceId);
     PersistedRouteQueryResult GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role);
-    int ClearAllPersistedEndpoints();
 }
 
 /// <summary>
@@ -81,7 +80,6 @@ internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
     // followed by 19 methods before SetPersistedDefaultAudioEndpoint.
     private const int SlotSetPersistedDefaultAudioEndpoint = 25;
     private const int SlotGetPersistedDefaultAudioEndpoint = 26;
-    private const int SlotClearAllPersistedApplicationDefaultEndpoints = 27;
 
     private readonly object _syncLock = new();
     private IntPtr _factoryPtr;
@@ -273,33 +271,6 @@ internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
                 {
                     WindowsDeleteString(hstrResult);
                 }
-            }
-        }
-    }
-
-    public int ClearAllPersistedEndpoints()
-    {
-        lock (_syncLock)
-        {
-            if (_disposed || _factoryPtr == IntPtr.Zero)
-            {
-                return InitHResult != 0 ? InitHResult : ENotImpl;
-            }
-
-            try
-            {
-                void** vtable = *(void***)_factoryPtr;
-                if (vtable == null || vtable[SlotClearAllPersistedApplicationDefaultEndpoints] == null)
-                {
-                    return ENotImpl;
-                }
-
-                var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtable[SlotClearAllPersistedApplicationDefaultEndpoints];
-                return fn(_factoryPtr);
-            }
-            catch (Exception ex)
-            {
-                return ex.HResult != 0 ? ex.HResult : EFail;
             }
         }
     }

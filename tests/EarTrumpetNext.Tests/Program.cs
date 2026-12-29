@@ -2814,7 +2814,6 @@ internal static class Program
         public PersistedRouteQueryResult GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role)
             => new(PersistedRouteState.SystemDefault, null, 0);
 
-        public int ClearAllPersistedEndpoints() => 0;
         public void Dispose() { }
 
         public int CountSetCallsForPid(int pid)

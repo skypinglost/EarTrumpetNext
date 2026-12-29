@@ -27,7 +27,6 @@ public sealed class AudioSessionViewModel : ObservableObject
     private readonly Action<string?> _reportTransientError;
 
     private string _displayName = string.Empty;
-    private string _processName = string.Empty;
     private string? _executablePath;
     private string? _inFlightIconPath;
     private ImageSource? _icon;
@@ -36,7 +35,6 @@ public sealed class AudioSessionViewModel : ObservableObject
     private bool _isVolumeAvailable = true;
     private bool _isMuteAvailable = true;
     private double _peakLevel;
-    private bool _isActive;
     private string? _persistedDeviceId;
     private PersistedRouteState _routeState;
     private bool _isSystemSounds;
@@ -74,12 +72,6 @@ public sealed class AudioSessionViewModel : ObservableObject
         }
     }
 
-    public string ProcessName
-    {
-        get => _processName;
-        private set => SetProperty(ref _processName, value);
-    }
-
     public ImageSource? Icon
     {
         get => _icon;
@@ -107,12 +99,6 @@ public sealed class AudioSessionViewModel : ObservableObject
     }
 
     public bool CanRoute => _isRoutingSupported && !IsSystemSounds && GroupedProcessIds.Count > 0;
-
-    public bool IsActive
-    {
-        get => _isActive;
-        private set => SetProperty(ref _isActive, value);
-    }
 
     public string? PersistedDeviceId
     {
@@ -166,7 +152,6 @@ public sealed class AudioSessionViewModel : ObservableObject
             if (SetProperty(ref _isVolumeAvailable, value))
             {
                 OnPropertyChanged(nameof(VolumeText));
-                OnPropertyChanged(nameof(SpeakerGlyph));
             }
         }
     }
@@ -178,7 +163,6 @@ public sealed class AudioSessionViewModel : ObservableObject
         {
             if (SetProperty(ref _isMuteAvailable, value))
             {
-                OnPropertyChanged(nameof(SpeakerGlyph));
                 OnPropertyChanged(nameof(IconOpacity));
                 OnPropertyChanged(nameof(ShowMutedIndicator));
                 OnPropertyChanged(nameof(MuteToolTip));
@@ -202,7 +186,6 @@ public sealed class AudioSessionViewModel : ObservableObject
             if (SetProperty(ref _volumePercent, clamped))
             {
                 OnPropertyChanged(nameof(VolumeText));
-                OnPropertyChanged(nameof(SpeakerGlyph));
                 if (!_suppressAudioPush)
                 {
                     QueueVolumePush((float)(clamped / 100.0));
@@ -222,7 +205,6 @@ public sealed class AudioSessionViewModel : ObservableObject
         {
             if (SetProperty(ref _isMuted, value))
             {
-                OnPropertyChanged(nameof(SpeakerGlyph));
                 OnPropertyChanged(nameof(IconOpacity));
                 OnPropertyChanged(nameof(ShowMutedIndicator));
                 OnPropertyChanged(nameof(MuteToolTip));
@@ -244,19 +226,6 @@ public sealed class AudioSessionViewModel : ObservableObject
     }
 
     public string VolumeText => IsVolumeAvailable ? ((int)Math.Round(VolumePercent)).ToString() : "--";
-
-    public string SpeakerGlyph
-    {
-        get
-        {
-            if (IsMuteAvailable && IsMuted) return "\uE74F";
-            if (!IsVolumeAvailable) return "\uE992";
-            if (VolumePercent <= 0.1) return IsMuteAvailable ? "\uE74F" : "\uE992";
-            if (VolumePercent < 34) return "\uE993";
-            if (VolumePercent < 67) return "\uE994";
-            return "\uE995";
-        }
-    }
 
     private bool HasActiveVolumePush =>
         _volumePushInFlight ||
@@ -315,9 +284,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         GroupedInstanceIds = snapshot.GroupedInstanceIds;
         GroupedProcessIds = snapshot.GroupedProcessIds;
         DisplayName = snapshot.DisplayName;
-        ProcessName = snapshot.ProcessName;
         IsSystemSounds = snapshot.IsSystemSounds;
-        IsActive = snapshot.State == AudioSessionVisualState.Active;
         RouteState = snapshot.RouteState;
         PersistedDeviceId = snapshot.PersistedDeviceId;
         HasMixedVolume = snapshot.HasMixedVolume;
@@ -364,7 +331,6 @@ public sealed class AudioSessionViewModel : ObservableObject
                 _volumePercent = newVol;
                 OnPropertyChanged(nameof(VolumePercent));
                 OnPropertyChanged(nameof(VolumeText));
-                OnPropertyChanged(nameof(SpeakerGlyph));
             }
 
             if (_isMuted != snapshot.IsMuted)
@@ -373,7 +339,6 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(IsMuted));
                 OnPropertyChanged(nameof(IconOpacity));
                 OnPropertyChanged(nameof(ShowMutedIndicator));
-                OnPropertyChanged(nameof(SpeakerGlyph));
                 OnPropertyChanged(nameof(MuteToolTip));
                 OnPropertyChanged(nameof(MuteAutomationName));
             }
@@ -528,7 +493,6 @@ public sealed class AudioSessionViewModel : ObservableObject
                 _volumePercent = volumePercent;
                 OnPropertyChanged(nameof(VolumePercent));
                 OnPropertyChanged(nameof(VolumeText));
-                OnPropertyChanged(nameof(SpeakerGlyph));
             }
         }
         finally
@@ -548,7 +512,6 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(IsMuted));
                 OnPropertyChanged(nameof(IconOpacity));
                 OnPropertyChanged(nameof(ShowMutedIndicator));
-                OnPropertyChanged(nameof(SpeakerGlyph));
                 OnPropertyChanged(nameof(MuteToolTip));
                 OnPropertyChanged(nameof(MuteAutomationName));
             }
