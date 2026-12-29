@@ -15,15 +15,12 @@ public sealed class AudioDeviceViewModel : ObservableObject
     private readonly Action<string?> _reportTransientError;
 
     private string _friendlyName = string.Empty;
-    private string _shortName = string.Empty;
-    private string _description = string.Empty;
     private double _volumePercent;
     private bool _isMuted;
     private bool _isVolumeAvailable = true;
     private bool _isMuteAvailable = true;
     private double _peakLevel;
     private bool _isDefaultMultimedia;
-    private bool _isDefaultCommunications;
     private bool _isExpanded;
     private bool _isHidden;
     private bool _suppressAudioPush;
@@ -51,18 +48,6 @@ public sealed class AudioDeviceViewModel : ObservableObject
         }
     }
 
-    public string ShortName
-    {
-        get => _shortName;
-        private set => SetProperty(ref _shortName, value);
-    }
-
-    public string Description
-    {
-        get => _description;
-        private set => SetProperty(ref _description, value);
-    }
-
     public bool IsDefaultMultimedia
     {
         get => _isDefaultMultimedia;
@@ -73,12 +58,6 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 SetAsDefaultCommand?.RaiseCanExecuteChanged();
             }
         }
-    }
-
-    public bool IsDefaultCommunications
-    {
-        get => _isDefaultCommunications;
-        private set => SetProperty(ref _isDefaultCommunications, value);
     }
 
     public bool IsExpanded
@@ -263,10 +242,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
     public void UpdateFrom(AudioDeviceSnapshot snapshot, bool isRoutingSupported)
     {
         FriendlyName = snapshot.FriendlyName;
-        ShortName = snapshot.ShortName;
-        Description = snapshot.Description;
         IsDefaultMultimedia = snapshot.IsDefaultMultimedia;
-        IsDefaultCommunications = snapshot.IsDefaultCommunications;
         IsHidden = _settings.IsDeviceHidden(DeviceId);
         IsVolumeAvailable = snapshot.IsVolumeAvailable;
         IsMuteAvailable = snapshot.IsMuteAvailable;

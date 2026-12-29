@@ -1,12 +1,5 @@
 namespace EarTrumpetNext.Audio.Models;
 
-public enum AudioRole
-{
-    Console = 0,
-    Multimedia = 1,
-    Communications = 2
-}
-
 public enum AudioSessionVisualState
 {
     Inactive = 0,
