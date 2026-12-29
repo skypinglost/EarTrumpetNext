@@ -7,10 +7,11 @@ using Microsoft.Win32;
 
 namespace EarTrumpetNext.App.Services;
 
-public sealed class ThemeService : IDisposable
+public sealed partial class ThemeService : IDisposable
 {
     private const string PersonalizeKey = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 
+    private const int DwmwaCloak = 13;
     private const int DwmwaUseImmersiveDarkMode = 20;
     private const int DwmwaWindowCornerPreference = 33;
     private const int DwmwaBorderColor = 34;
@@ -20,6 +21,8 @@ public sealed class ThemeService : IDisposable
     private const int DwmsbtTransientWindow = 3; // Win11 Acrylic
 
     private volatile bool _disposed;
+    private int _themeReloadScheduled;
+    private bool _hasAppliedTheme;
 
     public bool IsLightTheme { get; private set; }
     public bool IsTaskbarLightTheme { get; private set; }
@@ -40,9 +43,25 @@ public sealed class ThemeService : IDisposable
         }
 
         // Follow Windows shell / taskbar theme for tray flyouts (falls back to AppsUseLightTheme)
-        IsTaskbarLightTheme = ReadRegistryBool(PersonalizeKey, "SystemUsesLightTheme", defaultValue: true);
-        IsLightTheme = ReadRegistryBool(PersonalizeKey, "AppsUseLightTheme", defaultValue: IsTaskbarLightTheme);
-        AccentColor = ReadSystemAccentColor(IsLightTheme);
+        bool nextTaskbarLight = ReadRegistryBool(PersonalizeKey, "SystemUsesLightTheme", defaultValue: true);
+        bool nextLight = ReadRegistryBool(PersonalizeKey, "AppsUseLightTheme", defaultValue: nextTaskbarLight);
+        Color nextAccent = ReadSystemAccentColor(nextLight);
+
+        if (!ShouldReloadTheme(
+            _hasAppliedTheme,
+            IsTaskbarLightTheme,
+            IsLightTheme,
+            AccentColor,
+            nextTaskbarLight,
+            nextLight,
+            nextAccent))
+        {
+            return;
+        }
+
+        IsTaskbarLightTheme = nextTaskbarLight;
+        IsLightTheme = nextLight;
+        AccentColor = nextAccent;
 
         var app = Application.Current;
         if (app == null)
@@ -83,7 +102,23 @@ public sealed class ThemeService : IDisposable
         }
 
         merged.Insert(0, newDict);
+        _hasAppliedTheme = true;
         ThemeChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    internal static bool ShouldReloadTheme(
+        bool hasAppliedTheme,
+        bool currentTaskbarLight,
+        bool currentLight,
+        Color currentAccent,
+        bool nextTaskbarLight,
+        bool nextLight,
+        Color nextAccent)
+    {
+        return !hasAppliedTheme
+            || currentTaskbarLight != nextTaskbarLight
+            || currentLight != nextLight
+            || currentAccent != nextAccent;
     }
 
     public void ConfigureWindowChrome(Window window)
@@ -96,6 +131,18 @@ public sealed class ThemeService : IDisposable
             ResizeBorderThickness = new Thickness(0),
             UseAeroCaptionButtons = false
         });
+    }
+
+    public void SetWindowCloak(Window window, bool cloaked)
+    {
+        IntPtr hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        int value = cloaked ? 1 : 0;
+        _ = DwmSetWindowAttribute(hwnd, DwmwaCloak, ref value, sizeof(int));
     }
 
     public void ApplyWindowBackdrop(Window window)
@@ -149,6 +196,38 @@ public sealed class ThemeService : IDisposable
         return brush;
     }
 
+    internal bool TryScheduleThemeReload(Action<Action> dispatch, Action? reloadAction = null)
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        if (Interlocked.Exchange(ref _themeReloadScheduled, 1) != 0)
+        {
+            return false;
+        }
+
+        var action = reloadAction ?? ApplyCurrentTheme;
+        try
+        {
+            dispatch(() =>
+            {
+                Interlocked.Exchange(ref _themeReloadScheduled, 0);
+                if (!_disposed)
+                {
+                    action();
+                }
+            });
+            return true;
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _themeReloadScheduled, 0);
+            throw;
+        }
+    }
+
     private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
     {
         if (_disposed)
@@ -158,13 +237,13 @@ public sealed class ThemeService : IDisposable
 
         if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color)
         {
-            Application.Current?.Dispatcher.BeginInvoke(() =>
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
             {
-                if (!_disposed)
-                {
-                    ApplyCurrentTheme();
-                }
-            });
+                return;
+            }
+
+            TryScheduleThemeReload(action => _ = dispatcher.BeginInvoke(action));
         }
     }
 
@@ -247,12 +326,12 @@ public sealed class ThemeService : IDisposable
         public int Bottom;
     }
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [LibraryImport("dwmapi.dll")]
+    private static partial int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref Margins pMarInset);
+    [LibraryImport("dwmapi.dll")]
+    private static partial int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref Margins pMarInset);
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmGetColorizationColor(out uint pcrColorization, [MarshalAs(UnmanagedType.Bool)] out bool pfOpaqueBlend);
+    [LibraryImport("dwmapi.dll")]
+    private static partial int DwmGetColorizationColor(out uint pcrColorization, [MarshalAs(UnmanagedType.Bool)] out bool pfOpaqueBlend);
 }

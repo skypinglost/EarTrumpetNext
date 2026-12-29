@@ -20,6 +20,7 @@ public partial class FlyoutWindow : Window
     private bool _allowClose;
     private bool _isPreWarming;
     private bool _isPositioning;
+    private bool _backdropDirty;
     private IntPtr _anchorMonitor;
 
     public FlyoutWindow(FlyoutViewModel viewModel, ThemeService themeService)
@@ -31,10 +32,14 @@ public partial class FlyoutWindow : Window
 
         _themeService.ConfigureWindowChrome(this);
 
-        SourceInitialized += (_, _) => _themeService.ApplyWindowBackdrop(this);
+        SourceInitialized += (_, _) =>
+        {
+            MarkBackdropAppliedOnSourceInitialized(ref _backdropDirty);
+            _themeService.ApplyWindowBackdrop(this);
+        };
         SizeChanged += (_, _) =>
         {
-            if (IsVisible)
+            if (IsVisible && !_isPreWarming)
             {
                 PositionNearTrayGuarded();
             }
@@ -64,7 +69,38 @@ public partial class FlyoutWindow : Window
 
     private void OnThemeChanged(object? sender, EventArgs e)
     {
-        _themeService.ApplyWindowBackdrop(this);
+        if (ShouldApplyBackdropOnThemeChanged(IsVisible, ref _backdropDirty))
+        {
+            _themeService.ApplyWindowBackdrop(this);
+        }
+    }
+
+    internal static bool ShouldApplyBackdropOnThemeChanged(bool isVisible, ref bool backdropDirty)
+    {
+        if (isVisible)
+        {
+            backdropDirty = false;
+            return true;
+        }
+
+        backdropDirty = true;
+        return false;
+    }
+
+    internal static bool ConsumePendingBackdropUpdate(ref bool backdropDirty)
+    {
+        if (!backdropDirty)
+        {
+            return false;
+        }
+
+        backdropDirty = false;
+        return true;
+    }
+
+    internal static void MarkBackdropAppliedOnSourceInitialized(ref bool backdropDirty)
+    {
+        backdropDirty = false;
     }
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
@@ -100,13 +136,16 @@ public partial class FlyoutWindow : Window
         {
             ShowActivated = false;
             Opacity = 0;
-            Left = -10000;
-            Top = -10000;
+            Left = -32000;
+            Top = -32000;
+            _ = new WindowInteropHelper(this).EnsureHandle();
+            _themeService.SetWindowCloak(this, true);
             Show();
             Hide();
         }
         finally
         {
+            _themeService.SetWindowCloak(this, false);
             Opacity = 1;
             ShowActivated = previousShowActivated;
             _isPreWarming = false;
@@ -136,6 +175,10 @@ public partial class FlyoutWindow : Window
         _viewModel.OnFlyoutOpened();
         UpdateLayout();
         PositionNearTrayGuarded();
+        if (ConsumePendingBackdropUpdate(ref _backdropDirty))
+        {
+            _themeService.ApplyWindowBackdrop(this);
+        }
         Show();
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd != IntPtr.Zero)
@@ -267,7 +310,7 @@ public partial class FlyoutWindow : Window
         menu.IsOpen = true;
     }
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
+    private static partial bool SetForegroundWindow(IntPtr hWnd);
 }

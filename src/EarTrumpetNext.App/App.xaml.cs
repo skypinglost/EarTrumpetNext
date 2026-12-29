@@ -53,6 +53,7 @@ public partial class App : Application
             _iconCache = new AppIconCache();
 
             _audioEngine = new AudioEngine();
+            _audioEngine.SetFlyoutVisible(false);
             await _audioEngine.StartAsync();
 
             if (_isShuttingDown || _audioEngine == null || _themeService == null || _settingsService == null || _iconCache == null)

@@ -57,14 +57,13 @@ internal interface IAudioPolicyConfigBridge : IDisposable
 
     int SetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, string? mmDeviceId);
     PersistedRouteQueryResult GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role);
-    int ClearAllPersistedEndpoints();
 }
 
 /// <summary>
 /// Safe vtable wrapper over Windows.Media.Internal.AudioPolicyConfig for per-app audio endpoint routing
 /// on Windows 10 (1803+) and Windows 11.
 /// </summary>
-internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
+internal sealed unsafe partial class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
 {
     private const string ActivatableClassId = "Windows.Media.Internal.AudioPolicyConfig";
     private const string DevInterfaceRenderGuid = "{e6327cad-dcec-4949-ae8a-991e976a79d2}";
@@ -81,7 +80,6 @@ internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
     // followed by 19 methods before SetPersistedDefaultAudioEndpoint.
     private const int SlotSetPersistedDefaultAudioEndpoint = 25;
     private const int SlotGetPersistedDefaultAudioEndpoint = 26;
-    private const int SlotClearAllPersistedApplicationDefaultEndpoints = 27;
 
     private readonly object _syncLock = new();
     private IntPtr _factoryPtr;
@@ -277,33 +275,6 @@ internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
         }
     }
 
-    public int ClearAllPersistedEndpoints()
-    {
-        lock (_syncLock)
-        {
-            if (_disposed || _factoryPtr == IntPtr.Zero)
-            {
-                return InitHResult != 0 ? InitHResult : ENotImpl;
-            }
-
-            try
-            {
-                void** vtable = *(void***)_factoryPtr;
-                if (vtable == null || vtable[SlotClearAllPersistedApplicationDefaultEndpoints] == null)
-                {
-                    return ENotImpl;
-                }
-
-                var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtable[SlotClearAllPersistedApplicationDefaultEndpoints];
-                return fn(_factoryPtr);
-            }
-            catch (Exception ex)
-            {
-                return ex.HResult != 0 ? ex.HResult : EFail;
-            }
-        }
-    }
-
     internal static string? ExtractMmDeviceId(string winrtDeviceId)
     {
         if (string.IsNullOrWhiteSpace(winrtDeviceId))
@@ -367,21 +338,21 @@ internal sealed unsafe class AudioPolicyConfigBridge : IAudioPolicyConfigBridge
         }
     }
 
-    [DllImport("combase.dll", PreserveSig = true)]
-    private static extern int RoInitialize(int initType);
+    [LibraryImport("combase.dll")]
+    private static partial int RoInitialize(int initType);
 
-    [DllImport("combase.dll", PreserveSig = true)]
-    private static extern void RoUninitialize();
+    [LibraryImport("combase.dll")]
+    private static partial void RoUninitialize();
 
-    [DllImport("combase.dll", PreserveSig = true)]
-    private static extern int RoGetActivationFactory(IntPtr activatableClassId, ref Guid iid, out IntPtr factory);
+    [LibraryImport("combase.dll")]
+    private static partial int RoGetActivationFactory(IntPtr activatableClassId, ref Guid iid, out IntPtr factory);
 
-    [DllImport("combase.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
-    private static extern int WindowsCreateString(string sourceString, uint length, out IntPtr hstring);
+    [LibraryImport("combase.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int WindowsCreateString(string sourceString, uint length, out IntPtr hstring);
 
-    [DllImport("combase.dll", PreserveSig = true)]
-    private static extern int WindowsDeleteString(IntPtr hstring);
+    [LibraryImport("combase.dll")]
+    private static partial int WindowsDeleteString(IntPtr hstring);
 
-    [DllImport("combase.dll", PreserveSig = true)]
-    private static extern IntPtr WindowsGetStringRawBuffer(IntPtr hstring, out uint length);
+    [LibraryImport("combase.dll")]
+    private static partial IntPtr WindowsGetStringRawBuffer(IntPtr hstring, out uint length);
 }

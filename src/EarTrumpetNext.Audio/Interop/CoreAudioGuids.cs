@@ -16,8 +16,6 @@ internal static class CoreAudioGuids
     // Win10 1803 - 21H1
     public static readonly Guid IidAudioPolicyConfigDownlevel = new("2A59116D-6C4F-45E0-A74F-707E3FEF9258");
 
-    public static readonly Guid DevInterfaceAudioRender = new("E6327CAD-DCEC-4949-AE8A-991E976A79D2");
-
     // PKEY_Device_FriendlyName
     public static readonly PropertyKey PkeyDeviceFriendlyName = new(new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14);
     // PKEY_Device_DeviceDesc

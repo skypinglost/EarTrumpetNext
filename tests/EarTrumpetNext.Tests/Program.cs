@@ -6,6 +6,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using EarTrumpetNext.App.Services;
 using EarTrumpetNext.App.ViewModels;
+using EarTrumpetNext.App.Views;
 using EarTrumpetNext.Audio;
 using EarTrumpetNext.Audio.Interop;
 using EarTrumpetNext.Audio.Models;
@@ -51,6 +52,9 @@ internal static class Program
         Run("F12: Shared EXE empty-icon rows adopt cached or asynchronously loaded icon", TestF12SharedExeIconCacheAdoption);
         Run("F12b: AppIconCache applies exponential backoff (30s, 60s, 120s) and caps retries permanently", TestAppIconCacheExponentialBackoffAndPermanentCap);
         Run("F12c: AppIconCache late recovery resets failure state and deduplicates concurrent retries", TestAppIconCacheLateRecoveryAndInFlightDeduplication);
+        Run("AppIconCache: Failures back off, stop after three retries and reset on success", TestIconRetryBackoff);
+        Run("AppIconCache: Negative hits do not refresh LRU position", TestNegativeIconEviction);
+        Run("ShellFallbackStaWorker: STA reuse, failure isolation and idle restart", TestShellFallbackStaWorker);
         Run("F13: FlyoutPositioner.ComputeLayoutBounds clamps dimensions for tiny work areas", TestF13FlyoutPositionerSmallScreenBounds);
         Run("N1: Transient GetProcessId failure preserves trusted raw session baseline and group", TestN1TransientGetProcessIdPreservesBaseline);
         Run("N2: Notification session survives 4+ transient E_FAILs and cleans up on OnStateChanged(Expired)", TestN2NotificationSessionTransientSurvivalAndExpiredCallback);
@@ -71,6 +75,16 @@ internal static class Program
         Run("R19: Device/Session mute failure rolls back UI IsMuted to snapshot and reports error", TestR19MuteFailureRollsBackUiAndReportsError);
         Run("R20: FlyoutViewModel/AudioDeviceViewModel tolerate duplicate keys and guard post-Dispose callbacks", TestR20DuplicateKeysAndDisposeCallbackGuards);
         Run("R21: SettingsService disk write failure rolls back Current and suppresses SettingsChanged", TestR21SettingsSaveFailureRollsBackAndSuppressesEvent);
+        Run("ThemeService: Coalesces preference dispatches, allows mid-reload follow-up, and guards Dispose", TestThemeServiceCoalescing);
+        Run("ThemeService: ShouldReloadTheme forces initial apply, suppresses no-ops, and detects single-field changes", TestThemeServiceChangeDetection);
+        Run("FlyoutWindow: Defers hidden backdrop updates until ShowFlyout and clears dirty flag on SourceInitialized", TestFlyoutWindowDeferredBackdropStateTransitions);
+        Run("AudioEngine: Retry delay doubles and caps without integer overflow", TestRetryDelayBackoff);
+        Run("AudioEngine: Hidden session callbacks release on the worker and wake on open", TestHiddenSessionCallbackGate);
+        Run("FlyoutViewModel: Hidden state changes apply only when opened", TestHiddenFlyoutDeferredRefresh);
+        Run("AudioEngine: Peak reads are scoped by device and instance", TestPeakScopes);
+        Run("AudioEngine: Empty targets, unrestricted sampling and silent frames", TestPeakFrames);
+        Run("PeakLevel: Quantized changes and exact zero", TestPeakQuantization);
+        Run("FlyoutViewModel: Meter targets follow visible, active rows", TestFlyoutPeakTargets);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -562,6 +576,248 @@ internal static class Program
         finally
         {
             engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestRetryDelayBackoff()
+    {
+        AssertEqual(250, AudioEngine.ComputeRetryDelayMs(1, 250));
+        AssertEqual(500, AudioEngine.ComputeRetryDelayMs(2, 250));
+        AssertEqual(1_000, AudioEngine.ComputeRetryDelayMs(3, 250));
+        AssertEqual(30_000, AudioEngine.ComputeRetryDelayMs(20, 250));
+        AssertEqual(30_000, AudioEngine.ComputeRetryDelayMs(2, int.MaxValue));
+        AssertEqual(0, AudioEngine.ComputeRetryDelayMs(1, 0));
+    }
+
+    private static void TestHiddenSessionCallbackGate()
+    {
+        var session = new FakeAudioSessionControl("hidden-inst", 7001, "Hidden player", Guid.NewGuid());
+        var manager = new FakeAudioSessionManager2();
+        manager.SetSessions(session);
+        var device = new FakeMMDevice("dev-hidden", sessionManager: manager);
+        var defaultDevice = new FakeMMDevice("dev-default");
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-default",
+            DefaultCommunicationsDeviceId = "dev-default"
+        };
+        enumerator.Devices.Add(device);
+        enumerator.Devices.Add(defaultDevice);
+
+        int releaseThreadId = 0;
+        int stateChanges = 0;
+        var released = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000,
+            onReleaseComObject: _ =>
+            {
+                releaseThreadId = Environment.CurrentManagedThreadId;
+                released.TrySetResult(true);
+            });
+        engine.StateChanged += (_, _) => Interlocked.Increment(ref stateChanges);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            int baselineStateChanges = Volatile.Read(ref stateChanges);
+            engine.SetFlyoutVisible(false);
+            manager.NotifySessionCreated(session);
+            device.EndpointVolume.NotifyExternalChange();
+            AssertTrue(released.Task.Wait(TimeSpan.FromSeconds(2)),
+                "Hidden OnSessionCreated must release the COM reference");
+            AssertTrue(releaseThreadId != Environment.CurrentManagedThreadId,
+                "Hidden OnSessionCreated release must run on the audio worker");
+            Thread.Sleep(100);
+            AssertEqual(baselineStateChanges, Volatile.Read(ref stateChanges),
+                "Hidden non-default callbacks must not rebuild immediately");
+
+            engine.SetFlyoutVisible(true);
+            AssertTrue(SpinWait.SpinUntil(
+                () => engine.CurrentState.Devices.Count == 2 &&
+                    engine.CurrentState.Devices.Any(d =>
+                        d.DeviceId == "dev-hidden" && d.Sessions.Count == 1),
+                TimeSpan.FromSeconds(2)),
+                "Opening the flyout must consume hidden dirty state");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void WithPeakEngine(FakeMMDevice[] devices, Action<AudioEngine, BlockingCollection<AudioPeakSnapshot>> test)
+    {
+        var enumerator = new FakeMMDeviceEnumerator { DefaultMultimediaDeviceId = devices[0].DeviceId };
+        enumerator.Devices.AddRange(devices);
+        using var frames = new BlockingCollection<AudioPeakSnapshot>();
+        var engine = new AudioEngine(() => enumerator, new FakeAudioPolicyConfigBridge());
+        engine.PeaksUpdated += (_, frame) => frames.Add(frame);
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            test(engine, frames);
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static AudioPeakSnapshot NextFrame(BlockingCollection<AudioPeakSnapshot> frames) =>
+        frames.TryTake(out var frame, 2000) ? frame : throw new TimeoutException("Missing peak frame");
+
+    private static void TestPeakScopes()
+    {
+        var a = new FakeMMDevice("A") { Meter = new FakeMeter() };
+        var b = new FakeMMDevice("B") { Meter = new FakeMeter() };
+        var other = new FakeAudioSessionControl("same", 900001, "Other", Guid.Empty);
+        var target = new FakeAudioSessionControl("same", 900002, "Target", Guid.Empty);
+        var muted = new FakeAudioSessionControl("muted", 900002, "Target", Guid.Empty, muted: true);
+        var skipped = new FakeAudioSessionControl("skip", 900003, "Skip", Guid.Empty);
+        a.SessionManager.SetSessions(other);
+        b.SessionManager.SetSessions(target, muted, skipped);
+        WithPeakEngine([a, b], (engine, frames) =>
+        {
+            engine.SetPeakMeterTargets(new AudioPeakMeterTargets(["a"], [("b", "same"), ("B", "muted")]));
+            engine.SetPeakMeteringEnabled(true);
+            var frame = NextFrame(frames);
+            AssertEqual("A", frame.DevicePeaks.Keys.Single());
+            AssertEqual("same", frame.SessionPeaks.Keys.Single());
+            AssertTrue(target.Reads > 0 && a.Meter.Reads > 0, "Targeted meters must be read");
+            AssertEqual(0, b.Meter.Reads + other.Reads + muted.Reads + skipped.Reads);
+        });
+    }
+
+    private static void TestPeakFrames()
+    {
+        var meter = new FakeMeter { Peak = 0.001f };
+        var device = new FakeMMDevice("dev") { Meter = meter };
+        var session = new FakeAudioSessionControl("s", 900004, "Player", Guid.Empty);
+        device.SessionManager.SetSessions(session);
+        WithPeakEngine([device], (engine, frames) =>
+        {
+            engine.SetPeakMeteringEnabled(true);
+            var first = NextFrame(frames);
+            AssertEqual(0.001f, first.DevicePeaks["dev"]);
+            AssertEqual(session.Peak, first.SessionPeaks["s"]);
+            AssertTrue(SpinWait.SpinUntil(() => session.Reads >= 4, 2000), "Expected repeated samples");
+            engine.SetPeakMeterTargets(AudioPeakMeterTargets.Empty);
+            var empty = NextFrame(frames);
+            AssertEqual(0, empty.DevicePeaks.Count + empty.SessionPeaks.Count);
+            int reads = meter.Reads + session.Reads;
+            AssertTrue(!frames.TryTake(out _, 120), "Empty targets should clear only once");
+            AssertEqual(reads, meter.Reads + session.Reads);
+
+            engine.SetPeakMeterTargets(null);
+            AssertEqual(session.Peak, NextFrame(frames).SessionPeaks["s"]);
+            meter.Peak = 0.0009f;
+            AssertEqual(0, NextFrame(frames).DevicePeaks.Count);
+            session.Peak = 0f;
+            AssertEqual(0, NextFrame(frames).SessionPeaks.Count);
+            AssertTrue(!frames.TryTake(out _, 120), "Silence should suppress events");
+            AssertEqual(0.001f, first.DevicePeaks["dev"], "Published snapshots must stay immutable");
+        });
+    }
+
+    private static void TestPeakQuantization()
+    {
+        var state = MakeState(false, MakeSession("s", 1, "Player", null, Guid.Empty));
+        var settings = CreateTempSettings(out var dir);
+        try
+        {
+            using var vm = new FlyoutViewModel(new FakeAudioEngine(state), settings, new AppIconCache());
+            var device = vm.VisibleDevices.Single();
+            var session = device.Sessions.Single();
+            int changes = 0;
+            device.PropertyChanged += (_, _) => changes++;
+            session.PropertyChanged += (_, _) => changes++;
+            device.PeakLevel = session.PeakLevel = 0.006;
+            device.PeakLevel = session.PeakLevel = 0.004;
+            AssertEqual(0.005, device.PeakLevel);
+            AssertEqual(0.005, session.PeakLevel);
+            AssertEqual(2, changes);
+            device.PeakLevel = 0.001;
+            session.PeakLevel = 0;
+            AssertEqual(0.0, device.PeakLevel + session.PeakLevel);
+            AssertEqual(4, changes);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    private static void TestFlyoutPeakTargets()
+    {
+        var active = MakeSession("s", 1, "Player", null, Guid.Empty) with { GroupedInstanceIds = ["s", "t"] };
+        var idle = MakeSession("idle", 2, "Idle", null, Guid.Empty, state: AudioSessionVisualState.Inactive);
+        var engine = new FakeAudioEngine(MakeState(false, active, idle));
+        var settings = CreateTempSettings(out var dir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            vm.OnFlyoutOpened();
+            var device = vm.VisibleDevices.Single();
+            var session = device.Sessions[0];
+            AssertTrue(engine.Targets.SessionIdsByDevice["dev-1"].Count == 2 &&
+                engine.Targets.SessionIdsByDevice["dev-1"].Contains("s") &&
+                engine.Targets.SessionIdsByDevice["dev-1"].Contains("t"),
+                "Only active instances");
+            device.PeakLevel = session.PeakLevel = 0.5;
+            device.IsExpanded = false;
+            AssertTrue(engine.Targets.DeviceIds.Count == 1 && engine.Targets.DeviceIds.Contains("dev-1") &&
+                engine.Targets.SessionIdsByDevice.Count == 0 &&
+                device.PeakLevel == 0.5 && session.PeakLevel == 0,
+                "Collapse keeps only the device meter and clears session bars");
+            device.IsExpanded = true;
+            session.IsMuted = true;
+            AssertTrue(engine.Targets.DeviceIds.Contains("dev-1") && engine.Targets.SessionIdsByDevice.Count == 0,
+                "Session mute keeps the device meter");
+            session.IsMuted = false;
+            AssertEqual(2, engine.Targets.SessionIdsByDevice["dev-1"].Count);
+            device.IsMuted = true;
+            AssertTrue(engine.Targets.IsEmpty, "Device mute removes all meters");
+            device.IsMuted = false;
+            settings.Current.ShowPeakMeters = false;
+            settings.Save();
+            AssertTrue(engine.Targets.IsEmpty && !engine.Metering, "Disable meters in settings");
+            settings.Current.ShowPeakMeters = true;
+            settings.Save();
+            AssertTrue(!engine.Targets.IsEmpty && engine.Metering, "Re-enable meters");
+            vm.OnFlyoutClosed();
+            AssertTrue(engine.Targets.IsEmpty && !engine.Metering, "Close clears targets and stops sampling");
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    private static void TestHiddenFlyoutDeferredRefresh()
+    {
+        var first = MakeState(false);
+        var secondSession = MakeSession("inst-2", 102, "Second", @"C:\second.exe", Guid.NewGuid());
+        var second = MakeState(false, secondSession);
+        var engine = new FakeAudioEngine(first);
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            vm.OnFlyoutClosed();
+            engine.RaiseStateChanged(second);
+            AssertEqual(0, vm.AllDevices[0].Sessions.Count,
+                "Hidden state changes must not rebuild device rows");
+
+            vm.OnFlyoutOpened();
+            AssertEqual(1, vm.AllDevices[0].Sessions.Count,
+                "Opening must apply the latest pending snapshot");
+            vm.Dispose();
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
         }
     }
 
@@ -1079,7 +1335,133 @@ internal static class Program
         }
     }
 
-    private static void TestF12SharedExeIconCacheAdoption()
+    private static void TestIconRetryBackoff()
+    {
+        const string missing = "missing.exe";
+        const string transient = "transient.exe";
+        var now = DateTime.UnixEpoch;
+        var icon = CreateFrozenIcon();
+        int attempts = 0;
+        bool recovered = false;
+        var cache = new AppIconCache(path =>
+        {
+            if (path == transient)
+            {
+                return recovered ? icon : null;
+            }
+
+            if (++attempts == 2)
+            {
+                throw new IOException("Transient icon failure");
+            }
+
+            return null;
+        }, () => now);
+
+        foreach (int seconds in new[] { 30, 60, 120 })
+        {
+            AssertTrue(cache.ShouldRetryLoad(missing), "Load should be eligible at the deadline");
+            AssertTrue(cache.GetIconAsync(missing).GetAwaiter().GetResult() == null, "Expected a failed load");
+            var deadline = now.AddSeconds(seconds);
+            var entry = cache.GetEntry(missing) ?? throw new InvalidOperationException("Failure was not cached");
+            AssertEqual(attempts, entry.FailureCount);
+            AssertEqual(deadline, entry.NextRetryUtc);
+
+            now = deadline.AddTicks(-1);
+            AssertTrue(!cache.ShouldRetryLoad(missing), "Retry allowed one tick too early");
+            AssertTrue(cache.GetIconAsync(missing).GetAwaiter().GetResult() == null, "Expected a negative hit");
+            AssertEqual(entry.FailureCount, attempts, "Early lookup invoked the loader");
+            now = deadline;
+        }
+
+        cache.GetIconAsync(missing).GetAwaiter().GetResult();
+        var capped = cache.GetEntry(missing) ?? throw new InvalidOperationException("Missing capped entry");
+        AssertEqual(4, capped.FailureCount);
+        AssertEqual(DateTime.MaxValue, capped.NextRetryUtc);
+
+        cache.GetIconAsync(transient).GetAwaiter().GetResult();
+        AssertEqual<int?>(1, cache.GetEntry(transient)?.FailureCount);
+        recovered = true;
+        now = now.AddSeconds(30);
+        AssertTrue(ReferenceEquals(icon, cache.GetIconAsync(transient).GetAwaiter().GetResult()), "Retry should succeed");
+        AssertEqual<int?>(0, cache.GetEntry(transient)?.FailureCount);
+
+        now = DateTime.MaxValue;
+        AssertTrue(!cache.ShouldRetryLoad(missing), "Capped failures must wait for eviction");
+        cache.GetIconAsync(missing).GetAwaiter().GetResult();
+        AssertEqual(4, attempts, "A capped entry must never load again");
+    }
+
+    private static void TestNegativeIconEviction()
+    {
+        const string missing = "missing.exe";
+        var now = DateTime.UnixEpoch;
+        var icon = CreateFrozenIcon();
+        var cache = new AppIconCache(path => path == missing ? null : icon, () => now);
+        foreach (int seconds in new[] { 0, 30, 60, 120 })
+        {
+            now = now.AddSeconds(seconds);
+            cache.GetIconAsync(missing).GetAwaiter().GetResult();
+        }
+
+        var capped = cache.GetEntry(missing) ?? throw new InvalidOperationException("Missing negative entry");
+        AssertEqual(DateTime.MaxValue, capped.NextRetryUtc);
+        for (int i = 1; i < AppIconCache.MaxCacheEntries; i++)
+        {
+            now = now.AddTicks(1);
+            cache.GetIconAsync($"app{i}.exe").GetAwaiter().GetResult();
+        }
+
+        for (int i = 0; i < 10; i++)
+        {
+            now = now.AddTicks(1);
+            AssertTrue(cache.TryGetCachedIcon(missing) == null, "Expected a synchronous negative hit");
+            AssertTrue(cache.GetIconAsync(missing).GetAwaiter().GetResult() == null, "Expected an async negative hit");
+            AssertTrue(ReferenceEquals(capped, cache.GetEntry(missing)), "Negative hits must not rewrite the entry");
+        }
+
+        // The oldest quarter should include the failure, leaving this first survivor intact.
+        string survivor = $"app{AppIconCache.MaxCacheEntries / 4}.exe";
+        cache.GetIconAsync("new.exe").GetAwaiter().GetResult();
+        AssertTrue(cache.GetEntry(missing) == null && cache.ShouldRetryLoad(missing), "Permanent failure should have been evicted");
+        AssertTrue(ReferenceEquals(icon, cache.TryGetCachedIcon(survivor)), "Valid icon displaced by negative hits");
+    }
+
+    private static void TestShellFallbackStaWorker()
+    {
+        static Thread CaptureThread()
+        {
+            var thread = Thread.CurrentThread;
+            AssertTrue(thread.IsBackground, "Shell worker should run in the background");
+            AssertEqual(ApartmentState.STA, thread.GetApartmentState());
+            return thread;
+        }
+
+        var worker = new ShellFallbackStaWorker(TimeSpan.FromMilliseconds(80));
+        var timeout = TimeSpan.FromSeconds(5);
+        var expected = new IOException("Shell request failed");
+        using var release = new ManualResetEventSlim();
+        var first = worker.RunAsync(() =>
+        {
+            AssertTrue(release.Wait(timeout), "Timed out queuing shell requests");
+            return CaptureThread();
+        });
+        var failed = worker.RunAsync<int>(() => throw expected);
+        var next = worker.RunAsync(CaptureThread);
+        release.Set();
+
+        var original = first.WaitAsync(timeout).GetAwaiter().GetResult();
+        var reused = next.WaitAsync(timeout).GetAwaiter().GetResult();
+        AssertTrue(ReferenceEquals(original, reused), "Worker should survive a failed request");
+        AssertTrue(ReferenceEquals(expected, failed.Exception?.InnerException), "Worker should propagate the original exception");
+        AssertTrue(original.Join(timeout), "Idle shell thread should exit");
+
+        var restarted = worker.RunAsync(CaptureThread).WaitAsync(timeout).GetAwaiter().GetResult();
+        AssertTrue(!ReferenceEquals(original, restarted), "A new request should start a fresh STA thread");
+        AssertTrue(restarted.Join(timeout), "Restarted shell thread should also exit when idle");
+    }
+
+    private static BitmapSource CreateFrozenIcon()
     {
         var fakeIcon = BitmapSource.Create(
             1, 1, 96, 96,
@@ -1088,7 +1470,12 @@ internal static class Program
             new byte[] { 255, 0, 0, 255 },
             4);
         fakeIcon.Freeze();
+        return fakeIcon;
+    }
 
+    private static void TestF12SharedExeIconCacheAdoption()
+    {
+        var fakeIcon = CreateFrozenIcon();
         const string sharedExe = @"C:\Apps\SharedIconApp.exe";
         int loadCalls = 0;
         using var loaderStarted = new ManualResetEventSlim(false);
@@ -2365,6 +2752,169 @@ internal static class Program
         }
     }
 
+    private static void TestThemeServiceCoalescing()
+    {
+        using var service = new ThemeService();
+        var queue = new Queue<Action>();
+        int reloadCount = 0;
+
+        // Burst of 3 preference notifications before UI dispatcher runs -> only 1 dispatch queued
+        AssertTrue(service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++), "First broadcast should schedule a dispatch");
+        AssertTrue(!service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++), "Second burst broadcast should be coalesced");
+        AssertTrue(!service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++), "Third burst broadcast should be coalesced");
+        AssertEqual(1, queue.Count, "Burst should queue exactly one UI dispatch");
+
+        // Mid-reload broadcast schedules exactly one follow-up pass because flag is reset before reload runs
+        bool midReloadFirstScheduled = false;
+        bool midReloadSecondScheduled = true;
+        var firstCallback = queue.Dequeue();
+        firstCallback();
+        AssertEqual(1, reloadCount, "First queued dispatch should invoke reload once");
+
+        AssertTrue(service.TryScheduleThemeReload(queue.Enqueue, () =>
+        {
+            reloadCount++;
+            midReloadFirstScheduled = service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++);
+            midReloadSecondScheduled = service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++);
+        }), "New broadcast after completion should schedule");
+        AssertEqual(1, queue.Count, "Should have one queued callback");
+
+        queue.Dequeue()();
+        AssertEqual(2, reloadCount, "Outer reload should have executed");
+        AssertTrue(midReloadFirstScheduled, "Broadcast arriving mid-reload must schedule a follow-up pass");
+        AssertTrue(!midReloadSecondScheduled, "Second mid-reload broadcast must coalesce into the follow-up pass");
+        AssertEqual(1, queue.Count, "Exactly one follow-up dispatch should be queued");
+
+        queue.Dequeue()();
+        AssertEqual(3, reloadCount, "Follow-up dispatch should invoke reload once");
+        AssertEqual(0, queue.Count, "Queue should now be empty");
+
+        // If dispatch throws, the flag must be reset so subsequent broadcasts are not permanently blocked
+        bool threw = false;
+        try
+        {
+            service.TryScheduleThemeReload(_ => throw new InvalidOperationException("dispatch failed"), () => reloadCount++);
+        }
+        catch (InvalidOperationException)
+        {
+            threw = true;
+        }
+        AssertTrue(threw, "Dispatch exception should propagate");
+        AssertTrue(service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++),
+            "Coalescing flag must reset if dispatch throws");
+        AssertEqual(1, queue.Count, "Recovery schedule should queue one callback");
+
+        // Dispose prevents queued callback from executing reload and rejects new schedules
+        service.Dispose();
+        queue.Dequeue()();
+        AssertEqual(3, reloadCount, "Queued callback must not run reload after Dispose");
+        AssertTrue(!service.TryScheduleThemeReload(queue.Enqueue, () => reloadCount++),
+            "TryScheduleThemeReload must return false after Dispose");
+    }
+
+    private static void TestThemeServiceChangeDetection()
+    {
+        var accentA = Color.FromRgb(0x00, 0x67, 0xC0);
+        var accentB = Color.FromRgb(0x60, 0xCD, 0xFF);
+
+        // Initial apply must always reload even when incoming values match current/default values
+        AssertTrue(
+            ThemeService.ShouldReloadTheme(
+                hasAppliedTheme: false,
+                currentTaskbarLight: false,
+                currentLight: false,
+                currentAccent: accentA,
+                nextTaskbarLight: false,
+                nextLight: false,
+                nextAccent: accentA),
+            "Initial apply must reload even when values match defaults");
+
+        // Unchanged values after initial apply must be suppressed
+        AssertTrue(
+            !ThemeService.ShouldReloadTheme(
+                hasAppliedTheme: true,
+                currentTaskbarLight: true,
+                currentLight: false,
+                currentAccent: accentA,
+                nextTaskbarLight: true,
+                nextLight: false,
+                nextAccent: accentA),
+            "Unchanged theme values must suppress reload");
+
+        // Single-field change: IsTaskbarLightTheme
+        AssertTrue(
+            ThemeService.ShouldReloadTheme(
+                hasAppliedTheme: true,
+                currentTaskbarLight: true,
+                currentLight: false,
+                currentAccent: accentA,
+                nextTaskbarLight: false,
+                nextLight: false,
+                nextAccent: accentA),
+            "IsTaskbarLightTheme change must trigger reload");
+
+        // Single-field change: IsLightTheme
+        AssertTrue(
+            ThemeService.ShouldReloadTheme(
+                hasAppliedTheme: true,
+                currentTaskbarLight: true,
+                currentLight: false,
+                currentAccent: accentA,
+                nextTaskbarLight: true,
+                nextLight: true,
+                nextAccent: accentA),
+            "IsLightTheme change must trigger reload");
+
+        // Single-field change: AccentColor
+        AssertTrue(
+            ThemeService.ShouldReloadTheme(
+                hasAppliedTheme: true,
+                currentTaskbarLight: true,
+                currentLight: false,
+                currentAccent: accentA,
+                nextTaskbarLight: true,
+                nextLight: false,
+                nextAccent: accentB),
+            "AccentColor change must trigger reload");
+    }
+
+    private static void TestFlyoutWindowDeferredBackdropStateTransitions()
+    {
+        bool dirty = false;
+
+        // Theme change while hidden defers backdrop and sets dirty flag
+        AssertTrue(!FlyoutWindow.ShouldApplyBackdropOnThemeChanged(isVisible: false, ref dirty),
+            "Hidden flyout must defer backdrop update on ThemeChanged");
+        AssertTrue(dirty, "Hidden flyout must mark backdrop dirty");
+
+        // Repeated theme change while still hidden stays deferred and dirty
+        AssertTrue(!FlyoutWindow.ShouldApplyBackdropOnThemeChanged(isVisible: false, ref dirty),
+            "Repeated ThemeChanged while hidden must stay deferred");
+        AssertTrue(dirty, "Dirty flag must remain set while hidden");
+
+        // ShowFlyout consumes pending update once and clears dirty flag
+        AssertTrue(FlyoutWindow.ConsumePendingBackdropUpdate(ref dirty),
+            "ShowFlyout must apply pending backdrop when dirty");
+        AssertTrue(!dirty, "Dirty flag must be cleared after ShowFlyout consumes it");
+        AssertTrue(!FlyoutWindow.ConsumePendingBackdropUpdate(ref dirty),
+            "Subsequent ShowFlyout without theme change must not re-apply backdrop");
+
+        // Theme change while visible applies immediately and keeps dirty flag clear
+        dirty = true;
+        AssertTrue(FlyoutWindow.ShouldApplyBackdropOnThemeChanged(isVisible: true, ref dirty),
+            "Visible flyout must apply backdrop immediately on ThemeChanged");
+        AssertTrue(!dirty, "Immediate apply on visible flyout must clear dirty flag");
+
+        // SourceInitialized clears any pending dirty flag to avoid duplicate DWM calls
+        AssertTrue(!FlyoutWindow.ShouldApplyBackdropOnThemeChanged(isVisible: false, ref dirty),
+            "ThemeChanged before SourceInitialized marks dirty");
+        AssertTrue(dirty, "Dirty flag should be set prior to SourceInitialized");
+        FlyoutWindow.MarkBackdropAppliedOnSourceInitialized(ref dirty);
+        AssertTrue(!dirty, "SourceInitialized must clear dirty flag");
+        AssertTrue(!FlyoutWindow.ConsumePendingBackdropUpdate(ref dirty),
+            "ShowFlyout after SourceInitialized must not run duplicate backdrop update");
+    }
+
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);
 
     private static SettingsService CreateTempSettings(out string tempDir, out string settingsPath)
@@ -2480,7 +3030,12 @@ internal static class Program
         public Task<AudioCommandResult> SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted)
             => OnSetSessionMute != null ? OnSetSessionMute(isMuted) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> RouteProcessesToDeviceAsync(IReadOnlyList<int> processIds, string? targetDeviceId, bool includeCommunications = true, IReadOnlyList<string>? expectedInstanceIds = null) => Task.FromResult(NextCommandResult);
-        public void SetPeakMeteringEnabled(bool enabled) { }
+        public AudioPeakMeterTargets Targets { get; private set; } = AudioPeakMeterTargets.Empty;
+        public bool Metering { get; private set; }
+        public void SetPeakMeterTargets(AudioPeakMeterTargets? targets) =>
+            Targets = targets ?? throw new ArgumentNullException(nameof(targets));
+        public void SetPeakMeteringEnabled(bool enabled) => Metering = enabled;
+        public void SetFlyoutVisible(bool visible) { }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
@@ -2603,6 +3158,7 @@ internal static class Program
 
         public string DeviceId { get; }
         public FakeAudioEndpointVolume EndpointVolume { get; }
+        public FakeMeter? Meter { get; init; }
         public FakeAudioSessionManager2 SessionManager { get; }
         public Func<IAudioEndpointVolume>? EndpointVolumeFactory { get; set; }
         public Func<(int Hr, IAudioEndpointVolume? Volume)>? EndpointVolumeActivateHandler { get; set; }
@@ -2631,6 +3187,12 @@ internal static class Program
                 }
 
                 ppInterface = EndpointVolumeFactory != null ? EndpointVolumeFactory() : EndpointVolume;
+                return 0;
+            }
+
+            if (iid == CoreAudioGuids.IidIAudioMeterInformation && Meter != null)
+            {
+                ppInterface = Meter;
                 return 0;
             }
 
@@ -2677,6 +3239,20 @@ internal static class Program
 
         public int RegisterCount => Volatile.Read(ref _registerCount);
         public int ActiveCallbackCount { get { lock (_callbacks) return _callbacks.Count; } }
+
+        public void NotifyExternalChange()
+        {
+            IAudioEndpointVolumeCallback[] callbacks;
+            lock (_callbacks)
+            {
+                callbacks = _callbacks.ToArray();
+            }
+
+            foreach (var callback in callbacks)
+            {
+                callback.OnNotify(IntPtr.Zero);
+            }
+        }
 
         public int RegisterControlChangeNotify(IAudioEndpointVolumeCallback pNotify)
         {
@@ -2828,7 +3404,25 @@ internal static class Program
         }
     }
 
-    private sealed class FakeAudioSessionControl : IAudioSessionControl, IAudioSessionControl2, ISimpleAudioVolume
+    private class FakeMeter : IAudioMeterInformation
+    {
+        private int _reads;
+        public int Reads => Volatile.Read(ref _reads);
+        public volatile float Peak = 0.5f;
+
+        public int GetPeakValue(out float pfPeak)
+        {
+            Interlocked.Increment(ref _reads);
+            pfPeak = Peak;
+            return 0;
+        }
+
+        public int GetMeteringChannelCount(out uint pnChannelCount) => throw new NotSupportedException();
+        public int GetChannelsPeakValues(uint u32ChannelCount, float[] afPeakValues) => throw new NotSupportedException();
+        public int QueryHardwareSupport(out uint pdwHardwareSupportMask) => throw new NotSupportedException();
+    }
+
+    private sealed class FakeAudioSessionControl : FakeMeter, IAudioSessionControl, IAudioSessionControl2, ISimpleAudioVolume
     {
         private IAudioSessionEvents? _registeredEvents;
         private int _registerCount;
@@ -2961,7 +3555,6 @@ internal static class Program
         public PersistedRouteQueryResult GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role)
             => new(PersistedRouteState.SystemDefault, null, 0);
 
-        public int ClearAllPersistedEndpoints() => 0;
         public void Dispose() { }
 
         public int CountSetCallsForPid(int pid)
