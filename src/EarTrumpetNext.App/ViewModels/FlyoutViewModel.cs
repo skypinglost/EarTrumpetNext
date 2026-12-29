@@ -27,6 +27,8 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     private int _pendingSettingsRefresh;
     private int _snapshotDispatchScheduled;
     private AudioPeakSnapshot? _pendingPeaks;
+    private AudioPeakSnapshot? _lastPeaks;
+    private readonly Action _applyPendingPeaksAction;
     private int _peaksDispatchScheduled;
 
     public ObservableCollection<AudioDeviceViewModel> VisibleDevices { get; } = new();
@@ -127,6 +129,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         _engine = engine;
         _settings = settings;
         _iconCache = iconCache;
+        _applyPendingPeaksAction = ApplyPendingPeaks;
 
         _transientErrorTimer = new DispatcherTimer
         {
@@ -156,8 +159,10 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     public void OnFlyoutClosed()
     {
         _isFlyoutOpen = false;
+        _lastPeaks = null;
         Interlocked.Exchange(ref _pendingPeaks, null);
         _engine.SetPeakMeteringEnabled(false);
+        _engine.SetPeakMeterTargets(AudioPeakMeterTargets.Empty);
         _engine.SetFlyoutVisible(false);
         foreach (var dev in AllDevices)
         {
@@ -264,6 +269,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         if (dispatcher == null)
         {
             Interlocked.Exchange(ref _snapshotDispatchScheduled, 0);
+            ApplyPendingChanges(opening: false);
             return;
         }
 
@@ -320,25 +326,80 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _ = dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        _ = dispatcher.BeginInvoke(DispatcherPriority.Background, _applyPendingPeaksAction);
+    }
+
+    private void ApplyPendingPeaks()
+    {
+        Interlocked.Exchange(ref _peaksDispatchScheduled, 0);
+        var latest = Interlocked.Exchange(ref _pendingPeaks, null);
+        if (_disposed || !_isFlyoutOpen || !ShowPeakMeters || latest == null)
         {
-            Interlocked.Exchange(ref _peaksDispatchScheduled, 0);
-            if (_disposed)
-            {
-                return;
-            }
+            return;
+        }
 
-            var latest = Interlocked.Exchange(ref _pendingPeaks, null);
-            if (!_isFlyoutOpen || latest == null)
-            {
-                return;
-            }
+        _lastPeaks = latest;
+        for (int i = 0; i < VisibleDevices.Count; i++)
+        {
+            VisibleDevices[i].ApplyPeaks(latest);
+        }
+    }
 
+    private void UpdatePeakMeterTargets()
+    {
+        if (_disposed || !_isFlyoutOpen)
+        {
+            return;
+        }
+        if (!ShowPeakMeters)
+        {
+            _lastPeaks = null;
+            Interlocked.Exchange(ref _pendingPeaks, null);
+            _engine.SetPeakMeterTargets(AudioPeakMeterTargets.Empty);
             foreach (var device in VisibleDevices)
             {
-                device.ApplyPeaks(latest);
+                device.ClearPeaks();
             }
-        });
+            return;
+        }
+
+        var deviceIds = new List<string>();
+        var sessions = new List<(string DeviceId, string InstanceId)>();
+        for (int i = 0; i < VisibleDevices.Count; i++)
+        {
+            var device = VisibleDevices[i];
+            if (!device.CanSampleDevicePeak)
+            {
+                device.ClearPeaks();
+                continue;
+            }
+            // A constant raw frame won't be published again after a volume or visibility change.
+            if (_lastPeaks != null)
+            {
+                device.ApplyPeaks(_lastPeaks);
+            }
+            deviceIds.Add(device.DeviceId);
+            if (!device.IsExpanded)
+            {
+                device.ClearSessionPeaks();
+                continue;
+            }
+            foreach (var session in device.Sessions)
+            {
+                if (!session.CanSamplePeak)
+                {
+                    session.PeakLevel = 0;
+                    continue;
+                }
+                foreach (string id in session.GroupedInstanceIds)
+                {
+                    sessions.Add((device.DeviceId, id));
+                }
+            }
+        }
+        _engine.SetPeakMeterTargets(deviceIds.Count == 0
+            ? AudioPeakMeterTargets.Empty
+            : new AudioPeakMeterTargets(deviceIds, sessions));
     }
 
     internal void ApplySnapshot(AudioStateSnapshot snapshot)
@@ -404,7 +465,8 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
                     _engine,
                     _settings,
                     _iconCache,
-                    ReportTransientError);
+                    ReportTransientError,
+                    UpdatePeakMeterTargets);
 
                 existingById[snap.DeviceId] = created;
                 if (targetIndex <= AllDevices.Count)
@@ -443,6 +505,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         {
             if (!desiredVisible.Contains(VisibleDevices[i]))
             {
+                VisibleDevices[i].ClearPeaks();
                 VisibleDevices.RemoveAt(i);
             }
         }
@@ -466,6 +529,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsEmptyDueToHiddenDevices));
         OnPropertyChanged(nameof(EmptyStateTitle));
         OnPropertyChanged(nameof(EmptyStateDescription));
+        UpdatePeakMeterTargets();
     }
 
     private static void OpenWindowsSoundSettings()
@@ -487,6 +551,10 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _disposed = true;
+        if (_isFlyoutOpen)
+        {
+            OnFlyoutClosed();
+        }
         _transientErrorTimer.Stop();
         _transientErrorTimer.Tick -= OnTransientErrorTimerTick;
         _engine.StateChanged -= OnEngineStateChanged;

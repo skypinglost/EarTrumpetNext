@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Media;
 using EarTrumpetNext.App.Services;
@@ -15,6 +16,7 @@ public sealed class RouteTargetItem(string? deviceId, string displayName, bool i
 
 public sealed class AudioSessionViewModel : ObservableObject
 {
+    private static readonly PropertyChangedEventArgs PeakLevelChangedArgs = new(nameof(PeakLevel));
     private readonly record struct PendingSessionVolumePush(
         IReadOnlyList<string> TargetInstanceIds,
         string DeviceId,
@@ -25,6 +27,7 @@ public sealed class AudioSessionViewModel : ObservableObject
     private readonly SettingsService _settings;
     private readonly AppIconCache _iconCache;
     private readonly Action<string?> _reportTransientError;
+    private readonly Action? _updatePeakMeterTargets;
 
     private string _displayName = string.Empty;
     private string? _executablePath;
@@ -38,6 +41,7 @@ public sealed class AudioSessionViewModel : ObservableObject
     private string? _persistedDeviceId;
     private PersistedRouteState _routeState;
     private bool _isSystemSounds;
+    private bool _isActive;
     private bool _isRoutingSupported;
     private bool _hasMixedVolume;
     private bool _hasMixedMute;
@@ -97,6 +101,8 @@ public sealed class AudioSessionViewModel : ObservableObject
             }
         }
     }
+
+    internal bool CanSamplePeak => _isActive && !ShowMutedIndicator;
 
     public bool CanRoute => _isRoutingSupported && !IsSystemSounds && GroupedProcessIds.Count > 0;
 
@@ -211,6 +217,7 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(MuteAutomationName));
                 if (!_suppressAudioPush)
                 {
+                    _updatePeakMeterTargets?.Invoke();
                     _ = PushMuteAsync(value);
                 }
             }
@@ -222,7 +229,7 @@ public sealed class AudioSessionViewModel : ObservableObject
     public double PeakLevel
     {
         get => _peakLevel;
-        set => SetProperty(ref _peakLevel, Math.Clamp(value, 0.0, 1.0));
+        set => SetPeakLevel(ref _peakLevel, value, PeakLevelChangedArgs);
     }
 
     public string VolumeText => IsVolumeAvailable ? ((int)Math.Round(VolumePercent)).ToString() : "--";
@@ -241,7 +248,8 @@ public sealed class AudioSessionViewModel : ObservableObject
         IAudioEngine engine,
         SettingsService settings,
         AppIconCache iconCache,
-        Action<string?> reportTransientError)
+        Action<string?> reportTransientError,
+        Action? updatePeakMeterTargets = null)
     {
         GroupKey = string.IsNullOrWhiteSpace(snapshot.GroupKey) ? snapshot.InstanceId : snapshot.GroupKey;
         InstanceId = snapshot.InstanceId;
@@ -251,6 +259,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         _settings = settings;
         _iconCache = iconCache;
         _reportTransientError = reportTransientError;
+        _updatePeakMeterTargets = updatePeakMeterTargets;
 
         ToggleMuteCommand = new RelayCommand(
             () =>
@@ -285,6 +294,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         GroupedProcessIds = snapshot.GroupedProcessIds;
         DisplayName = snapshot.DisplayName;
         IsSystemSounds = snapshot.IsSystemSounds;
+        _isActive = snapshot.State == AudioSessionVisualState.Active;
         RouteState = snapshot.RouteState;
         PersistedDeviceId = snapshot.PersistedDeviceId;
         HasMixedVolume = snapshot.HasMixedVolume;
@@ -546,6 +556,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         if (failed && _lastSnapshotMuted.HasValue)
         {
             ApplySnapshotMute(_lastSnapshotMuted.Value);
+            _updatePeakMeterTargets?.Invoke();
         }
     }
 

@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+
 namespace EarTrumpetNext.Audio.Models;
 
 public enum AudioSessionVisualState
@@ -77,6 +79,29 @@ public sealed record AudioStateSnapshot(
     IReadOnlyList<AudioDeviceSnapshot> Devices,
     bool IsPerAppRoutingSupported = false,
     int PerAppRoutingInitHResult = 0);
+
+public sealed class AudioPeakMeterTargets
+{
+    public static AudioPeakMeterTargets Empty { get; } = new(
+        Array.Empty<string>(),
+        Array.Empty<(string DeviceId, string InstanceId)>());
+
+    public FrozenSet<string> DeviceIds { get; }
+    public FrozenDictionary<string, FrozenSet<string>> SessionIdsByDevice { get; }
+    public bool IsEmpty => DeviceIds.Count == 0 && SessionIdsByDevice.Count == 0;
+
+    public AudioPeakMeterTargets(
+        IEnumerable<string> deviceIds,
+        IEnumerable<(string DeviceId, string InstanceId)> sessions)
+    {
+        DeviceIds = deviceIds.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+        SessionIdsByDevice = sessions.GroupBy(s => s.DeviceId, StringComparer.OrdinalIgnoreCase)
+            .ToFrozenDictionary(
+                group => group.Key,
+                group => group.Select(s => s.InstanceId).ToFrozenSet(StringComparer.Ordinal),
+                StringComparer.OrdinalIgnoreCase);
+    }
+}
 
 public sealed record AudioPeakSnapshot(
     IReadOnlyDictionary<string, float> DevicePeaks,

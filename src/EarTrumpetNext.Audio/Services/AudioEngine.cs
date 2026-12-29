@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
@@ -27,6 +28,7 @@ public sealed class AudioEngine : IAudioEngine
 
     private readonly record struct WorkItem(Action Execute, Action? Cancel);
 
+    private readonly WorkItem _samplePeaksWorkItem;
     private readonly Channel<WorkItem> _workQueue = Channel.CreateUnbounded<WorkItem>(new UnboundedChannelOptions
     {
         SingleReader = true,
@@ -56,6 +58,8 @@ public sealed class AudioEngine : IAudioEngine
     private Timer? _reconnectTimer;
 
     private volatile bool _peakMeteringEnabled;
+    private volatile AudioPeakMeterTargets? _peakMeterTargets;
+    private int _resetPeakHistory;
     private volatile bool _disposed;
     private long _snapshotVersion;
     private long _deviceGenerationCounter;
@@ -75,6 +79,12 @@ public sealed class AudioEngine : IAudioEngine
     private IPolicyConfig? _policyConfig;
     private IAudioPolicyConfigBridge? _policyConfigBridge;
     private readonly Dictionary<string, TrackedDevice> _trackedDevices = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly AudioPeakSnapshot EmptyPeaks = new(
+        FrozenDictionary<string, float>.Empty, FrozenDictionary<string, float>.Empty);
+    private AudioPeakSnapshot _lastPeaks = EmptyPeaks;
+    private readonly Dictionary<string, float> _devicePeaks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, float> _sessionPeaks = new(StringComparer.Ordinal);
 
     private AudioStateSnapshot _currentState = new(
         Version: 0,
@@ -105,6 +115,7 @@ public sealed class AudioEngine : IAudioEngine
         _onReconnectScheduled = onReconnectScheduled;
         _onReleaseComObject = onReleaseComObject;
         _processResolver = new ProcessInfoResolver(processCreationTimeProvider);
+        _samplePeaksWorkItem = new WorkItem(SamplePeaksOnWorker, () => Interlocked.Exchange(ref _peakSampleQueued, 0));
     }
 
     internal Action<object>? OnReleaseComObject
@@ -553,6 +564,7 @@ public sealed class AudioEngine : IAudioEngine
                 int hr = session.SimpleVolume.SetMute(isMuted, ref ctx);
                 if (hr == 0)
                 {
+                    session.IsMuted = isMuted;
                     succeeded++;
                 }
                 else
@@ -843,9 +855,10 @@ public sealed class AudioEngine : IAudioEngine
             : ProcessInfoResolver.TryGetProcessCreationTime(processId);
     }
 
+    public void SetPeakMeterTargets(AudioPeakMeterTargets? targets) => _peakMeterTargets = targets;
+
     public void SetPeakMeteringEnabled(bool enabled)
     {
-        _peakMeteringEnabled = enabled;
         lock (_timerLock)
         {
             if (_disposed)
@@ -853,6 +866,7 @@ public sealed class AudioEngine : IAudioEngine
                 return;
             }
 
+            _peakMeteringEnabled = enabled;
             if (enabled)
             {
                 _peakTimer ??= new Timer(_ => PostSamplePeaks(), null, Timeout.Infinite, Timeout.Infinite);
@@ -861,6 +875,8 @@ public sealed class AudioEngine : IAudioEngine
             else
             {
                 _peakTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                // The flyout clears its bars on close, even if the next sample is identical.
+                Interlocked.Exchange(ref _resetPeakHistory, 1);
             }
         }
     }
@@ -1615,58 +1631,128 @@ public sealed class AudioEngine : IAudioEngine
     {
         Interlocked.Exchange(ref _peakSampleQueued, 0);
 
-        if (_disposed || !_peakMeteringEnabled || _trackedDevices.Count == 0)
+        if (_disposed || !_peakMeteringEnabled)
         {
             return;
         }
 
-        var devicePeaks = new Dictionary<string, float>(_trackedDevices.Count, StringComparer.OrdinalIgnoreCase);
-        var sessionPeaks = new Dictionary<string, float>(StringComparer.Ordinal);
-
-        foreach (var (deviceId, tracked) in _trackedDevices)
+        if (Interlocked.Exchange(ref _resetPeakHistory, 0) != 0)
         {
-            if (tracked.MeterInfo != null)
+            _lastPeaks = EmptyPeaks;
+        }
+
+        var targets = _peakMeterTargets;
+        if (targets is { IsEmpty: true } || _trackedDevices.Count == 0)
+        {
+            if (!ReferenceEquals(_lastPeaks, EmptyPeaks))
             {
-                try
+                _lastPeaks = EmptyPeaks;
+                RaiseEventSafe(PeaksUpdated, EmptyPeaks, nameof(PeaksUpdated));
+            }
+            return;
+        }
+
+        _devicePeaks.Clear();
+        _sessionPeaks.Clear();
+        if (targets == null)
+        {
+            foreach (var (deviceId, device) in _trackedDevices)
+            {
+                SamplePeak(device.MeterInfo, deviceId, _devicePeaks);
+                foreach (var (instanceId, session) in device.Sessions)
                 {
-                    if (tracked.MeterInfo.GetPeakValue(out float dPeak) == 0)
-                    {
-                        devicePeaks[deviceId] = SanitizeScalar(dPeak);
-                    }
-                }
-                catch
-                {
-                    // Ignore transient peak failure
+                    SamplePeak(session.MeterInfo, instanceId, _sessionPeaks);
                 }
             }
-
-            foreach (var (instanceId, session) in tracked.Sessions)
+        }
+        else
+        {
+            foreach (var deviceId in targets.DeviceIds)
             {
-                if (session.MeterInfo == null)
+                if (_trackedDevices.TryGetValue(deviceId, out var device))
+                {
+                    SamplePeak(device.MeterInfo, device.DeviceId, _devicePeaks);
+                }
+            }
+            foreach (var (deviceId, instanceIds) in targets.SessionIdsByDevice)
+            {
+                if (!_trackedDevices.TryGetValue(deviceId, out var device))
                 {
                     continue;
                 }
-
-                try
+                foreach (var instanceId in instanceIds)
                 {
-                    if (session.MeterInfo.GetPeakValue(out float sPeak) == 0)
+                    // A visible group can also contain silent or inactive streams.
+                    if (device.Sessions.TryGetValue(instanceId, out var session) && session.IsActive && !session.IsMuted)
                     {
-                        sessionPeaks[instanceId] = SanitizeScalar(sPeak);
+                        SamplePeak(session.MeterInfo, instanceId, _sessionPeaks);
                     }
-                }
-                catch
-                {
-                    // Ignore transient peak failure
                 }
             }
         }
 
-        if (_disposed)
+        if (_disposed || !_peakMeteringEnabled)
         {
             return;
         }
 
-        RaiseEventSafe(PeaksUpdated, new AudioPeakSnapshot(devicePeaks, sessionPeaks), nameof(PeaksUpdated));
+        var devices = CapturePeaks(_devicePeaks, _lastPeaks.DevicePeaks);
+        var sessions = CapturePeaks(_sessionPeaks, _lastPeaks.SessionPeaks);
+        if (ReferenceEquals(devices, _lastPeaks.DevicePeaks) && ReferenceEquals(sessions, _lastPeaks.SessionPeaks))
+        {
+            return;
+        }
+
+        _lastPeaks = devices.Count == 0 && sessions.Count == 0
+            ? EmptyPeaks
+            : new AudioPeakSnapshot(devices, sessions);
+        RaiseEventSafe(PeaksUpdated, _lastPeaks, nameof(PeaksUpdated));
+    }
+
+    private static void SamplePeak(IAudioMeterInformation? meter, string id, Dictionary<string, float> peaks)
+    {
+        try
+        {
+            if (meter != null && meter.GetPeakValue(out float value) == 0)
+            {
+                float peak = SanitizeScalar(value);
+                if (peak >= 0.001f)
+                {
+                    peaks[id] = peak;
+                }
+            }
+        }
+        catch
+        {
+            // A transient meter failure only silences this row.
+        }
+    }
+
+    private static bool PeakMapsEqual(Dictionary<string, float> current, IReadOnlyDictionary<string, float> previous)
+    {
+        if (current.Count != previous.Count)
+        {
+            return false;
+        }
+        foreach (var (id, peak) in current)
+        {
+            if (!previous.TryGetValue(id, out float value) || value != peak)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static IReadOnlyDictionary<string, float> CapturePeaks(
+        Dictionary<string, float> peaks, IReadOnlyDictionary<string, float> previous)
+    {
+        if (PeakMapsEqual(peaks, previous))
+        {
+            return previous;
+        }
+        return peaks.Count == 0 ? FrozenDictionary<string, float>.Empty
+            : peaks.ToFrozenDictionary(peaks.Comparer);
     }
 
     internal void ScheduleDebouncedRefresh(int delayMs = DebounceMs, bool preserveEarlier = false)
@@ -1724,7 +1810,7 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        if (!_workQueue.Writer.TryWrite(new WorkItem(SamplePeaksOnWorker, () => Interlocked.Exchange(ref _peakSampleQueued, 0))))
+        if (!_workQueue.Writer.TryWrite(_samplePeaksWorkItem))
         {
             Interlocked.Exchange(ref _peakSampleQueued, 0);
         }
@@ -1861,7 +1947,7 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        foreach (Delegate subscriber in handler.GetInvocationList())
+        foreach (var subscriber in Delegate.EnumerateInvocationList(handler))
         {
             if (_disposed)
             {
@@ -1870,7 +1956,7 @@ public sealed class AudioEngine : IAudioEngine
 
             try
             {
-                ((EventHandler<T>)subscriber).Invoke(this, payload);
+                subscriber(this, payload);
             }
             catch (Exception ex)
             {
@@ -2236,6 +2322,8 @@ public sealed class AudioEngine : IAudioEngine
         public IAudioSessionControl2 Control { get; }
         public ISimpleAudioVolume? SimpleVolume { get; }
         public IAudioMeterInformation? MeterInfo { get; }
+        public bool IsActive { get; set; }
+        public bool IsMuted { get; set; }
         public bool IsNotificationCreated { get; set; }
         public bool NeedsStatePolling { get; }
         public volatile bool IsDisconnected;
@@ -3294,6 +3382,14 @@ public sealed class AudioEngine : IAudioEngine
                 }
             }
 
+            foreach (var (id, snapshot) in currentPassRawSnapshots)
+            {
+                if (Sessions.TryGetValue(id, out var session))
+                {
+                    session.IsActive = snapshot.State == AudioSessionVisualState.Active;
+                    session.IsMuted = snapshot.IsMuteAvailable && snapshot.IsMuted;
+                }
+            }
             return SessionGroupingHelper.GroupAndSort(currentPassRawSnapshots.Values);
         }
 

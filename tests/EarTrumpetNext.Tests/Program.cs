@@ -76,6 +76,10 @@ internal static class Program
         Run("AudioEngine: Retry delay doubles and caps without integer overflow", TestRetryDelayBackoff);
         Run("AudioEngine: Hidden session callbacks release on the worker and wake on open", TestHiddenSessionCallbackGate);
         Run("FlyoutViewModel: Hidden state changes apply only when opened", TestHiddenFlyoutDeferredRefresh);
+        Run("AudioEngine: Peak reads are scoped by device and instance", TestPeakScopes);
+        Run("AudioEngine: Empty targets, unrestricted sampling and silent frames", TestPeakFrames);
+        Run("PeakLevel: Quantized changes and exact zero", TestPeakQuantization);
+        Run("FlyoutViewModel: Meter targets follow visible, active rows", TestFlyoutPeakTargets);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -635,6 +639,154 @@ internal static class Program
         finally
         {
             engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void WithPeakEngine(FakeMMDevice[] devices, Action<AudioEngine, BlockingCollection<AudioPeakSnapshot>> test)
+    {
+        var enumerator = new FakeMMDeviceEnumerator { DefaultMultimediaDeviceId = devices[0].DeviceId };
+        enumerator.Devices.AddRange(devices);
+        using var frames = new BlockingCollection<AudioPeakSnapshot>();
+        var engine = new AudioEngine(() => enumerator, new FakeAudioPolicyConfigBridge());
+        engine.PeaksUpdated += (_, frame) => frames.Add(frame);
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            test(engine, frames);
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static AudioPeakSnapshot NextFrame(BlockingCollection<AudioPeakSnapshot> frames) =>
+        frames.TryTake(out var frame, 2000) ? frame : throw new TimeoutException("Missing peak frame");
+
+    private static void TestPeakScopes()
+    {
+        var a = new FakeMMDevice("A") { Meter = new FakeMeter() };
+        var b = new FakeMMDevice("B") { Meter = new FakeMeter() };
+        var other = new FakeAudioSessionControl("same", 900001, "Other", Guid.Empty);
+        var target = new FakeAudioSessionControl("same", 900002, "Target", Guid.Empty);
+        var muted = new FakeAudioSessionControl("muted", 900002, "Target", Guid.Empty, muted: true);
+        var skipped = new FakeAudioSessionControl("skip", 900003, "Skip", Guid.Empty);
+        a.SessionManager.SetSessions(other);
+        b.SessionManager.SetSessions(target, muted, skipped);
+        WithPeakEngine([a, b], (engine, frames) =>
+        {
+            engine.SetPeakMeterTargets(new AudioPeakMeterTargets(["a"], [("b", "same"), ("B", "muted")]));
+            engine.SetPeakMeteringEnabled(true);
+            var frame = NextFrame(frames);
+            AssertEqual("A", frame.DevicePeaks.Keys.Single());
+            AssertEqual("same", frame.SessionPeaks.Keys.Single());
+            AssertTrue(target.Reads > 0 && a.Meter.Reads > 0, "Targeted meters must be read");
+            AssertEqual(0, b.Meter.Reads + other.Reads + muted.Reads + skipped.Reads);
+        });
+    }
+
+    private static void TestPeakFrames()
+    {
+        var meter = new FakeMeter { Peak = 0.001f };
+        var device = new FakeMMDevice("dev") { Meter = meter };
+        var session = new FakeAudioSessionControl("s", 900004, "Player", Guid.Empty);
+        device.SessionManager.SetSessions(session);
+        WithPeakEngine([device], (engine, frames) =>
+        {
+            engine.SetPeakMeteringEnabled(true);
+            var first = NextFrame(frames);
+            AssertEqual(0.001f, first.DevicePeaks["dev"]);
+            AssertEqual(session.Peak, first.SessionPeaks["s"]);
+            AssertTrue(SpinWait.SpinUntil(() => session.Reads >= 4, 2000), "Expected repeated samples");
+            engine.SetPeakMeterTargets(AudioPeakMeterTargets.Empty);
+            var empty = NextFrame(frames);
+            AssertEqual(0, empty.DevicePeaks.Count + empty.SessionPeaks.Count);
+            int reads = meter.Reads + session.Reads;
+            AssertTrue(!frames.TryTake(out _, 120), "Empty targets should clear only once");
+            AssertEqual(reads, meter.Reads + session.Reads);
+
+            engine.SetPeakMeterTargets(null);
+            AssertEqual(session.Peak, NextFrame(frames).SessionPeaks["s"]);
+            meter.Peak = 0.0009f;
+            AssertEqual(0, NextFrame(frames).DevicePeaks.Count);
+            session.Peak = 0f;
+            AssertEqual(0, NextFrame(frames).SessionPeaks.Count);
+            AssertTrue(!frames.TryTake(out _, 120), "Silence should suppress events");
+            AssertEqual(0.001f, first.DevicePeaks["dev"], "Published snapshots must stay immutable");
+        });
+    }
+
+    private static void TestPeakQuantization()
+    {
+        var state = MakeState(false, MakeSession("s", 1, "Player", null, Guid.Empty));
+        var settings = CreateTempSettings(out var dir);
+        try
+        {
+            using var vm = new FlyoutViewModel(new FakeAudioEngine(state), settings, new AppIconCache());
+            var device = vm.VisibleDevices.Single();
+            var session = device.Sessions.Single();
+            int changes = 0;
+            device.PropertyChanged += (_, _) => changes++;
+            session.PropertyChanged += (_, _) => changes++;
+            device.PeakLevel = session.PeakLevel = 0.006;
+            device.PeakLevel = session.PeakLevel = 0.004;
+            AssertEqual(0.005, device.PeakLevel);
+            AssertEqual(0.005, session.PeakLevel);
+            AssertEqual(2, changes);
+            device.PeakLevel = 0.001;
+            session.PeakLevel = 0;
+            AssertEqual(0.0, device.PeakLevel + session.PeakLevel);
+            AssertEqual(4, changes);
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    private static void TestFlyoutPeakTargets()
+    {
+        var active = MakeSession("s", 1, "Player", null, Guid.Empty) with { GroupedInstanceIds = ["s", "t"] };
+        var idle = MakeSession("idle", 2, "Idle", null, Guid.Empty, state: AudioSessionVisualState.Inactive);
+        var engine = new FakeAudioEngine(MakeState(false, active, idle));
+        var settings = CreateTempSettings(out var dir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            vm.OnFlyoutOpened();
+            var device = vm.VisibleDevices.Single();
+            var session = device.Sessions[0];
+            AssertTrue(engine.Targets.SessionIdsByDevice["dev-1"].Count == 2 &&
+                engine.Targets.SessionIdsByDevice["dev-1"].Contains("s") &&
+                engine.Targets.SessionIdsByDevice["dev-1"].Contains("t"),
+                "Only active instances");
+            device.PeakLevel = session.PeakLevel = 0.5;
+            device.IsExpanded = false;
+            AssertTrue(engine.Targets.DeviceIds.Count == 1 && engine.Targets.DeviceIds.Contains("dev-1") &&
+                engine.Targets.SessionIdsByDevice.Count == 0 &&
+                device.PeakLevel == 0.5 && session.PeakLevel == 0,
+                "Collapse keeps only the device meter and clears session bars");
+            device.IsExpanded = true;
+            session.IsMuted = true;
+            AssertTrue(engine.Targets.DeviceIds.Contains("dev-1") && engine.Targets.SessionIdsByDevice.Count == 0,
+                "Session mute keeps the device meter");
+            session.IsMuted = false;
+            AssertEqual(2, engine.Targets.SessionIdsByDevice["dev-1"].Count);
+            device.IsMuted = true;
+            AssertTrue(engine.Targets.IsEmpty, "Device mute removes all meters");
+            device.IsMuted = false;
+            settings.Current.ShowPeakMeters = false;
+            settings.Save();
+            AssertTrue(engine.Targets.IsEmpty && !engine.Metering, "Disable meters in settings");
+            settings.Current.ShowPeakMeters = true;
+            settings.Save();
+            AssertTrue(!engine.Targets.IsEmpty && engine.Metering, "Re-enable meters");
+            vm.OnFlyoutClosed();
+            AssertTrue(engine.Targets.IsEmpty && !engine.Metering, "Close clears targets and stops sampling");
+        }
+        finally
+        {
+            TryDeleteDir(dir);
         }
     }
 
@@ -2597,7 +2749,11 @@ internal static class Program
         public Task<AudioCommandResult> SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted)
             => OnSetSessionMute != null ? OnSetSessionMute(isMuted) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> RouteProcessesToDeviceAsync(IReadOnlyList<int> processIds, string? targetDeviceId, bool includeCommunications = true, IReadOnlyList<string>? expectedInstanceIds = null) => Task.FromResult(NextCommandResult);
-        public void SetPeakMeteringEnabled(bool enabled) { }
+        public AudioPeakMeterTargets Targets { get; private set; } = AudioPeakMeterTargets.Empty;
+        public bool Metering { get; private set; }
+        public void SetPeakMeterTargets(AudioPeakMeterTargets? targets) =>
+            Targets = targets ?? throw new ArgumentNullException(nameof(targets));
+        public void SetPeakMeteringEnabled(bool enabled) => Metering = enabled;
         public void SetFlyoutVisible(bool visible) { }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -2721,6 +2877,7 @@ internal static class Program
 
         public string DeviceId { get; }
         public FakeAudioEndpointVolume EndpointVolume { get; }
+        public FakeMeter? Meter { get; init; }
         public FakeAudioSessionManager2 SessionManager { get; }
         public Func<IAudioEndpointVolume>? EndpointVolumeFactory { get; set; }
         public Func<(int Hr, IAudioEndpointVolume? Volume)>? EndpointVolumeActivateHandler { get; set; }
@@ -2749,6 +2906,12 @@ internal static class Program
                 }
 
                 ppInterface = EndpointVolumeFactory != null ? EndpointVolumeFactory() : EndpointVolume;
+                return 0;
+            }
+
+            if (iid == CoreAudioGuids.IidIAudioMeterInformation && Meter != null)
+            {
+                ppInterface = Meter;
                 return 0;
             }
 
@@ -2960,7 +3123,25 @@ internal static class Program
         }
     }
 
-    private sealed class FakeAudioSessionControl : IAudioSessionControl, IAudioSessionControl2, ISimpleAudioVolume
+    private class FakeMeter : IAudioMeterInformation
+    {
+        private int _reads;
+        public int Reads => Volatile.Read(ref _reads);
+        public volatile float Peak = 0.5f;
+
+        public int GetPeakValue(out float pfPeak)
+        {
+            Interlocked.Increment(ref _reads);
+            pfPeak = Peak;
+            return 0;
+        }
+
+        public int GetMeteringChannelCount(out uint pnChannelCount) => throw new NotSupportedException();
+        public int GetChannelsPeakValues(uint u32ChannelCount, float[] afPeakValues) => throw new NotSupportedException();
+        public int QueryHardwareSupport(out uint pdwHardwareSupportMask) => throw new NotSupportedException();
+    }
+
+    private sealed class FakeAudioSessionControl : FakeMeter, IAudioSessionControl, IAudioSessionControl2, ISimpleAudioVolume
     {
         private IAudioSessionEvents? _registeredEvents;
         private int _registerCount;
