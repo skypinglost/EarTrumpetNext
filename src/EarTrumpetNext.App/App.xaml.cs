@@ -31,7 +31,8 @@ public partial class App : Application
     private int _trayUpdateScheduled;
     private int _trayForceRedrawPending;
     private long _lastTraySnapshotVersion = -1;
-    private bool _trayInitialized;
+    private TrayVisualState? _lastTrayVisualState;
+    private volatile bool _trayInitialized;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -53,6 +54,7 @@ public partial class App : Application
             _iconCache = new AppIconCache();
 
             _audioEngine = new AudioEngine();
+            _audioEngine.SetFlyoutVisible(false);
             await _audioEngine.StartAsync();
 
             if (_isShuttingDown || _audioEngine == null || _themeService == null || _settingsService == null || _iconCache == null)
@@ -86,6 +88,15 @@ public partial class App : Application
 
     private void OnAudioEngineStateChanged(object? sender, AudioStateSnapshot snapshot)
     {
+        if (!ShouldScheduleTrayUpdate(
+                snapshot,
+                Volatile.Read(ref _lastTrayVisualState),
+                _trayInitialized,
+                forceRedraw: false))
+        {
+            return;
+        }
+
         ScheduleTrayUpdate(forceRedraw: false);
     }
 
@@ -132,33 +143,84 @@ public partial class App : Application
             return;
         }
 
+        if (!ShouldScheduleTrayUpdate(
+                snapshot,
+                Volatile.Read(ref _lastTrayVisualState),
+                _trayInitialized,
+                forceRedraw))
+        {
+            if (snapshot.Version > _lastTraySnapshotVersion)
+            {
+                _lastTraySnapshotVersion = snapshot.Version;
+            }
+            return;
+        }
+
         if (snapshot.Version > _lastTraySnapshotVersion)
         {
             _lastTraySnapshotVersion = snapshot.Version;
         }
 
-        var def = GetDefaultDevice(snapshot);
-        bool effectiveMuted = def == null || !def.IsVolumeAvailable || (def.IsMuteAvailable && def.IsMuted);
-        float effectiveVol = (def != null && def.IsVolumeAvailable) ? def.Volume : 0f;
-        string tooltip = FormatTrayTooltip(def);
-
+        var trayState = TrayVisualState.FromSnapshot(snapshot);
         if (!_trayInitialized)
         {
-            _trayInitialized = true;
             _trayIconService.Initialize(
-                effectiveVol,
-                effectiveMuted,
+                trayState.EffectiveVolume,
+                trayState.EffectiveMuted,
                 _themeService.IsTaskbarLightTheme,
-                tooltip);
+                trayState.Tooltip);
+            Volatile.Write(ref _lastTrayVisualState, trayState);
+            _trayInitialized = true;
         }
         else
         {
             _trayIconService.UpdateState(
-                effectiveVol,
-                effectiveMuted,
+                trayState.EffectiveVolume,
+                trayState.EffectiveMuted,
                 _themeService.IsTaskbarLightTheme,
-                tooltip);
+                trayState.Tooltip);
+            Volatile.Write(ref _lastTrayVisualState, trayState);
         }
+    }
+
+    internal sealed record TrayVisualState(
+        float EffectiveVolume,
+        bool EffectiveMuted,
+        bool IsVolumeAvailable,
+        string Tooltip)
+    {
+        public static TrayVisualState FromSnapshot(AudioStateSnapshot snapshot)
+        {
+            var def = GetDefaultDevice(snapshot);
+            bool isVolumeAvailable = def != null && def.IsVolumeAvailable;
+            bool effectiveMuted = def == null || !def.IsVolumeAvailable || (def.IsMuteAvailable && def.IsMuted);
+            float effectiveVol = isVolumeAvailable ? def!.Volume : 0f;
+            string tooltip = FormatTrayTooltip(def);
+            return new TrayVisualState(effectiveVol, effectiveMuted, isVolumeAvailable, tooltip);
+        }
+
+        public bool Matches(TrayVisualState other)
+        {
+            return IsVolumeAvailable == other.IsVolumeAvailable &&
+                EffectiveMuted == other.EffectiveMuted &&
+                Math.Abs(EffectiveVolume - other.EffectiveVolume) < 0.0001f &&
+                string.Equals(Tooltip, other.Tooltip, StringComparison.Ordinal);
+        }
+    }
+
+    internal static bool ShouldScheduleTrayUpdate(
+        AudioStateSnapshot incomingSnapshot,
+        TrayVisualState? lastAppliedState,
+        bool trayInitialized,
+        bool forceRedraw)
+    {
+        if (forceRedraw || !trayInitialized || lastAppliedState == null)
+        {
+            return true;
+        }
+
+        var incomingState = TrayVisualState.FromSnapshot(incomingSnapshot);
+        return !incomingState.Matches(lastAppliedState);
     }
 
     internal static bool ShouldApplyTraySnapshot(long incomingVersion, long lastAppliedVersion, bool forceRedraw)

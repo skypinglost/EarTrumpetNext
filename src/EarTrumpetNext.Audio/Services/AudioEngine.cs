@@ -56,6 +56,7 @@ public sealed class AudioEngine : IAudioEngine
     private Timer? _reconnectTimer;
 
     private volatile bool _peakMeteringEnabled;
+    private volatile bool _flyoutVisible = true;
     private volatile bool _disposed;
     private long _snapshotVersion;
     private long _deviceGenerationCounter;
@@ -63,6 +64,7 @@ public sealed class AudioEngine : IAudioEngine
     private int _reconnectAttempt;
     private int _peakSampleQueued;
     private int _refreshQueued;
+    private int _hiddenDirty;
 
     // COM state — ONLY touched on _workerThread
     private IMMDeviceEnumerator? _enumerator;
@@ -769,6 +771,20 @@ public sealed class AudioEngine : IAudioEngine
         }
     }
 
+    public void SetFlyoutVisible(bool visible)
+    {
+        _flyoutVisible = visible;
+        if (!visible || _disposed)
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _hiddenDirty, 0) != 0)
+        {
+            EnqueueImmediateRefresh();
+        }
+    }
+
     private void WorkerLoop(TaskCompletionSource readyTcs)
     {
         try
@@ -1072,6 +1088,8 @@ public sealed class AudioEngine : IAudioEngine
         {
             return;
         }
+
+        Interlocked.Exchange(ref _hiddenDirty, 0);
 
         // F7 / N5: Snapshot confirmed-removed IDs and monotonic event sequence numbers recorded prior to this enumeration
         var removedSnapshot = _confirmedRemovedDeviceIds.ToArray();
@@ -1412,7 +1430,8 @@ public sealed class AudioEngine : IAudioEngine
                 bool consumed = false;
                 try
                 {
-                    if (_trackedDevices.TryGetValue(deviceId, out var tracked) &&
+                    if (_flyoutVisible &&
+                        _trackedDevices.TryGetValue(deviceId, out var tracked) &&
                         tracked.Generation == deviceGeneration &&
                         newSession is IAudioSessionControl2 control2)
                     {
@@ -1446,7 +1465,7 @@ public sealed class AudioEngine : IAudioEngine
                     }
                 }
 
-                ScheduleDebouncedRefresh(60);
+                ScheduleRefreshIfVisibleOrMarkDirty(60);
             },
             Cancel: () => ReleaseComObjectRaw(newSession)));
 
@@ -1535,6 +1554,49 @@ public sealed class AudioEngine : IAudioEngine
         }
 
         RaiseEventSafe(PeaksUpdated, new AudioPeakSnapshot(devicePeaks, sessionPeaks), nameof(PeaksUpdated));
+    }
+
+    private void EnqueueImmediateRefresh()
+    {
+        if (!_disposed && Interlocked.Exchange(ref _refreshQueued, 1) == 0)
+        {
+            if (!_workQueue.Writer.TryWrite(new WorkItem(RebuildAllDevicesAndPublish, () => Interlocked.Exchange(ref _refreshQueued, 0))))
+            {
+                Interlocked.Exchange(ref _refreshQueued, 0);
+            }
+        }
+    }
+
+    internal bool IsDefaultTrayDevice(string deviceId)
+    {
+        var state = Volatile.Read(ref _currentState);
+        if (!string.IsNullOrWhiteSpace(state.DefaultMultimediaDeviceId))
+        {
+            return string.Equals(state.DefaultMultimediaDeviceId, deviceId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return state.Devices.Count > 0 &&
+            string.Equals(state.Devices[0].DeviceId, deviceId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal void ScheduleRefreshIfVisibleOrMarkDirty(int delayMs = DebounceMs, bool preserveEarlier = false)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (_flyoutVisible)
+        {
+            ScheduleDebouncedRefresh(delayMs, preserveEarlier);
+            return;
+        }
+
+        Interlocked.Exchange(ref _hiddenDirty, 1);
+        if (_flyoutVisible && Interlocked.Exchange(ref _hiddenDirty, 0) != 0)
+        {
+            ScheduleDebouncedRefresh(delayMs, preserveEarlier);
+        }
     }
 
     internal void ScheduleDebouncedRefresh(int delayMs = DebounceMs, bool preserveEarlier = false)
@@ -1971,7 +2033,7 @@ public sealed class AudioEngine : IAudioEngine
         }
     }
 
-    private sealed class EndpointVolumeCallback(AudioEngine engine) : IAudioEndpointVolumeCallback
+    private sealed class EndpointVolumeCallback(AudioEngine engine, string deviceId) : IAudioEndpointVolumeCallback
     {
         public int OnNotify(IntPtr pNotifyData)
         {
@@ -1993,7 +2055,14 @@ public sealed class AudioEngine : IAudioEngine
                 }
             }
 
-            engine.ScheduleDebouncedRefresh(25);
+            if (engine.IsDefaultTrayDevice(deviceId))
+            {
+                engine.ScheduleDebouncedRefresh(25);
+            }
+            else
+            {
+                engine.ScheduleRefreshIfVisibleOrMarkDirty(25);
+            }
             return 0;
         }
     }
@@ -2008,7 +2077,7 @@ public sealed class AudioEngine : IAudioEngine
             }
             else
             {
-                engine.ScheduleDebouncedRefresh(60);
+                engine.ScheduleRefreshIfVisibleOrMarkDirty(60);
             }
             return 0;
         }
@@ -2021,13 +2090,13 @@ public sealed class AudioEngine : IAudioEngine
     {
         public int OnDisplayNameChanged(string newDisplayName, IntPtr eventContext)
         {
-            engine.ScheduleDebouncedRefresh();
+            engine.ScheduleRefreshIfVisibleOrMarkDirty();
             return 0;
         }
 
         public int OnIconPathChanged(string newIconPath, IntPtr eventContext)
         {
-            engine.ScheduleDebouncedRefresh();
+            engine.ScheduleRefreshIfVisibleOrMarkDirty();
             return 0;
         }
 
@@ -2037,7 +2106,7 @@ public sealed class AudioEngine : IAudioEngine
                 Marshal.PtrToStructure<Guid>(eventContext) == CoreAudioGuids.EventContext;
             if (!isSelfContext)
             {
-                engine.ScheduleDebouncedRefresh(30);
+                engine.ScheduleRefreshIfVisibleOrMarkDirty(30);
             }
             return 0;
         }
@@ -2046,7 +2115,7 @@ public sealed class AudioEngine : IAudioEngine
 
         public int OnGroupingParamChanged(ref Guid newGroupingParam, IntPtr eventContext)
         {
-            engine.ScheduleDebouncedRefresh();
+            engine.ScheduleRefreshIfVisibleOrMarkDirty();
             return 0;
         }
 
@@ -2057,14 +2126,14 @@ public sealed class AudioEngine : IAudioEngine
                 onExpired?.Invoke();
             }
 
-            engine.ScheduleDebouncedRefresh(60);
+            engine.ScheduleRefreshIfVisibleOrMarkDirty(60);
             return 0;
         }
 
         public int OnSessionDisconnected(AudioSessionDisconnectReason disconnectReason)
         {
             onDisconnected?.Invoke();
-            engine.ScheduleDebouncedRefresh(60);
+            engine.ScheduleRefreshIfVisibleOrMarkDirty(60);
             return 0;
         }
     }
@@ -2215,7 +2284,7 @@ public sealed class AudioEngine : IAudioEngine
                 if (volObj is IAudioEndpointVolume vol)
                 {
                     EndpointVolume = vol;
-                    _volumeCallback = new EndpointVolumeCallback(_engine);
+                    _volumeCallback = new EndpointVolumeCallback(_engine, DeviceId);
                     try
                     {
                         if (EndpointVolume.RegisterControlChangeNotify(_volumeCallback) == 0)
@@ -2385,7 +2454,7 @@ public sealed class AudioEngine : IAudioEngine
                 bool callbackOnlyRepaired = false;
                 if (!_endpointVolumeFaulted && EndpointVolume != null && !_volumeCallbackRegistered)
                 {
-                    var cb = new EndpointVolumeCallback(_engine);
+                    var cb = new EndpointVolumeCallback(_engine, DeviceId);
                     try
                     {
                         if (EndpointVolume.RegisterControlChangeNotify(cb) == 0)
@@ -2460,7 +2529,7 @@ public sealed class AudioEngine : IAudioEngine
                                         retainOldVolOwnership = true;
                                     }
 
-                                    var candidateCb = new EndpointVolumeCallback(_engine);
+                                    var candidateCb = new EndpointVolumeCallback(_engine, DeviceId);
                                     nextCbRegistered = false;
                                     try
                                     {
@@ -3114,7 +3183,7 @@ public sealed class AudioEngine : IAudioEngine
             // F2: If any active session failed RegisterAudioSessionNotification, schedule low-frequency GetState poll
             if (Sessions.Values.Any(s => s.NeedsStatePolling))
             {
-                _engine.ScheduleDebouncedRefresh(UnregisteredSessionPollMs, preserveEarlier: true);
+                _engine.ScheduleRefreshIfVisibleOrMarkDirty(UnregisteredSessionPollMs, preserveEarlier: true);
             }
 
             return SessionGroupingHelper.GroupAndSort(currentPassRawSnapshots.Values);

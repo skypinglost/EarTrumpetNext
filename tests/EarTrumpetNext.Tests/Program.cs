@@ -69,6 +69,10 @@ internal static class Program
         Run("R19: Device/Session mute failure rolls back UI IsMuted to snapshot and reports error", TestR19MuteFailureRollsBackUiAndReportsError);
         Run("R20: FlyoutViewModel/AudioDeviceViewModel tolerate duplicate keys and guard post-Dispose callbacks", TestR20DuplicateKeysAndDisposeCallbackGuards);
         Run("R21: SettingsService disk write failure rolls back Current and suppresses SettingsChanged", TestR21SettingsSaveFailureRollsBackAndSuppressesEvent);
+        Run("Hidden: AudioEngine gates session and non-default callbacks while hidden and reconciles once on open", TestHiddenEngineGatesSessionAndNonDefaultUpdatesAndReconcilesOnOpen);
+        Run("Hidden: AudioEngine still publishes default-device volume, mute, and switch while hidden", TestHiddenEnginePublishesDefaultDeviceVolumeMuteAndSwitch);
+        Run("Hidden: FlyoutViewModel defers snapshot, settings, and icon loads until OnFlyoutOpened", TestHiddenFlyoutViewModelDefersSnapshotsSettingsAndIconsUntilOpened);
+        Run("Hidden: App tray delta check skips unchanged snapshots and dispatches on default-device changes", TestAppTrayDeltaSkipsUnchangedAndDetectsDefaultChanges);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -2233,6 +2237,292 @@ internal static class Program
         try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); } catch { }
     }
 
+    private static void TestHiddenEngineGatesSessionAndNonDefaultUpdatesAndReconcilesOnOpen()
+    {
+        var sessionA = new FakeAudioSessionControl("inst-A", 999_900, "AppA", Guid.NewGuid(), volume: 0.5f);
+        var smDefault = new FakeAudioSessionManager2();
+        smDefault.SetSessions(sessionA);
+
+        var devDefault = new FakeMMDevice("dev-default", sessionManager: smDefault);
+        var devSecondary = new FakeMMDevice("dev-secondary");
+        int enumCount = 0;
+
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-default",
+            DefaultCommunicationsDeviceId = "dev-default",
+            OnBeforeEnumAudioEndpoints = () => Interlocked.Increment(ref enumCount)
+        };
+        enumerator.Devices.Add(devDefault);
+        enumerator.Devices.Add(devSecondary);
+
+        var releasedCreated = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var createdSession = new FakeAudioSessionControl("inst-created", 999_901, "AppCreated", Guid.NewGuid(), volume: 0.6f);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L,
+            onReleaseComObject: obj =>
+            {
+                if (ReferenceEquals(obj, createdSession))
+                {
+                    releasedCreated.TrySetResult(true);
+                }
+            });
+
+        var reconciledTcs = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.StateChanged += (_, snap) =>
+        {
+            var d1 = snap.Devices.FirstOrDefault(d => d.DeviceId == "dev-default");
+            var d2 = snap.Devices.FirstOrDefault(d => d.DeviceId == "dev-secondary");
+            var sA = d1?.Sessions.FirstOrDefault(s => s.InstanceId == "inst-A");
+            var sNew = d1?.Sessions.FirstOrDefault(s => s.InstanceId == "inst-created");
+            if (d2 != null && Math.Abs(d2.Volume - 0.2f) < 0.01f &&
+                sA != null && Math.Abs(sA.Volume - 0.25f) < 0.01f &&
+                sNew != null)
+            {
+                reconciledTcs.TrySetResult(snap);
+            }
+        };
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            engine.SetFlyoutVisible(false);
+            int enumBefore = Volatile.Read(ref enumCount);
+
+            // Session events, session creation, and non-default endpoint volume changes must not rebuild while hidden
+            sessionA.Volume = 0.25f;
+            AssertEqual(0, sessionA.NotifySimpleVolumeChanged(0.25f, false, IntPtr.Zero), "OnSimpleVolumeChanged while hidden");
+            AssertEqual(0, sessionA.NotifyDisplayNameChanged("AppA-Hidden", IntPtr.Zero), "OnDisplayNameChanged while hidden");
+            smDefault.SetSessions(sessionA, createdSession);
+            smDefault.NotifySessionCreated(createdSession);
+            devSecondary.EndpointVolume.Volume = 0.2f;
+            devSecondary.EndpointVolume.NotifyVolumeChanged(IntPtr.Zero);
+
+            AssertTrue(releasedCreated.Task.Wait(TimeSpan.FromSeconds(2)),
+                "HandleSessionCreatedCallback must deterministically release COM session on worker thread when hidden");
+            Thread.Sleep(220);
+            AssertEqual(enumBefore, Volatile.Read(ref enumCount),
+                "Hidden AudioEngine must run zero rebuilds for session and non-default endpoint notifications");
+
+            // Transitioning hidden -> visible when dirty triggers one rebuild and publishes current state
+            engine.SetFlyoutVisible(true);
+            AssertTrue(reconciledTcs.Task.Wait(TimeSpan.FromSeconds(3)),
+                "SetFlyoutVisible(true) must reconcile dirty state and publish updated devices and sessions");
+            int enumAfterOpen = Volatile.Read(ref enumCount);
+            AssertEqual(enumBefore + 1, enumAfterOpen, "Dirty hidden->visible transition should trigger exactly one rebuild");
+
+            // Clean hidden -> visible transition must not trigger a rebuild
+            engine.SetFlyoutVisible(false);
+            engine.SetFlyoutVisible(true);
+            Thread.Sleep(150);
+            AssertEqual(enumAfterOpen, Volatile.Read(ref enumCount), "Clean hidden->visible transition should trigger zero rebuilds");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestHiddenEnginePublishesDefaultDeviceVolumeMuteAndSwitch()
+    {
+        var dev1 = new FakeMMDevice("dev-1");
+        var dev2 = new FakeMMDevice("dev-2");
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev1);
+        enumerator.Devices.Add(dev2);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        var volMuteUpdatedTcs = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var defaultSwitchedTcs = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.StateChanged += (_, snap) =>
+        {
+            var d1 = snap.Devices.FirstOrDefault(d => d.DeviceId == "dev-1");
+            if (d1 != null && Math.Abs(d1.Volume - 0.35f) < 0.01f && d1.IsMuted)
+            {
+                volMuteUpdatedTcs.TrySetResult(snap);
+            }
+            if (string.Equals(snap.DefaultMultimediaDeviceId, "dev-2", StringComparison.OrdinalIgnoreCase))
+            {
+                defaultSwitchedTcs.TrySetResult(snap);
+            }
+        };
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            engine.SetFlyoutVisible(false);
+
+            dev1.EndpointVolume.Volume = 0.35f;
+            dev1.EndpointVolume.Muted = true;
+            dev1.EndpointVolume.NotifyVolumeChanged(IntPtr.Zero);
+            AssertTrue(volMuteUpdatedTcs.Task.Wait(TimeSpan.FromSeconds(3)),
+                "Default device volume/mute change must still publish while hidden");
+
+            enumerator.DefaultMultimediaDeviceId = "dev-2";
+            enumerator.NotifyDefaultDeviceChanged(EDataFlow.Render, ERole.Multimedia, "dev-2");
+            AssertTrue(defaultSwitchedTcs.Task.Wait(TimeSpan.FromSeconds(3)),
+                "Default endpoint switch must still publish while hidden");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestHiddenFlyoutViewModelDefersSnapshotsSettingsAndIconsUntilOpened()
+    {
+        var dev1 = new AudioDeviceSnapshot(
+            "dev-1", "Speakers", "Speakers", "Test", null, 0.5f, false, true, true, true,
+            Array.Empty<AudioSessionSnapshot>(), true);
+        var dev2 = new AudioDeviceSnapshot(
+            "dev-2", "Headphones", "Headphones", "Test", null, 0.4f, false, false, false, true,
+            Array.Empty<AudioSessionSnapshot>(), true);
+        var initialState = new AudioStateSnapshot(
+            Version: 1,
+            Timestamp: DateTimeOffset.UtcNow,
+            IsConnected: true,
+            ErrorMessage: null,
+            DefaultMultimediaDeviceId: "dev-1",
+            DefaultCommunicationsDeviceId: "dev-1",
+            Devices: new[] { dev1, dev2 },
+            IsPerAppRoutingSupported: true,
+            PerAppRoutingInitHResult: 0);
+
+        var engine = new FakeAudioEngine(initialState);
+        var settings = CreateTempSettings(out var tempDir);
+        int dispatchCount = 0;
+        var iconLoadedTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int iconLoadCount = 0;
+        var iconCache = new AppIconCache(path =>
+        {
+            Interlocked.Increment(ref iconLoadCount);
+            iconLoadedTcs.TrySetResult(path);
+            return null;
+        });
+
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, iconCache, action =>
+            {
+                Interlocked.Increment(ref dispatchCount);
+                action();
+            });
+
+            AssertEqual(false, engine.LastFlyoutVisible, "FlyoutViewModel constructor should mark engine hidden");
+            AssertEqual(0, Volatile.Read(ref dispatchCount), "Initial state should not schedule background dispatch");
+            AssertEqual(2, vm.VisibleDevices.Count, "Both devices visible initially");
+
+            // While hidden: StateChanged and SettingsChanged must not dispatch ApplySnapshot or load icons
+            var sessWithIcon = MakeSession("inst-icon", 4242, "Player", @"C:\Apps\player.exe", Guid.Empty);
+            var updatedState = initialState with
+            {
+                Version = 2,
+                Devices = new[] { dev1 with { Volume = 0.8f, Sessions = new[] { sessWithIcon } }, dev2 }
+            };
+            engine.RaiseStateChanged(updatedState);
+            settings.SetDeviceHidden("dev-2", true);
+
+            AssertEqual(0, Volatile.Read(ref dispatchCount), "Hidden FlyoutViewModel must dispatch zero updates");
+            AssertEqual(0, Volatile.Read(ref iconLoadCount), "Hidden FlyoutViewModel must trigger zero icon loads");
+            AssertEqual(0, vm.AllDevices[0].Sessions.Count, "Hidden FlyoutViewModel must not mutate Sessions");
+            AssertEqual(2, vm.VisibleDevices.Count, "Hidden FlyoutViewModel must defer settings reconciliation");
+
+            // Opening flyout reconciles pending snapshot, pending settings, icon loads, and notifies engine
+            vm.OnFlyoutOpened();
+            AssertEqual(true, engine.LastFlyoutVisible, "OnFlyoutOpened must notify engine visible");
+            AssertEqual(1, vm.AllDevices[0].Sessions.Count, "OnFlyoutOpened must reconcile pending snapshot immediately");
+            AssertEqual(1, vm.VisibleDevices.Count, "OnFlyoutOpened must reconcile deferred hidden-device setting");
+            AssertTrue(iconLoadedTcs.Task.Wait(TimeSpan.FromSeconds(2)),
+                "OnFlyoutOpened reconciliation must start icon load for newly visible session");
+
+            // While open: StateChanged dispatches normally
+            engine.RaiseStateChanged(updatedState with { Version = 3, Devices = new[] { dev1 with { Volume = 0.6f, Sessions = new[] { sessWithIcon } }, dev2 } });
+            AssertEqual(1, Volatile.Read(ref dispatchCount), "Open FlyoutViewModel must dispatch incoming snapshot");
+
+            // Closing flyout notifies engine hidden and re-engages gating
+            vm.OnFlyoutClosed();
+            AssertEqual(false, engine.LastFlyoutVisible, "OnFlyoutClosed must notify engine hidden");
+            engine.RaiseStateChanged(updatedState with { Version = 4, Devices = new[] { dev1 with { Volume = 0.9f, Sessions = new[] { sessWithIcon } }, dev2 } });
+            AssertEqual(1, Volatile.Read(ref dispatchCount), "Closed FlyoutViewModel must suppress dispatches again");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestAppTrayDeltaSkipsUnchangedAndDetectsDefaultChanges()
+    {
+        var dev1 = new AudioDeviceSnapshot(
+            "dev-1", "Speakers", "Speakers", "Test", null, 0.5f, false, true, true, true,
+            Array.Empty<AudioSessionSnapshot>(), true);
+        var dev2 = new AudioDeviceSnapshot(
+            "dev-2", "Headphones", "Headphones", "Test", null, 0.8f, false, false, false, true,
+            Array.Empty<AudioSessionSnapshot>(), true);
+        var baseline = new AudioStateSnapshot(
+            Version: 1,
+            Timestamp: DateTimeOffset.UtcNow,
+            IsConnected: true,
+            ErrorMessage: null,
+            DefaultMultimediaDeviceId: "dev-1",
+            DefaultCommunicationsDeviceId: "dev-1",
+            Devices: new[] { dev1, dev2 },
+            IsPerAppRoutingSupported: true,
+            PerAppRoutingInitHResult: 0);
+
+        var lastState = EarTrumpetNext.App.App.TrayVisualState.FromSnapshot(baseline);
+
+        AssertTrue(EarTrumpetNext.App.App.ShouldScheduleTrayUpdate(baseline, lastState, trayInitialized: false, forceRedraw: false),
+            "Uninitialized tray must always schedule update");
+        AssertTrue(EarTrumpetNext.App.App.ShouldScheduleTrayUpdate(baseline, lastState, trayInitialized: true, forceRedraw: true),
+            "forceRedraw must always schedule update");
+
+        // Unrelated session and non-default device changes must be skipped
+        var sessionOnlyChange = baseline with
+        {
+            Version = 2,
+            Devices = new[]
+            {
+                dev1 with { Sessions = new[] { MakeSession("inst-1", 100, "Browser", @"C:\b.exe", Guid.Empty) } },
+                dev2 with { Volume = 0.2f, IsMuted = true }
+            }
+        };
+        AssertTrue(!EarTrumpetNext.App.App.ShouldScheduleTrayUpdate(sessionOnlyChange, lastState, trayInitialized: true, forceRedraw: false),
+            "Unchanged default-device tray state must skip ScheduleTrayUpdate");
+
+        // Volume, mute, availability, and friendly name changes on default device must schedule update
+        AssertTrue(EarTrumpetNext.App.App.ShouldScheduleTrayUpdate(
+            baseline with { Version = 3, Devices = new[] { dev1 with { Volume = 0.55f }, dev2 } },
+            lastState, trayInitialized: true, forceRedraw: false),
+            "Default device volume change must schedule tray update");
+
+        AssertTrue(EarTrumpetNext.App.App.ShouldScheduleTrayUpdate(
+            baseline with { Version = 4, Devices = new[] { dev1 with { IsMuted = true }, dev2 } },
+            lastState, trayInitialized: true, forceRedraw: false),
+            "Default device mute change must schedule tray update");
+
+        AssertTrue(EarTrumpetNext.App.App.ShouldScheduleTrayUpdate(
+            baseline with { Version = 5, Devices = new[] { dev1 with { IsVolumeAvailable = false }, dev2 } },
+            lastState, trayInitialized: true, forceRedraw: false),
+            "Default device volume availability change must schedule tray update");
+
+        AssertTrue(EarTrumpetNext.App.App.ShouldScheduleTrayUpdate(
+            baseline with { Version = 6, Devices = new[] { dev1 with { FriendlyName = "USB DAC" }, dev2 } },
+            lastState, trayInitialized: true, forceRedraw: false),
+            "Default device friendly name change must schedule tray update");
+    }
+
     private static AudioSessionSnapshot MakeSession(
         string instanceId,
         int pid,
@@ -2333,7 +2623,9 @@ internal static class Program
         public Task<AudioCommandResult> SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted)
             => OnSetSessionMute != null ? OnSetSessionMute(isMuted) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> RouteProcessesToDeviceAsync(IReadOnlyList<int> processIds, string? targetDeviceId, bool includeCommunications = true, IReadOnlyList<string>? expectedInstanceIds = null) => Task.FromResult(NextCommandResult);
+        public bool? LastFlyoutVisible { get; private set; }
         public void SetPeakMeteringEnabled(bool enabled) { }
+        public void SetFlyoutVisible(bool visible) => LastFlyoutVisible = visible;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
@@ -2357,6 +2649,11 @@ internal static class Program
         public void NotifyDeviceAdded(string deviceId)
         {
             Volatile.Read(ref _registeredClient)?.OnDeviceAdded(deviceId);
+        }
+
+        public void NotifyDefaultDeviceChanged(EDataFlow flow, ERole role, string? deviceId)
+        {
+            Volatile.Read(ref _registeredClient)?.OnDefaultDeviceChanged(flow, role, deviceId);
         }
 
         public int EnumAudioEndpoints(EDataFlow dataFlow, DeviceState dwStateMask, out IMMDeviceCollection ppDevices)
@@ -2530,6 +2827,20 @@ internal static class Program
 
         public int RegisterCount => Volatile.Read(ref _registerCount);
         public int ActiveCallbackCount { get { lock (_callbacks) return _callbacks.Count; } }
+
+        public void NotifyVolumeChanged(IntPtr notifyData)
+        {
+            IAudioEndpointVolumeCallback[] snapshot;
+            lock (_callbacks)
+            {
+                snapshot = _callbacks.ToArray();
+            }
+
+            foreach (var cb in snapshot)
+            {
+                cb.OnNotify(notifyData);
+            }
+        }
 
         public int RegisterControlChangeNotify(IAudioEndpointVolumeCallback pNotify)
         {
