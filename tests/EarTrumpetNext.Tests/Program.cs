@@ -2,8 +2,10 @@ using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Xml.Linq;
 using EarTrumpetNext.App.Services;
 using EarTrumpetNext.App.ViewModels;
 using EarTrumpetNext.App.Views;
@@ -75,6 +77,8 @@ internal static class Program
         Run("R21: SettingsService disk write failure rolls back Current and suppresses SettingsChanged", TestR21SettingsSaveFailureRollsBackAndSuppressesEvent);
         Run("ThemeService: Coalesces preference dispatches, allows mid-reload follow-up, and guards Dispose", TestThemeServiceCoalescing);
         Run("ThemeService: ShouldReloadTheme forces initial apply, suppresses no-ops, and detects single-field changes", TestThemeServiceChangeDetection);
+        Run("ThemeService: Theme XAML dictionaries declare po:Freeze on all SolidColorBrush resources", TestThemeDictionariesFreezeBrushesInXaml);
+        Run("ThemeService: FreezeFreezableResources freezes mutable brushes and preserves frozen/non-Freezable entries", TestThemeServiceFreezeFreezableResources);
         Run("FlyoutWindow: Defers hidden backdrop updates until ShowFlyout and clears dirty flag on SourceInitialized", TestFlyoutWindowDeferredBackdropStateTransitions);
         Run("AudioEngine: Retry delay doubles and caps without integer overflow", TestRetryDelayBackoff);
         Run("AudioEngine: Hidden session callbacks release on the worker and wake on open", TestHiddenSessionCallbackGate);
@@ -2729,6 +2733,126 @@ internal static class Program
                 nextLight: false,
                 nextAccent: accentB),
             "AccentColor change must trigger reload");
+    }
+
+    private static void TestThemeDictionariesFreezeBrushesInXaml()
+    {
+        XNamespace wpfNs = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+        XNamespace poNs = "http://schemas.microsoft.com/winfx/2006/xaml/presentation/options";
+        XNamespace mcNs = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
+        string repoRoot = FindRepoRoot();
+        string darkPath = Path.Combine(repoRoot, "src", "EarTrumpetNext.App", "Themes", "Colors.Dark.xaml");
+        string lightPath = Path.Combine(repoRoot, "src", "EarTrumpetNext.App", "Themes", "Colors.Light.xaml");
+
+        var darkKeys = ValidateThemeBrushDictionary(darkPath, wpfNs, xNs, poNs, mcNs);
+        var lightKeys = ValidateThemeBrushDictionary(lightPath, wpfNs, xNs, poNs, mcNs);
+
+        AssertEqual(darkKeys.Count, lightKeys.Count, "Dark and light theme brush key counts must match");
+        AssertTrue(darkKeys.SetEquals(lightKeys), "Dark and light theme dictionaries must define identical SolidColorBrush keys");
+    }
+
+    private static HashSet<string> ValidateThemeBrushDictionary(
+        string path,
+        XNamespace wpfNs,
+        XNamespace xNs,
+        XNamespace poNs,
+        XNamespace mcNs)
+    {
+        AssertTrue(File.Exists(path), $"Theme dictionary not found: {path}");
+
+        var doc = XDocument.Load(path);
+        var root = doc.Root ?? throw new InvalidOperationException($"Missing root element in {path}");
+        AssertEqual(wpfNs + "ResourceDictionary", root.Name, $"Root element in {Path.GetFileName(path)}");
+
+        AssertEqual(
+            poNs.NamespaceName,
+            root.GetNamespaceOfPrefix("po")?.NamespaceName,
+            $"xmlns:po declaration in {Path.GetFileName(path)}");
+        AssertEqual(
+            mcNs.NamespaceName,
+            root.GetNamespaceOfPrefix("mc")?.NamespaceName,
+            $"xmlns:mc declaration in {Path.GetFileName(path)}");
+
+        var ignorable = root.Attribute(mcNs + "Ignorable")?.Value
+            ?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        AssertTrue(
+            ignorable != null && ignorable.Contains("po", StringComparer.Ordinal),
+            $"mc:Ignorable must include 'po' in {Path.GetFileName(path)}");
+
+        var brushes = root.Descendants(wpfNs + "SolidColorBrush").ToList();
+        AssertTrue(brushes.Count > 0, $"Expected SolidColorBrush resources in {Path.GetFileName(path)}");
+
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var brush in brushes)
+        {
+            string? key = brush.Attribute(xNs + "Key")?.Value;
+            AssertTrue(!string.IsNullOrWhiteSpace(key), $"SolidColorBrush missing x:Key in {Path.GetFileName(path)}");
+            AssertTrue(keys.Add(key!), $"Duplicate SolidColorBrush x:Key '{key}' in {Path.GetFileName(path)}");
+            AssertEqual(
+                "True",
+                brush.Attribute(poNs + "Freeze")?.Value,
+                $"SolidColorBrush '{key}' in {Path.GetFileName(path)} must set po:Freeze=\"True\"");
+        }
+
+        return keys;
+    }
+
+    private static string FindRepoRoot()
+    {
+        foreach (string start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            var dir = new DirectoryInfo(start);
+            while (dir != null)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "EarTrumpetNext.sln")))
+                {
+                    return dir.FullName;
+                }
+
+                dir = dir.Parent;
+            }
+        }
+
+        throw new DirectoryNotFoundException("Could not locate EarTrumpetNext.sln from test directory.");
+    }
+
+    private static void TestThemeServiceFreezeFreezableResources()
+    {
+        var mutableBrush = new SolidColorBrush(Color.FromRgb(0x20, 0x40, 0x60));
+        AssertTrue(!mutableBrush.IsFrozen && mutableBrush.CanFreeze, "Test setup brush should start mutable and freezable");
+
+        var frozenBrush = new SolidColorBrush(Colors.White);
+        frozenBrush.Freeze();
+
+        var unfreezable = new UnfreezableTestObject();
+        AssertTrue(!unfreezable.IsFrozen && !unfreezable.CanFreeze, "Unfreezable test object must report CanFreeze=false");
+
+        var dict = new ResourceDictionary
+        {
+            ["MutableBrush"] = mutableBrush,
+            ["FrozenBrush"] = frozenBrush,
+            ["Unfreezable"] = unfreezable,
+            ["TextValue"] = "keep-me",
+            ["NumericValue"] = 12.0
+        };
+
+        ThemeService.FreezeFreezableResources(dict);
+
+        AssertTrue(mutableBrush.IsFrozen, "Mutable SolidColorBrush should be frozen by FreezeFreezableResources");
+        AssertTrue(ReferenceEquals(mutableBrush, dict["MutableBrush"]), "Frozen brush should remain stored under its key");
+        AssertTrue(frozenBrush.IsFrozen && ReferenceEquals(frozenBrush, dict["FrozenBrush"]), "Already-frozen brush should remain valid");
+        AssertTrue(!unfreezable.IsFrozen && ReferenceEquals(unfreezable, dict["Unfreezable"]), "Non-freezable entry must be skipped without throwing");
+        AssertEqual("keep-me", (string)dict["TextValue"], "String resource should remain unchanged");
+        AssertEqual(12.0, (double)dict["NumericValue"], "Numeric resource should remain unchanged");
+    }
+
+    private sealed class UnfreezableTestObject : Freezable
+    {
+        protected override Freezable CreateInstanceCore() => new UnfreezableTestObject();
+
+        protected override bool FreezeCore(bool isChecking) => false;
     }
 
     private static void TestFlyoutWindowDeferredBackdropStateTransitions()

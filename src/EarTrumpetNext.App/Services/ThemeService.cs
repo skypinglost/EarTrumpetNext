@@ -89,6 +89,8 @@ public sealed partial class ThemeService : IDisposable
         double accentLuma = 0.2126 * AccentColor.R + 0.7152 * AccentColor.G + 0.0722 * AccentColor.B;
         newDict["SwitchOnKnobBrush"] = CreateFrozenBrush(accentLuma >= 140 ? Color.FromRgb(0x1A, 0x1A, 0x1A) : Colors.White);
 
+        FreezeFreezableResources(newDict);
+
         var merged = app.Resources.MergedDictionaries;
 
         // Remove ALL previously loaded Colors.*.xaml dictionaries so later entries can never shadow the new theme
@@ -186,6 +188,19 @@ public sealed partial class ThemeService : IDisposable
             var zeroMargins = new Margins { Left = 0, Right = 0, Top = 0, Bottom = 0 };
             DwmExtendFrameIntoClientArea(hwnd, ref zeroMargins);
             window.SetResourceReference(Window.BackgroundProperty, "WindowFallbackBackgroundBrush");
+        }
+    }
+
+    internal static void FreezeFreezableResources(ResourceDictionary dictionary)
+    {
+        ArgumentNullException.ThrowIfNull(dictionary);
+
+        foreach (object? value in dictionary.Values)
+        {
+            if (value is Freezable { IsFrozen: false, CanFreeze: true } freezable)
+            {
+                freezable.Freeze();
+            }
         }
     }
 
