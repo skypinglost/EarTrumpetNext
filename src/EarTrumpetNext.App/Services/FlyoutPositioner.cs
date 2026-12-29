@@ -4,7 +4,7 @@ using System.Windows.Interop;
 
 namespace EarTrumpetNext.App.Services;
 
-public static class FlyoutPositioner
+public static partial class FlyoutPositioner
 {
     private const uint MonitorDefaultToPrimary = 1;
     private const uint MonitorDefaultToNearest = 2;
@@ -225,21 +225,21 @@ public static class FlyoutPositioner
         public uint DwFlags;
     }
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetCursorPos(out PointStruct lpPoint);
+    private static partial bool GetCursorPos(out PointStruct lpPoint);
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr MonitorFromPoint(PointStruct pt, uint dwFlags);
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr MonitorFromPoint(PointStruct pt, uint dwFlags);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MonitorInfo lpmi);
+    private static partial bool GetMonitorInfoW(IntPtr hMonitor, ref MonitorInfo lpmi);
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+    private static partial bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
-    [DllImport("shcore.dll")]
-    private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+    [LibraryImport("shcore.dll")]
+    private static partial int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 }

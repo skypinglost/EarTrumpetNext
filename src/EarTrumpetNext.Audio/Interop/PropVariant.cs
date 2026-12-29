@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 namespace EarTrumpetNext.Audio.Interop;
 
 [StructLayout(LayoutKind.Explicit, Size = 24)]
-internal struct PropVariant : IDisposable
+internal partial struct PropVariant : IDisposable
 {
     private const ushort VtEmpty = 0;
     private const ushort VtLpwstr = 31;
@@ -41,6 +41,6 @@ internal struct PropVariant : IDisposable
         }
     }
 
-    [DllImport("ole32.dll")]
-    private static extern int PropVariantClear(ref PropVariant pvar);
+    [LibraryImport("ole32.dll")]
+    private static partial int PropVariantClear(ref PropVariant pvar);
 }
