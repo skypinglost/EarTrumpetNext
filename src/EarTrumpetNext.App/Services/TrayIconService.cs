@@ -73,8 +73,6 @@ public sealed class TrayIconService : IDisposable
         _addRetryTimer.Tick += OnAddRetryTick;
     }
 
-    public bool IsAdded => _added;
-
     public void ActivateMessageWindow()
     {
         if (_disposed || _messageWindow.Handle == IntPtr.Zero)
