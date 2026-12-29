@@ -240,7 +240,14 @@ public sealed class AudioSessionViewModel : ObservableObject
     public double PeakLevel
     {
         get => _peakLevel;
-        set => SetProperty(ref _peakLevel, Math.Clamp(value, 0.0, 1.0));
+        set
+        {
+            if (PeakLevelHelper.ShouldUpdate(_peakLevel, value, out double next))
+            {
+                _peakLevel = next;
+                OnPropertyChanged(PeakLevelHelper.PeakLevelChangedEventArgs);
+            }
+        }
     }
 
     public string VolumeText => IsVolumeAvailable ? ((int)Math.Round(VolumePercent)).ToString() : "--";

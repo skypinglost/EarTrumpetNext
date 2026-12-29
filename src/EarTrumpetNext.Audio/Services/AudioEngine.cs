@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Threading.Channels;
 using EarTrumpetNext.Audio.Interop;
 using EarTrumpetNext.Audio.Models;
 
@@ -27,11 +26,17 @@ public sealed class AudioEngine : IAudioEngine
 
     private readonly record struct WorkItem(Action Execute, Action? Cancel);
 
-    private readonly Channel<WorkItem> _workQueue = Channel.CreateUnbounded<WorkItem>(new UnboundedChannelOptions
-    {
-        SingleReader = true,
-        SingleWriter = false
-    });
+    private static readonly IReadOnlyDictionary<string, float> EmptyDevicePeaks =
+        new Dictionary<string, float>(0, StringComparer.OrdinalIgnoreCase);
+    private static readonly IReadOnlyDictionary<string, float> EmptySessionPeaks =
+        new Dictionary<string, float>(0, StringComparer.Ordinal);
+    private static readonly AudioPeakSnapshot EmptyPeakSnapshot = new(EmptyDevicePeaks, EmptySessionPeaks);
+
+    private readonly ConcurrentQueue<WorkItem> _workQueue = new();
+    private readonly SemaphoreSlim _workSignal = new(0);
+    private readonly object _workQueueLock = new();
+    private readonly WorkItem _samplePeaksWorkItem;
+    private volatile bool _workQueueCompleted;
 
     private readonly ProcessInfoResolver _processResolver;
     private readonly Func<IMMDeviceEnumerator>? _enumeratorFactory;
@@ -56,6 +61,7 @@ public sealed class AudioEngine : IAudioEngine
     private Timer? _reconnectTimer;
 
     private volatile bool _peakMeteringEnabled;
+    private volatile bool _wasSilentOnLastPeakTick;
     private volatile bool _disposed;
     private long _snapshotVersion;
     private long _deviceGenerationCounter;
@@ -100,6 +106,7 @@ public sealed class AudioEngine : IAudioEngine
         _onReconnectScheduled = onReconnectScheduled;
         _onReleaseComObject = onReleaseComObject;
         _processResolver = new ProcessInfoResolver(processCreationTimeProvider);
+        _samplePeaksWorkItem = new WorkItem(SamplePeaksOnWorker, ResetPeakSampleQueued);
     }
 
     internal Action<object>? OnReleaseComObject
@@ -580,6 +587,10 @@ public sealed class AudioEngine : IAudioEngine
                     }
 
                     int stateHr = session.Control.GetState(out var sessionState);
+                    if (stateHr == 0)
+                    {
+                        session.LastKnownState = sessionState;
+                    }
                     if (stateHr != 0 || sessionState == AudioSessionState.Expired)
                     {
                         continue;
@@ -750,6 +761,7 @@ public sealed class AudioEngine : IAudioEngine
     public void SetPeakMeteringEnabled(bool enabled)
     {
         _peakMeteringEnabled = enabled;
+        _wasSilentOnLastPeakTick = false;
         lock (_timerLock)
         {
             if (_disposed)
@@ -797,42 +809,38 @@ public sealed class AudioEngine : IAudioEngine
                 readyTcs.TrySetResult();
             }
 
-            var reader = _workQueue.Reader;
-            try
+            while (!_shutdownCts.IsCancellationRequested && !_workQueueCompleted)
             {
-                while (!_shutdownCts.IsCancellationRequested)
+                _workSignal.Wait();
+
+                while (_workQueue.TryDequeue(out var item))
                 {
-                    if (!reader.WaitToReadAsync(_shutdownCts.Token).AsTask().GetAwaiter().GetResult())
+                    if (_shutdownCts.IsCancellationRequested)
                     {
-                        break;
-                    }
-
-                    while (reader.TryRead(out var item))
-                    {
-                        if (_shutdownCts.IsCancellationRequested)
-                        {
-                            item.Cancel?.Invoke();
-                            continue;
-                        }
-
                         try
                         {
-                            item.Execute();
-                        }
-                        catch (COMException comEx) when (IsFatalAudioError(comEx.HResult))
-                        {
-                            TriggerRecovery($"音频服务连接中断 (0x{comEx.HResult:X8})");
+                            item.Cancel?.Invoke();
                         }
                         catch
                         {
-                            // Swallow transient per-item exceptions so the worker thread never dies
+                            // Ignore
                         }
+                        continue;
+                    }
+
+                    try
+                    {
+                        item.Execute();
+                    }
+                    catch (COMException comEx) when (IsFatalAudioError(comEx.HResult))
+                    {
+                        TriggerRecovery($"音频服务连接中断 (0x{comEx.HResult:X8})");
+                    }
+                    catch
+                    {
+                        // Swallow transient per-item exceptions so the worker thread never dies
                     }
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                // Normal shutdown
             }
         }
         finally
@@ -845,10 +853,40 @@ public sealed class AudioEngine : IAudioEngine
         }
     }
 
+    private bool TryEnqueueWork(WorkItem item)
+    {
+        lock (_workQueueLock)
+        {
+            if (_workQueueCompleted)
+            {
+                return false;
+            }
+
+            _workQueue.Enqueue(item);
+            _workSignal.Release();
+            return true;
+        }
+    }
+
+    private void CompleteWorkQueue()
+    {
+        lock (_workQueueLock)
+        {
+            if (_workQueueCompleted)
+            {
+                return;
+            }
+
+            _workQueueCompleted = true;
+            _workSignal.Release();
+        }
+    }
+
+    private void ResetPeakSampleQueued() => Interlocked.Exchange(ref _peakSampleQueued, 0);
+
     private void DrainAndCancelWorkQueue()
     {
-        var reader = _workQueue.Reader;
-        while (reader.TryRead(out var remaining))
+        while (_workQueue.TryDequeue(out var remaining))
         {
             try
             {
@@ -1406,7 +1444,7 @@ public sealed class AudioEngine : IAudioEngine
         }
 
         // H05: Transfer ownership of the COM session reference to the worker thread instead of releasing early
-        bool written = _workQueue.Writer.TryWrite(new WorkItem(
+        bool written = TryEnqueueWork(new WorkItem(
             Execute: () =>
             {
                 bool consumed = false;
@@ -1425,10 +1463,15 @@ public sealed class AudioEngine : IAudioEngine
                             }
                             else
                             {
-                                tracked.Sessions[instanceId] = new TrackedSession(
+                                var createdSession = new TrackedSession(
                                     control2,
                                     this,
                                     isNotificationCreated: true);
+                                if (control2.GetState(out var initialState) == 0)
+                                {
+                                    createdSession.LastKnownState = initialState;
+                                }
+                                tracked.Sessions[instanceId] = createdSession;
                                 consumed = true;
                             }
                         }
@@ -1488,8 +1531,27 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        var devicePeaks = new Dictionary<string, float>(_trackedDevices.Count, StringComparer.OrdinalIgnoreCase);
-        var sessionPeaks = new Dictionary<string, float>(StringComparer.Ordinal);
+        SamplePeaksCore();
+    }
+
+    internal Task SamplePeaksOnceForTestingAsync()
+    {
+        return EnqueueAsync(() =>
+        {
+            if (!_disposed && _trackedDevices.Count > 0)
+            {
+                SamplePeaksCore();
+            }
+
+            return AudioCommandResult.Ok();
+        });
+    }
+
+    private void SamplePeaksCore()
+    {
+        Dictionary<string, float>? devicePeaks = null;
+        Dictionary<string, float>? sessionPeaks = null;
+        bool hasNonZeroPeak = false;
 
         foreach (var (deviceId, tracked) in _trackedDevices)
         {
@@ -1499,7 +1561,13 @@ public sealed class AudioEngine : IAudioEngine
                 {
                     if (tracked.MeterInfo.GetPeakValue(out float dPeak) == 0)
                     {
-                        devicePeaks[deviceId] = SanitizeScalar(dPeak);
+                        float sanitized = SanitizeScalar(dPeak);
+                        if (sanitized > 0f)
+                        {
+                            hasNonZeroPeak = true;
+                            devicePeaks ??= new Dictionary<string, float>(_trackedDevices.Count, StringComparer.OrdinalIgnoreCase);
+                            devicePeaks[deviceId] = sanitized;
+                        }
                     }
                 }
                 catch
@@ -1515,11 +1583,23 @@ public sealed class AudioEngine : IAudioEngine
                     continue;
                 }
 
+                if (!session.NeedsStatePolling &&
+                    (session.IsDisconnected || session.IsExpired || session.LastKnownState != AudioSessionState.Active))
+                {
+                    continue;
+                }
+
                 try
                 {
                     if (session.MeterInfo.GetPeakValue(out float sPeak) == 0)
                     {
-                        sessionPeaks[instanceId] = SanitizeScalar(sPeak);
+                        float sanitized = SanitizeScalar(sPeak);
+                        if (sanitized > 0f)
+                        {
+                            hasNonZeroPeak = true;
+                            sessionPeaks ??= new Dictionary<string, float>(StringComparer.Ordinal);
+                            sessionPeaks[instanceId] = sanitized;
+                        }
                     }
                 }
                 catch
@@ -1534,7 +1614,23 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        RaiseEventSafe(PeaksUpdated, new AudioPeakSnapshot(devicePeaks, sessionPeaks), nameof(PeaksUpdated));
+        if (!hasNonZeroPeak)
+        {
+            if (_wasSilentOnLastPeakTick)
+            {
+                return;
+            }
+
+            _wasSilentOnLastPeakTick = true;
+            RaiseEventSafe(PeaksUpdated, EmptyPeakSnapshot, nameof(PeaksUpdated));
+            return;
+        }
+
+        _wasSilentOnLastPeakTick = false;
+        RaiseEventSafe(
+            PeaksUpdated,
+            new AudioPeakSnapshot(devicePeaks ?? EmptyDevicePeaks, sessionPeaks ?? EmptySessionPeaks),
+            nameof(PeaksUpdated));
     }
 
     internal void ScheduleDebouncedRefresh(int delayMs = DebounceMs, bool preserveEarlier = false)
@@ -1567,7 +1663,7 @@ public sealed class AudioEngine : IAudioEngine
 
                 if (!_disposed && Interlocked.Exchange(ref _refreshQueued, 1) == 0)
                 {
-                    if (!_workQueue.Writer.TryWrite(new WorkItem(RebuildAllDevicesAndPublish, () => Interlocked.Exchange(ref _refreshQueued, 0))))
+                    if (!TryEnqueueWork(new WorkItem(RebuildAllDevicesAndPublish, () => Interlocked.Exchange(ref _refreshQueued, 0))))
                     {
                         Interlocked.Exchange(ref _refreshQueued, 0);
                     }
@@ -1592,7 +1688,7 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        if (!_workQueue.Writer.TryWrite(new WorkItem(SamplePeaksOnWorker, () => Interlocked.Exchange(ref _peakSampleQueued, 0))))
+        if (!TryEnqueueWork(_samplePeaksWorkItem))
         {
             Interlocked.Exchange(ref _peakSampleQueued, 0);
         }
@@ -1629,7 +1725,7 @@ public sealed class AudioEngine : IAudioEngine
             {
                 if (!_disposed)
                 {
-                    _workQueue.Writer.TryWrite(new WorkItem(
+                    TryEnqueueWork(new WorkItem(
                         Execute: ExecuteReconnectOrNotificationRetry,
                         Cancel: null));
                 }
@@ -1731,7 +1827,7 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        foreach (Delegate subscriber in handler.GetInvocationList())
+        foreach (EventHandler<T> subscriber in Delegate.EnumerateInvocationList(handler))
         {
             if (_disposed)
             {
@@ -1740,7 +1836,7 @@ public sealed class AudioEngine : IAudioEngine
 
             try
             {
-                ((EventHandler<T>)subscriber).Invoke(this, payload);
+                subscriber.Invoke(this, payload);
             }
             catch (Exception ex)
             {
@@ -1762,7 +1858,7 @@ public sealed class AudioEngine : IAudioEngine
         }
 
         var tcs = new TaskCompletionSource<AudioCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        bool written = _workQueue.Writer.TryWrite(new WorkItem(
+        bool written = TryEnqueueWork(new WorkItem(
             Execute: () =>
             {
                 try
@@ -1852,6 +1948,7 @@ public sealed class AudioEngine : IAudioEngine
         if (Interlocked.Decrement(ref _shutdownCtsRefCount) == 0)
         {
             _shutdownCts.Dispose();
+            _workSignal.Dispose();
         }
     }
 
@@ -1890,7 +1987,6 @@ public sealed class AudioEngine : IAudioEngine
             _reconnectTimer = null;
         }
 
-        _workQueue.Writer.TryComplete();
         try
         {
             _shutdownCts.Cancel();
@@ -1899,6 +1995,8 @@ public sealed class AudioEngine : IAudioEngine
         {
             // Defensive guard; ref-counted ownership ensures CTS stays alive until ReleaseShutdownCtsRef
         }
+
+        CompleteWorkQueue();
 
         if (!workerWasStarted)
         {
@@ -2017,7 +2115,8 @@ public sealed class AudioEngine : IAudioEngine
     private sealed class SessionEventsCallback(
         AudioEngine engine,
         Action? onDisconnected = null,
-        Action? onExpired = null) : IAudioSessionEvents
+        Action? onExpired = null,
+        Action<AudioSessionState>? onStateChanged = null) : IAudioSessionEvents
     {
         public int OnDisplayNameChanged(string newDisplayName, IntPtr eventContext)
         {
@@ -2052,6 +2151,7 @@ public sealed class AudioEngine : IAudioEngine
 
         public int OnStateChanged(AudioSessionState newState)
         {
+            onStateChanged?.Invoke(newState);
             if (newState == AudioSessionState.Expired)
             {
                 onExpired?.Invoke();
@@ -2080,6 +2180,12 @@ public sealed class AudioEngine : IAudioEngine
         public bool NeedsStatePolling { get; }
         public volatile bool IsDisconnected;
         public volatile bool IsExpired;
+        private int _lastKnownState = (int)AudioSessionState.Active;
+        public AudioSessionState LastKnownState
+        {
+            get => (AudioSessionState)Volatile.Read(ref _lastKnownState);
+            set => Volatile.Write(ref _lastKnownState, (int)value);
+        }
         public int ConsecutiveStateReadFailures { get; set; }
         public bool IsMultiProcessSession { get; set; }
 
@@ -2099,7 +2205,8 @@ public sealed class AudioEngine : IAudioEngine
             _events = new SessionEventsCallback(
                 engine,
                 onDisconnected: () => IsDisconnected = true,
-                onExpired: () => IsExpired = true);
+                onExpired: () => IsExpired = true,
+                onStateChanged: state => LastKnownState = state);
             try
             {
                 if (control.RegisterAudioSessionNotification(_events) != 0)
@@ -2837,6 +2944,8 @@ public sealed class AudioEngine : IAudioEngine
                                         Sessions[instanceId] = trackedSession;
                                     }
 
+                                    trackedSession.LastKnownState = state;
+
                                     var buildResult = BuildSingleSessionSnapshot(
                                         instanceId,
                                         trackedSession,
@@ -2931,6 +3040,7 @@ public sealed class AudioEngine : IAudioEngine
                         int stateHr = trackedSession.Control.GetState(out var state);
                         if (stateHr == 0)
                         {
+                            trackedSession.LastKnownState = state;
                             if (state == AudioSessionState.Expired)
                             {
                                 confirmedTerminatedIds.Add(instId);
@@ -3014,6 +3124,10 @@ public sealed class AudioEngine : IAudioEngine
                     try
                     {
                         int stateHr = trackedSession.Control.GetState(out var state);
+                        if (stateHr == 0)
+                        {
+                            trackedSession.LastKnownState = state;
+                        }
                         if (stateHr == 0 && state == AudioSessionState.Expired)
                         {
                             confirmedTerminatedIds.Add(instId);

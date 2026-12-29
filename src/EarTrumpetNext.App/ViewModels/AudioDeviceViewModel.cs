@@ -88,6 +88,11 @@ public sealed class AudioDeviceViewModel : ObservableObject
         {
             if (SetProperty(ref _isExpanded, value))
             {
+                if (!value)
+                {
+                    ClearSessionPeaks();
+                }
+
                 OnPropertyChanged(nameof(ExpandGlyph));
                 OnPropertyChanged(nameof(ExpandToolTip));
                 OnPropertyChanged(nameof(ExpandAutomationName));
@@ -191,7 +196,14 @@ public sealed class AudioDeviceViewModel : ObservableObject
     public double PeakLevel
     {
         get => _peakLevel;
-        set => SetProperty(ref _peakLevel, Math.Clamp(value, 0.0, 1.0));
+        set
+        {
+            if (PeakLevelHelper.ShouldUpdate(_peakLevel, value, out double next))
+            {
+                _peakLevel = next;
+                OnPropertyChanged(PeakLevelHelper.PeakLevelChangedEventArgs);
+            }
+        }
     }
 
     public string VolumeText => IsVolumeAvailable ? ((int)Math.Round(VolumePercent)).ToString() : "--";
@@ -395,12 +407,19 @@ public sealed class AudioDeviceViewModel : ObservableObject
             PeakLevel = 0;
         }
 
-        foreach (var session in Sessions)
+        if (!IsExpanded)
         {
+            return;
+        }
+
+        for (int i = 0; i < Sessions.Count; i++)
+        {
+            var session = Sessions[i];
             float maxPeak = 0f;
-            foreach (var instId in session.GroupedInstanceIds)
+            var groupedIds = session.GroupedInstanceIds;
+            for (int j = 0; j < groupedIds.Count; j++)
             {
-                if (peaks.SessionPeaks.TryGetValue(instId, out float sPeak) && sPeak > maxPeak)
+                if (peaks.SessionPeaks.TryGetValue(groupedIds[j], out float sPeak) && sPeak > maxPeak)
                 {
                     maxPeak = sPeak;
                 }
@@ -414,9 +433,14 @@ public sealed class AudioDeviceViewModel : ObservableObject
     public void ClearPeaks()
     {
         PeakLevel = 0;
-        foreach (var session in Sessions)
+        ClearSessionPeaks();
+    }
+
+    private void ClearSessionPeaks()
+    {
+        for (int i = 0; i < Sessions.Count; i++)
         {
-            session.PeakLevel = 0;
+            Sessions[i].PeakLevel = 0;
         }
     }
 

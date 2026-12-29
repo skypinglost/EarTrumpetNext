@@ -13,6 +13,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     private readonly SettingsService _settings;
     private readonly AppIconCache _iconCache;
     private readonly DispatcherTimer _transientErrorTimer;
+    private readonly Action _applyPendingPeaksAction;
 
     private bool _isConnected = true;
     private string? _engineErrorMessage;
@@ -126,6 +127,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         _engine = engine;
         _settings = settings;
         _iconCache = iconCache;
+        _applyPendingPeaksAction = ApplyPendingPeaksOnUiThread;
 
         _transientErrorTimer = new DispatcherTimer
         {
@@ -284,25 +286,27 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _ = dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        _ = dispatcher.BeginInvoke(DispatcherPriority.Background, _applyPendingPeaksAction);
+    }
+
+    private void ApplyPendingPeaksOnUiThread()
+    {
+        Interlocked.Exchange(ref _peaksDispatchScheduled, 0);
+        if (_disposed)
         {
-            Interlocked.Exchange(ref _peaksDispatchScheduled, 0);
-            if (_disposed)
-            {
-                return;
-            }
+            return;
+        }
 
-            var latest = Interlocked.Exchange(ref _pendingPeaks, null);
-            if (!_isFlyoutOpen || latest == null)
-            {
-                return;
-            }
+        var latest = Interlocked.Exchange(ref _pendingPeaks, null);
+        if (!_isFlyoutOpen || latest == null)
+        {
+            return;
+        }
 
-            foreach (var device in VisibleDevices)
-            {
-                device.ApplyPeaks(latest);
-            }
-        });
+        for (int i = 0; i < VisibleDevices.Count; i++)
+        {
+            VisibleDevices[i].ApplyPeaks(latest);
+        }
     }
 
     private void OnSettingsChanged(object? sender, EventArgs e)

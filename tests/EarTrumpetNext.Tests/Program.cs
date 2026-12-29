@@ -69,6 +69,11 @@ internal static class Program
         Run("R19: Device/Session mute failure rolls back UI IsMuted to snapshot and reports error", TestR19MuteFailureRollsBackUiAndReportsError);
         Run("R20: FlyoutViewModel/AudioDeviceViewModel tolerate duplicate keys and guard post-Dispose callbacks", TestR20DuplicateKeysAndDisposeCallbackGuards);
         Run("R21: SettingsService disk write failure rolls back Current and suppresses SettingsChanged", TestR21SettingsSaveFailureRollsBackAndSuppressesEvent);
+        Run("P1: PeakLevel deadband filters sub-pixel jitter, passes exact 0.0, and reuses cached EventArgs", TestPeakLevelDeadbandAndZeroPassThrough);
+        Run("P2: AudioEngine suppresses sustained silence and emits one zeroed snapshot on transition", TestPeakMeterSilenceSuppressionTransitions);
+        Run("P3: AudioEngine skips GetPeakValue for inactive sessions unless NeedsStatePolling is true", TestPeakMeterSkipsInactiveSessionsUnlessNeedsStatePolling);
+        Run("P4: AudioDeviceViewModel skips collapsed session peaks and clears them on collapse", TestCollapsedDeviceSkipsSessionPeaksAndClearsOnCollapse);
+        Run("P5: AudioEngine cancels queued work items cleanly during active DisposeAsync", TestWorkQueueCancellationDuringDisposeAsync);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -2218,6 +2223,283 @@ internal static class Program
         }
     }
 
+    private static void TestPeakLevelDeadbandAndZeroPassThrough()
+    {
+        AssertTrue(!PeakLevelHelper.ShouldUpdate(0.5, 0.503, out _),
+            "Sub-deadband delta (< 0.004) must be filtered");
+        AssertTrue(PeakLevelHelper.ShouldUpdate(0.5, 0.504, out double atThreshold),
+            "Delta at deadband threshold (0.004) must pass");
+        AssertEqual(0.504, atThreshold, "Clamped value at threshold");
+
+        AssertTrue(PeakLevelHelper.ShouldUpdate(0.002, 0.0, out double zeroed),
+            "Exact 0.0 must always pass through from non-zero value");
+        AssertEqual(0.0, zeroed, "Zero pass-through value");
+        AssertTrue(!PeakLevelHelper.ShouldUpdate(0.0, 0.0, out _),
+            "Repeated 0.0 must not fire redundant change");
+        AssertTrue(PeakLevelHelper.ShouldUpdate(0.25, double.NaN, out double nanClamped),
+            "Non-finite peak must sanitize to 0.0");
+        AssertEqual(0.0, nanClamped, "Non-finite sanitized value");
+
+        var engine = new FakeAudioEngine(MakeState(isRoutingSupported: false,
+            MakeSession("inst-1", 101, "Player", @"C:\Apps\player.exe", Guid.Empty, volume: 1.0f)));
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            var device = vm.AllDevices[0];
+            var session = device.Sessions[0];
+
+            var deviceEvents = new List<PropertyChangedEventArgs>();
+            var sessionEvents = new List<PropertyChangedEventArgs>();
+            device.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(AudioDeviceViewModel.PeakLevel)) deviceEvents.Add(e); };
+            session.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(AudioSessionViewModel.PeakLevel)) sessionEvents.Add(e); };
+
+            device.PeakLevel = 0.002;
+            session.PeakLevel = 0.002;
+            AssertEqual(0, deviceEvents.Count, "Sub-deadband device peak from 0 must not notify");
+            AssertEqual(0, sessionEvents.Count, "Sub-deadband session peak from 0 must not notify");
+
+            device.PeakLevel = 0.25;
+            session.PeakLevel = 0.25;
+            AssertEqual(1, deviceEvents.Count, "Device peak above deadband must notify");
+            AssertEqual(1, sessionEvents.Count, "Session peak above deadband must notify");
+            AssertTrue(ReferenceEquals(deviceEvents[0], PeakLevelHelper.PeakLevelChangedEventArgs),
+                "Device PeakLevel must reuse cached PropertyChangedEventArgs");
+            AssertTrue(ReferenceEquals(sessionEvents[0], PeakLevelHelper.PeakLevelChangedEventArgs),
+                "Session PeakLevel must reuse cached PropertyChangedEventArgs");
+
+            device.PeakLevel = 0.253;
+            session.PeakLevel = 0.253;
+            AssertEqual(1, deviceEvents.Count, "Sub-deadband device jitter must not notify");
+            AssertEqual(1, sessionEvents.Count, "Sub-deadband session jitter must not notify");
+
+            device.PeakLevel = 0.0;
+            session.PeakLevel = 0.0;
+            AssertEqual(2, deviceEvents.Count, "Exact 0.0 device peak must notify");
+            AssertEqual(2, sessionEvents.Count, "Exact 0.0 session peak must notify");
+            AssertEqual(0.0, device.PeakLevel, "Device PeakLevel should be 0.0");
+            AssertEqual(0.0, session.PeakLevel, "Session PeakLevel should be 0.0");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestPeakMeterSilenceSuppressionTransitions()
+    {
+        var devMeter = new FakeAudioMeterInformation { PeakValue = 0.6f };
+        var session = new FakeAudioSessionControl("inst-music", 3001, "Music", Guid.NewGuid(), volume: 1.0f)
+        {
+            State = AudioSessionState.Active,
+            PeakValue = 0.4f
+        };
+        var dev = new FakeMMDevice("dev-1") { MeterInfo = devMeter };
+        dev.SessionManager.SetSessions(session);
+
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var received = new List<AudioPeakSnapshot>();
+        var engine = new AudioEngine(() => enumerator, new FakeAudioPolicyConfigBridge(), _ => 1000L);
+        engine.PeaksUpdated += (_, snap) =>
+        {
+            lock (received)
+            {
+                received.Add(snap);
+            }
+        };
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+
+            // Tick 1: active audio -> emits non-zero snapshot
+            engine.SamplePeaksOnceForTestingAsync().GetAwaiter().GetResult();
+            AssertEqual(1, received.Count, "First active tick should emit PeaksUpdated");
+            AssertTrue(received[0].DevicePeaks.TryGetValue("dev-1", out float dPeak) && dPeak > 0.5f,
+                "Active snapshot should include device peak");
+            AssertTrue(received[0].SessionPeaks.TryGetValue("inst-music", out float sPeak) && sPeak > 0.3f,
+                "Active snapshot should include session peak");
+
+            // Transition to silence: emits one zeroed snapshot
+            devMeter.PeakValue = 0f;
+            session.PeakValue = 0f;
+            engine.SamplePeaksOnceForTestingAsync().GetAwaiter().GetResult();
+            AssertEqual(2, received.Count, "Audio-to-silence transition must emit one zeroed snapshot");
+            AssertEqual(0, received[1].DevicePeaks.Count, "Zeroed snapshot should contain no non-zero device peaks");
+            AssertEqual(0, received[1].SessionPeaks.Count, "Zeroed snapshot should contain no non-zero session peaks");
+
+            // Sustained silence: must suppress further PeaksUpdated emissions
+            engine.SamplePeaksOnceForTestingAsync().GetAwaiter().GetResult();
+            engine.SamplePeaksOnceForTestingAsync().GetAwaiter().GetResult();
+            AssertEqual(2, received.Count, "Sustained silence must not emit duplicate PeaksUpdated events");
+
+            // Resetting peak metering resets the silence flag
+            engine.SetPeakMeteringEnabled(false);
+            engine.SamplePeaksOnceForTestingAsync().GetAwaiter().GetResult();
+            AssertEqual(3, received.Count, "SetPeakMeteringEnabled must reset silence flag");
+
+            engine.SamplePeaksOnceForTestingAsync().GetAwaiter().GetResult();
+            AssertEqual(3, received.Count, "Subsequent silence after reset must be suppressed again");
+
+            // Audio resumes: emits non-zero snapshot again
+            devMeter.PeakValue = 0.5f;
+            engine.SamplePeaksOnceForTestingAsync().GetAwaiter().GetResult();
+            AssertEqual(4, received.Count, "Resumed audio must emit PeaksUpdated");
+            AssertTrue(received[3].DevicePeaks.TryGetValue("dev-1", out float resumedPeak) && resumedPeak > 0.4f,
+                "Resumed snapshot should carry new device peak");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestPeakMeterSkipsInactiveSessionsUnlessNeedsStatePolling()
+    {
+        var activeSession = new FakeAudioSessionControl("inst-active", 4001, "ActiveApp", Guid.NewGuid())
+        {
+            State = AudioSessionState.Active,
+            PeakValue = 0.5f
+        };
+        var inactiveSession = new FakeAudioSessionControl("inst-inactive", 4002, "InactiveApp", Guid.NewGuid())
+        {
+            State = AudioSessionState.Inactive,
+            PeakValue = 0.5f
+        };
+        var unregisteredInactiveSession = new FakeAudioSessionControl("inst-unreg", 4003, "UnregApp", Guid.NewGuid())
+        {
+            State = AudioSessionState.Inactive,
+            PeakValue = 0.5f,
+            RegisterAudioSessionNotificationHResult = unchecked((int)0x80004005)
+        };
+
+        var dev = new FakeMMDevice("dev-1");
+        dev.SessionManager.SetSessions(activeSession, inactiveSession, unregisteredInactiveSession);
+
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(() => enumerator, new FakeAudioPolicyConfigBridge(), _ => 1000L);
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+
+            engine.SamplePeaksOnceForTestingAsync().GetAwaiter().GetResult();
+            AssertEqual(1, activeSession.GetPeakValueCallCount, "Active session should be polled");
+            AssertEqual(0, inactiveSession.GetPeakValueCallCount, "Inactive session with event registration must be skipped");
+            AssertEqual(1, unregisteredInactiveSession.GetPeakValueCallCount,
+                "Session with NeedsStatePolling=true must continue polling GetPeakValue");
+
+            // State callback transitions activeSession -> Inactive -> skipped on next tick
+            activeSession.State = AudioSessionState.Inactive;
+            activeSession.NotifyStateChanged(AudioSessionState.Inactive);
+            engine.SamplePeaksOnceForTestingAsync().GetAwaiter().GetResult();
+            AssertEqual(1, activeSession.GetPeakValueCallCount,
+                "Session transitioned to Inactive via OnStateChanged must be skipped");
+
+            // State callback transitions activeSession -> Active -> polled again
+            activeSession.State = AudioSessionState.Active;
+            activeSession.NotifyStateChanged(AudioSessionState.Active);
+            engine.SamplePeaksOnceForTestingAsync().GetAwaiter().GetResult();
+            AssertEqual(2, activeSession.GetPeakValueCallCount,
+                "Session transitioned back to Active via OnStateChanged must resume polling");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestCollapsedDeviceSkipsSessionPeaksAndClearsOnCollapse()
+    {
+        var engine = new FakeAudioEngine(MakeState(isRoutingSupported: false,
+            MakeSession("inst-1", 5001, "AppA", @"C:\Apps\appa.exe", Guid.Empty, volume: 1.0f)));
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            var device = vm.AllDevices[0];
+            var session = device.Sessions[0];
+            AssertTrue(device.IsExpanded, "Default device should start expanded");
+
+            device.ApplyPeaks(new AudioPeakSnapshot(
+                new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase) { ["dev-1"] = 0.8f },
+                new Dictionary<string, float>(StringComparer.Ordinal) { ["inst-1"] = 0.6f }));
+
+            AssertTrue(device.PeakLevel > 0.5, "Expanded device should update device PeakLevel");
+            AssertTrue(session.PeakLevel > 0.5, "Expanded device should update session PeakLevel");
+
+            // Collapsing must immediately clear session PeakLevel
+            device.IsExpanded = false;
+            AssertEqual(0.0, session.PeakLevel, "Collapsing device must clear session PeakLevel");
+
+            // While collapsed, ApplyPeaks updates device PeakLevel but skips Sessions
+            device.ApplyPeaks(new AudioPeakSnapshot(
+                new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase) { ["dev-1"] = 0.4f },
+                new Dictionary<string, float>(StringComparer.Ordinal) { ["inst-1"] = 0.9f }));
+
+            AssertTrue(Math.Abs(device.PeakLevel - 0.3) < 0.01, "Collapsed device should still update its own PeakLevel");
+            AssertEqual(0.0, session.PeakLevel, "Collapsed device must skip session peak updates");
+
+            // Re-expanding during silence must not show stale session bars
+            device.IsExpanded = true;
+            AssertEqual(0.0, session.PeakLevel, "Re-expanded device during silence must keep session PeakLevel at 0");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestWorkQueueCancellationDuringDisposeAsync()
+    {
+        using var enteredBlockingRefresh = new ManualResetEventSlim(false);
+        using var releaseBlockingRefresh = new ManualResetEventSlim(false);
+        int blockNextEnum = 0;
+
+        var dev = new FakeMMDevice("dev-1");
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1",
+            OnBeforeEnumAudioEndpoints = () =>
+            {
+                if (Interlocked.Exchange(ref blockNextEnum, 0) == 1)
+                {
+                    enteredBlockingRefresh.Set();
+                    releaseBlockingRefresh.Wait(TimeSpan.FromSeconds(5));
+                }
+            }
+        };
+        enumerator.Devices.Add(dev);
+
+        var engine = new AudioEngine(() => enumerator, new FakeAudioPolicyConfigBridge(), _ => 1000L);
+        engine.StartAsync().GetAwaiter().GetResult();
+
+        Interlocked.Exchange(ref blockNextEnum, 1);
+        var inFlightRefresh = engine.RefreshAsync();
+        AssertTrue(enteredBlockingRefresh.Wait(TimeSpan.FromSeconds(3)), "Worker should enter blocking refresh");
+
+        var queuedRefresh = engine.RefreshAsync();
+        var disposeTask = engine.DisposeAsync().AsTask();
+        releaseBlockingRefresh.Set();
+
+        AssertTrue(disposeTask.Wait(TimeSpan.FromSeconds(5)), "DisposeAsync should complete promptly");
+        AssertTrue(inFlightRefresh.Wait(TimeSpan.FromSeconds(3)), "In-flight refresh should settle");
+        AssertTrue(queuedRefresh.IsCompleted, "Queued refresh must settle during DisposeAsync");
+        AssertTrue(queuedRefresh.IsCanceled, "Queued refresh behind shutdown must be canceled");
+    }
+
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);
 
     private static SettingsService CreateTempSettings(out string tempDir, out string settingsPath)
@@ -2457,6 +2739,7 @@ internal static class Program
         public string DeviceId { get; }
         public FakeAudioEndpointVolume EndpointVolume { get; }
         public FakeAudioSessionManager2 SessionManager { get; }
+        public FakeAudioMeterInformation? MeterInfo { get; set; }
         public Func<IAudioEndpointVolume>? EndpointVolumeFactory { get; set; }
         public Func<(int Hr, IAudioEndpointVolume? Volume)>? EndpointVolumeActivateHandler { get; set; }
         public Func<IAudioSessionManager2>? SessionManagerFactory { get; set; }
@@ -2491,6 +2774,12 @@ internal static class Program
             {
                 Interlocked.Increment(ref _activateSessionManagerCount);
                 ppInterface = SessionManagerFactory != null ? SessionManagerFactory() : SessionManager;
+                return 0;
+            }
+
+            if (iid == CoreAudioGuids.IidIAudioMeterInformation && MeterInfo != null)
+            {
+                ppInterface = MeterInfo;
                 return 0;
             }
 
@@ -2681,11 +2970,31 @@ internal static class Program
         }
     }
 
-    private sealed class FakeAudioSessionControl : IAudioSessionControl, IAudioSessionControl2, ISimpleAudioVolume
+    private sealed class FakeAudioMeterInformation : IAudioMeterInformation
+    {
+        private int _getPeakValueCallCount;
+
+        public volatile float PeakValue;
+        public int GetPeakValueCallCount => Volatile.Read(ref _getPeakValueCallCount);
+
+        public int GetPeakValue(out float pfPeak)
+        {
+            Interlocked.Increment(ref _getPeakValueCallCount);
+            pfPeak = PeakValue;
+            return 0;
+        }
+
+        public int GetMeteringChannelCount(out uint pnChannelCount) { pnChannelCount = 2; return 0; }
+        public int GetChannelsPeakValues(uint u32ChannelCount, float[] afPeakValues) => 0;
+        public int QueryHardwareSupport(out uint pdwHardwareSupportMask) { pdwHardwareSupportMask = 0; return 0; }
+    }
+
+    private sealed class FakeAudioSessionControl : IAudioSessionControl, IAudioSessionControl2, ISimpleAudioVolume, IAudioMeterInformation
     {
         private IAudioSessionEvents? _registeredEvents;
         private int _registerCount;
         private int _unregisterCount;
+        private int _getPeakValueCallCount;
 
         public string InstanceId { get; }
         public string SessionId { get; }
@@ -2698,11 +3007,14 @@ internal static class Program
         public volatile int GetProcessIdHResult;
         public volatile int GetMasterVolumeHResult;
         public volatile int GetMuteHResult;
+        public volatile int RegisterAudioSessionNotificationHResult;
         public volatile float Volume;
         public volatile bool Muted;
+        public volatile float PeakValue;
 
         public int RegisterCount => Volatile.Read(ref _registerCount);
         public int UnregisterCount => Volatile.Read(ref _unregisterCount);
+        public int GetPeakValueCallCount => Volatile.Read(ref _getPeakValueCallCount);
 
         public FakeAudioSessionControl(
             string instanceId,
@@ -2772,6 +3084,11 @@ internal static class Program
         public int RegisterAudioSessionNotification(IAudioSessionEvents newNotifications)
         {
             Interlocked.Increment(ref _registerCount);
+            if (RegisterAudioSessionNotificationHResult != 0)
+            {
+                return RegisterAudioSessionNotificationHResult;
+            }
+
             Volatile.Write(ref _registeredEvents, newNotifications);
             return 0;
         }
@@ -2796,6 +3113,17 @@ internal static class Program
         public int GetMasterVolume(out float pfLevel) { pfLevel = Volume; return GetMasterVolumeHResult; }
         public int SetMute(bool bMute, ref Guid eventContext) { Muted = bMute; return 0; }
         public int GetMute(out bool pbMute) { pbMute = Muted; return GetMuteHResult; }
+
+        public int GetPeakValue(out float pfPeak)
+        {
+            Interlocked.Increment(ref _getPeakValueCallCount);
+            pfPeak = PeakValue;
+            return 0;
+        }
+
+        public int GetMeteringChannelCount(out uint pnChannelCount) { pnChannelCount = 2; return 0; }
+        public int GetChannelsPeakValues(uint u32ChannelCount, float[] afPeakValues) => 0;
+        public int QueryHardwareSupport(out uint pdwHardwareSupportMask) { pdwHardwareSupportMask = 0; return 0; }
     }
 
     private sealed class FakeAudioPolicyConfigBridge : IAudioPolicyConfigBridge
