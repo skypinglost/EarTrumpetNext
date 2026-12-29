@@ -20,26 +20,25 @@ public abstract class ObservableObject : INotifyPropertyChanged
         return true;
     }
 
-    protected bool SetProperty<T>(ref T field, T value, PropertyChangedEventArgs eventArgs)
-    {
-        if (EqualityComparer<T>.Default.Equals(field, value))
-        {
-            return false;
-        }
-
-        field = value;
-        OnPropertyChanged(eventArgs);
-        return true;
-    }
-
     protected void OnPropertyChanged([CallerMemberName] string? propertyName = null)
     {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
     }
 
-    protected void OnPropertyChanged(PropertyChangedEventArgs eventArgs)
+    protected void OnPropertyChanged(PropertyChangedEventArgs args)
     {
-        PropertyChanged?.Invoke(this, eventArgs);
+        PropertyChanged?.Invoke(this, args);
+    }
+
+    protected void SetPeakLevel(ref double field, double value, PropertyChangedEventArgs args)
+    {
+        const double step = 0.005;
+        double level = value > 0.001 ? Math.Round(Math.Min(value, 1.0) / step) * step : 0.0;
+        if (field != level)
+        {
+            field = level;
+            OnPropertyChanged(args);
+        }
     }
 }
 

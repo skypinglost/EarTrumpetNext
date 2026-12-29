@@ -8,17 +8,14 @@ namespace EarTrumpetNext.App.ViewModels;
 
 public sealed class AudioDeviceViewModel : ObservableObject
 {
-    internal const double PeakQuantizationStep = 0.005;
-    private const int PeakQuantizationSteps = 200; // 1.0 / 0.005
-    private static readonly PropertyChangedEventArgs PeakLevelChangedEventArgs = new(nameof(PeakLevel));
-
+    private static readonly PropertyChangedEventArgs PeakLevelChangedArgs = new(nameof(PeakLevel));
     private readonly record struct PendingDeviceVolumePush(float Volume, long Sequence);
 
     private readonly IAudioEngine _engine;
     private readonly SettingsService _settings;
     private readonly AppIconCache _iconCache;
     private readonly Action<string?> _reportTransientError;
-    private readonly Action? _onMeteringStateChanged;
+    private readonly Action? _updatePeakMeterTargets;
 
     private string _friendlyName = string.Empty;
     private double _volumePercent;
@@ -80,7 +77,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 {
                     ClearSessionPeaks();
                 }
-                _onMeteringStateChanged?.Invoke();
+                _updatePeakMeterTargets?.Invoke();
             }
         }
     }
@@ -126,6 +123,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
     }
 
     public bool IsEffectivelyMuted => IsMuteAvailable && IsMuted;
+    internal bool CanSampleDevicePeak => !IsEffectivelyMuted;
     public string ExpandGlyph => IsExpanded ? "\uE70E" : "\uE70D";
     public string ExpandToolTip => IsExpanded ? "收起应用混音" : "展开应用混音";
     public string ExpandAutomationName => IsExpanded ? $"收起 {FriendlyName} 的应用混音" : $"展开 {FriendlyName} 的应用混音";
@@ -174,9 +172,9 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 {
                     ClearPeaks();
                 }
-                _onMeteringStateChanged?.Invoke();
                 if (!_suppressAudioPush)
                 {
+                    _updatePeakMeterTargets?.Invoke();
                     _ = PushMuteAsync(value);
                 }
             }
@@ -186,23 +184,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
     public double PeakLevel
     {
         get => _peakLevel;
-        set => SetProperty(ref _peakLevel, QuantizePeakLevel(value), PeakLevelChangedEventArgs);
-    }
-
-    internal static double QuantizePeakLevel(double value)
-    {
-        if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0.0)
-        {
-            return 0.0;
-        }
-
-        if (value >= 1.0)
-        {
-            return 1.0;
-        }
-
-        double quantized = Math.Round(value * PeakQuantizationSteps, MidpointRounding.AwayFromZero) / PeakQuantizationSteps;
-        return Math.Clamp(quantized, 0.0, 1.0);
+        set => SetPeakLevel(ref _peakLevel, value, PeakLevelChangedArgs);
     }
 
     public string VolumeText => IsVolumeAvailable ? ((int)Math.Round(VolumePercent)).ToString() : "--";
@@ -241,14 +223,14 @@ public sealed class AudioDeviceViewModel : ObservableObject
         SettingsService settings,
         AppIconCache iconCache,
         Action<string?> reportTransientError,
-        Action? onMeteringStateChanged = null)
+        Action? updatePeakMeterTargets = null)
     {
         DeviceId = snapshot.DeviceId;
         _engine = engine;
         _settings = settings;
         _iconCache = iconCache;
         _reportTransientError = reportTransientError;
-        _onMeteringStateChanged = onMeteringStateChanged;
+        _updatePeakMeterTargets = updatePeakMeterTargets;
 
         // Only default device starts expanded so secondary / virtual devices stay compact and accessible
         _isExpanded = snapshot.IsDefaultMultimedia;
@@ -379,7 +361,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
                     _settings,
                     _iconCache,
                     _reportTransientError,
-                    _onMeteringStateChanged);
+                    _updatePeakMeterTargets);
 
                 existingByKey[key] = created;
                 if (targetIndex <= Sessions.Count)
@@ -400,34 +382,45 @@ public sealed class AudioDeviceViewModel : ObservableObject
 
     public void ApplyPeaks(AudioPeakSnapshot peaks)
     {
-        bool deviceKnownMuted = IsMuteAvailable && IsMuted;
-        if (peaks.DevicePeaks.TryGetValue(DeviceId, out float devPeak))
+        if (!CanSampleDevicePeak)
         {
-            PeakLevel = deviceKnownMuted ? 0 : devPeak * (VolumePercent / 100.0);
-        }
-        else
-        {
-            PeakLevel = 0;
+            return;
         }
 
+        peaks.DevicePeaks.TryGetValue(DeviceId, out float devPeak);
+        PeakLevel = devPeak * (VolumePercent / 100.0);
         if (!IsExpanded)
         {
             return;
         }
 
-        foreach (var session in Sessions)
+        for (int i = 0; i < Sessions.Count; i++)
         {
-            float maxPeak = 0f;
-            foreach (var instId in session.GroupedInstanceIds)
+            var session = Sessions[i];
+            if (!session.CanSamplePeak)
             {
+                session.PeakLevel = 0;
+                continue;
+            }
+            float maxPeak = 0f;
+            for (int j = 0; j < session.GroupedInstanceIds.Count; j++)
+            {
+                string instId = session.GroupedInstanceIds[j];
                 if (peaks.SessionPeaks.TryGetValue(instId, out float sPeak) && sPeak > maxPeak)
                 {
                     maxPeak = sPeak;
                 }
             }
 
-            bool sessionKnownMuted = session.IsMuteAvailable && session.IsMuted;
-            session.PeakLevel = (deviceKnownMuted || sessionKnownMuted) ? 0 : maxPeak * (session.VolumePercent / 100.0);
+            session.PeakLevel = maxPeak * (session.VolumePercent / 100.0);
+        }
+    }
+
+    public void ClearSessionPeaks()
+    {
+        for (int i = 0; i < Sessions.Count; i++)
+        {
+            Sessions[i].PeakLevel = 0;
         }
     }
 
@@ -435,14 +428,6 @@ public sealed class AudioDeviceViewModel : ObservableObject
     {
         PeakLevel = 0;
         ClearSessionPeaks();
-    }
-
-    private void ClearSessionPeaks()
-    {
-        foreach (var session in Sessions)
-        {
-            session.PeakLevel = 0;
-        }
     }
 
     private void QueueVolumePush(float volume)
@@ -542,7 +527,6 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 {
                     ClearPeaks();
                 }
-                _onMeteringStateChanged?.Invoke();
             }
         }
         finally
@@ -575,6 +559,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
         if (failed && _lastSnapshotMuted.HasValue)
         {
             ApplySnapshotMute(_lastSnapshotMuted.Value);
+            _updatePeakMeterTargets?.Invoke();
         }
     }
 

@@ -39,7 +39,7 @@ public partial class FlyoutWindow : Window
         };
         SizeChanged += (_, _) =>
         {
-            if (IsVisible)
+            if (IsVisible && !_isPreWarming)
             {
                 PositionNearTrayGuarded();
             }
@@ -136,13 +136,16 @@ public partial class FlyoutWindow : Window
         {
             ShowActivated = false;
             Opacity = 0;
-            Left = -10000;
-            Top = -10000;
+            Left = -32000;
+            Top = -32000;
+            _ = new WindowInteropHelper(this).EnsureHandle();
+            _themeService.SetWindowCloak(this, true);
             Show();
             Hide();
         }
         finally
         {
+            _themeService.SetWindowCloak(this, false);
             Opacity = 1;
             ShowActivated = previousShowActivated;
             _isPreWarming = false;

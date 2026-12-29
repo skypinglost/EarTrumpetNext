@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+
 namespace EarTrumpetNext.Audio.Models;
 
 public enum AudioSessionVisualState
@@ -78,50 +80,29 @@ public sealed record AudioStateSnapshot(
     bool IsPerAppRoutingSupported = false,
     int PerAppRoutingInitHResult = 0);
 
-public sealed record AudioPeakSnapshot(
-    IReadOnlyDictionary<string, float> DevicePeaks,
-    IReadOnlyDictionary<string, float> SessionPeaks);
-
 public sealed class AudioPeakMeterTargets
 {
     public static AudioPeakMeterTargets Empty { get; } = new(
         Array.Empty<string>(),
-        Array.Empty<string>());
+        Array.Empty<(string DeviceId, string InstanceId)>());
 
-    public IReadOnlySet<string> DeviceIds { get; }
-    public IReadOnlySet<string> SessionInstanceIds { get; }
-
-    public bool IsEmpty => DeviceIds.Count == 0 && SessionInstanceIds.Count == 0;
+    public FrozenSet<string> DeviceIds { get; }
+    public FrozenDictionary<string, FrozenSet<string>> SessionIdsByDevice { get; }
+    public bool IsEmpty => DeviceIds.Count == 0 && SessionIdsByDevice.Count == 0;
 
     public AudioPeakMeterTargets(
-        IEnumerable<string>? deviceIds,
-        IEnumerable<string>? sessionInstanceIds)
+        IEnumerable<string> deviceIds,
+        IEnumerable<(string DeviceId, string InstanceId)> sessions)
     {
-        var devSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (deviceIds != null)
-        {
-            foreach (var id in deviceIds)
-            {
-                if (!string.IsNullOrWhiteSpace(id))
-                {
-                    devSet.Add(id);
-                }
-            }
-        }
-
-        var sessSet = new HashSet<string>(StringComparer.Ordinal);
-        if (sessionInstanceIds != null)
-        {
-            foreach (var id in sessionInstanceIds)
-            {
-                if (!string.IsNullOrWhiteSpace(id))
-                {
-                    sessSet.Add(id);
-                }
-            }
-        }
-
-        DeviceIds = devSet;
-        SessionInstanceIds = sessSet;
+        DeviceIds = deviceIds.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+        SessionIdsByDevice = sessions.GroupBy(s => s.DeviceId, StringComparer.OrdinalIgnoreCase)
+            .ToFrozenDictionary(
+                group => group.Key,
+                group => group.Select(s => s.InstanceId).ToFrozenSet(StringComparer.Ordinal),
+                StringComparer.OrdinalIgnoreCase);
     }
 }
+
+public sealed record AudioPeakSnapshot(
+    IReadOnlyDictionary<string, float> DevicePeaks,
+    IReadOnlyDictionary<string, float> SessionPeaks);
