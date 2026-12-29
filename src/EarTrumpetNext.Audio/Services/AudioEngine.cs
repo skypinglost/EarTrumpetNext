@@ -171,6 +171,10 @@ public sealed class AudioEngine : IAudioEngine
         });
     }
 
+    private delegate int EndpointVolumeCommand(IAudioEndpointVolume endpointVolume, ref Guid eventContext);
+
+    private delegate int SimpleAudioVolumeCommand(ISimpleAudioVolume simpleVolume, ref Guid eventContext);
+
     public Task<AudioCommandResult> SetDeviceVolumeAsync(string deviceId, float volume)
     {
         if (!float.IsFinite(volume))
@@ -179,42 +183,27 @@ public sealed class AudioEngine : IAudioEngine
         }
 
         float clamped = SanitizeScalar(volume);
-        return EnqueueAsync(() =>
-        {
-            if (!_trackedDevices.TryGetValue(deviceId, out var tracked) || tracked.EndpointVolume == null)
-            {
-                ScheduleDebouncedRefresh(50);
-                return AudioCommandResult.Fail(ErrorNotFoundHr, "目标音频设备不可用");
-            }
-
-            Guid ctx = CoreAudioGuids.EventContext;
-            int hr = tracked.EndpointVolume.SetMasterVolumeLevelScalar(clamped, ref ctx);
-            if (IsFatalAudioError(hr))
-            {
-                TriggerRecovery($"设置设备音量失败 (0x{hr:X8})");
-                return AudioCommandResult.Fail(hr, $"设置设备音量失败 (0x{hr:X8})");
-            }
-
-            if (hr != 0)
-            {
-                ScheduleDebouncedRefresh(50);
-                return AudioCommandResult.Fail(hr, $"设置设备音量失败 (0x{hr:X8})");
-            }
-
-            UpdateSnapshotFast(state =>
-            {
-                var updated = state.Devices.Select(d =>
-                    string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)
-                        ? d with { Volume = clamped, IsVolumeAvailable = true }
-                        : d).ToList();
-                return state with { Devices = updated };
-            });
-
-            return AudioCommandResult.Ok();
-        });
+        return ExecuteDeviceEndpointCommandAsync(
+            deviceId,
+            (IAudioEndpointVolume endpointVolume, ref Guid ctx) => endpointVolume.SetMasterVolumeLevelScalar(clamped, ref ctx),
+            "设置设备音量失败",
+            d => d with { Volume = clamped, IsVolumeAvailable = true });
     }
 
     public Task<AudioCommandResult> SetDeviceMuteAsync(string deviceId, bool isMuted)
+    {
+        return ExecuteDeviceEndpointCommandAsync(
+            deviceId,
+            (IAudioEndpointVolume endpointVolume, ref Guid ctx) => endpointVolume.SetMute(isMuted, ref ctx),
+            "设置设备静音失败",
+            d => d with { IsMuted = isMuted, IsMuteAvailable = true });
+    }
+
+    private Task<AudioCommandResult> ExecuteDeviceEndpointCommandAsync(
+        string deviceId,
+        EndpointVolumeCommand command,
+        string failureLabel,
+        Func<AudioDeviceSnapshot, AudioDeviceSnapshot> updateDevice)
     {
         return EnqueueAsync(() =>
         {
@@ -225,24 +214,24 @@ public sealed class AudioEngine : IAudioEngine
             }
 
             Guid ctx = CoreAudioGuids.EventContext;
-            int hr = tracked.EndpointVolume.SetMute(isMuted, ref ctx);
+            int hr = command(tracked.EndpointVolume, ref ctx);
             if (IsFatalAudioError(hr))
             {
-                TriggerRecovery($"设置设备静音失败 (0x{hr:X8})");
-                return AudioCommandResult.Fail(hr, $"设置设备静音失败 (0x{hr:X8})");
+                TriggerRecovery($"{failureLabel} (0x{hr:X8})");
+                return AudioCommandResult.Fail(hr, $"{failureLabel} (0x{hr:X8})");
             }
 
             if (hr != 0)
             {
                 ScheduleDebouncedRefresh(50);
-                return AudioCommandResult.Fail(hr, $"设置设备静音失败 (0x{hr:X8})");
+                return AudioCommandResult.Fail(hr, $"{failureLabel} (0x{hr:X8})");
             }
 
             UpdateSnapshotFast(state =>
             {
                 var updated = state.Devices.Select(d =>
                     string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)
-                        ? d with { IsMuted = isMuted, IsMuteAvailable = true }
+                        ? updateDevice(d)
                         : d).ToList();
                 return state with { Devices = updated };
             });
@@ -330,99 +319,36 @@ public sealed class AudioEngine : IAudioEngine
         }
 
         float clamped = SanitizeScalar(volume);
-        var idSet = new HashSet<string>(sessionInstanceIds, StringComparer.Ordinal);
-        return EnqueueAsync(() =>
-        {
-            if (!_trackedDevices.TryGetValue(deviceId, out var tracked))
-            {
-                ScheduleDebouncedRefresh(50);
-                return AudioCommandResult.Fail(ErrorNotFoundHr, "音频设备不存在或已断开");
-            }
-
-            Guid ctx = CoreAudioGuids.EventContext;
-            int succeeded = 0;
-            int failed = 0;
-            int missing = 0;
-            int lastErrorHr = 0;
-            bool fatal = false;
-
-            foreach (var instanceId in idSet)
-            {
-                if (!tracked.Sessions.TryGetValue(instanceId, out var session) || session.SimpleVolume == null)
-                {
-                    missing++;
-                    lastErrorHr = ErrorNotFoundHr;
-                    continue;
-                }
-
-                int hr = session.SimpleVolume.SetMasterVolume(clamped, ref ctx);
-                if (hr == 0)
-                {
-                    succeeded++;
-                }
-                else
-                {
-                    failed++;
-                    lastErrorHr = hr;
-                    if (IsFatalAudioError(hr))
-                    {
-                        fatal = true;
-                    }
-                }
-            }
-
-            if (fatal)
-            {
-                TriggerRecovery($"设置应用音量失败 (0x{lastErrorHr:X8})");
-                return AudioCommandResult.Fail(lastErrorHr, $"设置应用音量失败 (0x{lastErrorHr:X8})");
-            }
-
-            // R1: Only fast-update snapshot if EVERY member succeeded AND idSet exactly matches
-            // the current snapshot's full group membership (so newly joined member B is never falsely marked updated).
-            if (failed == 0 && missing == 0 && succeeded == idSet.Count &&
-                CanFastUpdateSessionGroup(Volatile.Read(ref _currentState), deviceId, idSet))
-            {
-                UpdateSnapshotFast(state =>
-                {
-                    var updatedDevices = state.Devices.Select(d =>
-                    {
-                        if (!string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
-                        {
-                            return d;
-                        }
-
-                        var updatedSessions = d.Sessions.Select(s =>
-                            IsExactGroupMatch(s, idSet)
-                                ? s with { Volume = clamped, HasMixedVolume = false, IsVolumeAvailable = true }
-                                : s).ToList();
-
-                        return d with { Sessions = updatedSessions };
-                    }).ToList();
-
-                    return state with { Devices = updatedDevices };
-                });
-
-                return AudioCommandResult.Ok();
-            }
-
-            // Partial failure or group membership changed: re-read true member states instead of publishing fake success
-            RebuildAllDevicesAndPublish();
-
-            if (failed == 0 && missing == 0 && succeeded == idSet.Count)
-            {
-                return AudioCommandResult.Partial(0, "应用组成员已变化，已同步各流真实音量");
-            }
-
-            if (succeeded > 0)
-            {
-                return AudioCommandResult.Partial(lastErrorHr, $"应用组内仅 {succeeded}/{idSet.Count} 个音频流音量生效");
-            }
-
-            return AudioCommandResult.Fail(lastErrorHr, $"设置应用音量失败 (0x{lastErrorHr:X8})");
-        });
+        return ExecuteSessionGroupCommandAsync(
+            deviceId,
+            sessionInstanceIds,
+            (ISimpleAudioVolume simpleVolume, ref Guid ctx) => simpleVolume.SetMasterVolume(clamped, ref ctx),
+            s => s with { Volume = clamped, HasMixedVolume = false, IsVolumeAvailable = true },
+            "设置应用音量失败",
+            "应用组成员已变化，已同步各流真实音量",
+            static (succeeded, total) => $"应用组内仅 {succeeded}/{total} 个音频流音量生效");
     }
 
     public Task<AudioCommandResult> SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted)
+    {
+        return ExecuteSessionGroupCommandAsync(
+            deviceId,
+            sessionInstanceIds,
+            (ISimpleAudioVolume simpleVolume, ref Guid ctx) => simpleVolume.SetMute(isMuted, ref ctx),
+            s => s with { IsMuted = isMuted, HasMixedMute = false, IsMuteAvailable = true },
+            "设置应用静音失败",
+            "应用组成员已变化，已同步各流真实静音状态",
+            static (succeeded, total) => $"应用组内仅 {succeeded}/{total} 个音频流静音生效");
+    }
+
+    private Task<AudioCommandResult> ExecuteSessionGroupCommandAsync(
+        string deviceId,
+        IReadOnlyList<string> sessionInstanceIds,
+        SimpleAudioVolumeCommand command,
+        Func<AudioSessionSnapshot, AudioSessionSnapshot> updateSession,
+        string failureLabel,
+        string groupChangedMessage,
+        Func<int, int, string> formatPartialMessage)
     {
         if (sessionInstanceIds == null || sessionInstanceIds.Count == 0)
         {
@@ -454,7 +380,7 @@ public sealed class AudioEngine : IAudioEngine
                     continue;
                 }
 
-                int hr = session.SimpleVolume.SetMute(isMuted, ref ctx);
+                int hr = command(session.SimpleVolume, ref ctx);
                 if (hr == 0)
                 {
                     succeeded++;
@@ -472,11 +398,12 @@ public sealed class AudioEngine : IAudioEngine
 
             if (fatal)
             {
-                TriggerRecovery($"设置应用静音失败 (0x{lastErrorHr:X8})");
-                return AudioCommandResult.Fail(lastErrorHr, $"设置应用静音失败 (0x{lastErrorHr:X8})");
+                TriggerRecovery($"{failureLabel} (0x{lastErrorHr:X8})");
+                return AudioCommandResult.Fail(lastErrorHr, $"{failureLabel} (0x{lastErrorHr:X8})");
             }
 
-            // R1: Require exact group membership match before fast-updating mute state
+            // R1: Only fast-update snapshot if EVERY member succeeded AND idSet exactly matches
+            // the current snapshot's full group membership (so newly joined member B is never falsely marked updated).
             if (failed == 0 && missing == 0 && succeeded == idSet.Count &&
                 CanFastUpdateSessionGroup(Volatile.Read(ref _currentState), deviceId, idSet))
             {
@@ -491,7 +418,7 @@ public sealed class AudioEngine : IAudioEngine
 
                         var updatedSessions = d.Sessions.Select(s =>
                             IsExactGroupMatch(s, idSet)
-                                ? s with { IsMuted = isMuted, HasMixedMute = false, IsMuteAvailable = true }
+                                ? updateSession(s)
                                 : s).ToList();
 
                         return d with { Sessions = updatedSessions };
@@ -503,20 +430,20 @@ public sealed class AudioEngine : IAudioEngine
                 return AudioCommandResult.Ok();
             }
 
-            // Partial failure or group membership changed: re-read real state so a still-playing stream is never shown as muted
+            // Partial failure or group membership changed: re-read true member states instead of publishing fake success
             RebuildAllDevicesAndPublish();
 
             if (failed == 0 && missing == 0 && succeeded == idSet.Count)
             {
-                return AudioCommandResult.Partial(0, "应用组成员已变化，已同步各流真实静音状态");
+                return AudioCommandResult.Partial(0, groupChangedMessage);
             }
 
             if (succeeded > 0)
             {
-                return AudioCommandResult.Partial(lastErrorHr, $"应用组内仅 {succeeded}/{idSet.Count} 个音频流静音生效");
+                return AudioCommandResult.Partial(lastErrorHr, formatPartialMessage(succeeded, idSet.Count));
             }
 
-            return AudioCommandResult.Fail(lastErrorHr, $"设置应用静音失败 (0x{lastErrorHr:X8})");
+            return AudioCommandResult.Fail(lastErrorHr, $"{failureLabel} (0x{lastErrorHr:X8})");
         });
     }
 
@@ -2314,11 +2241,14 @@ public sealed class AudioEngine : IAudioEngine
             return false;
         }
 
-        private static bool TryUnregisterVolumeCallback(IAudioEndpointVolume vol, EndpointVolumeCallback cb)
+        private static bool TryUnregisterCallback<TInterface, TCallback>(
+            TInterface owner,
+            TCallback callback,
+            Func<TInterface, TCallback, int> unregister)
         {
             try
             {
-                return vol.UnregisterControlChangeNotify(cb) == 0;
+                return unregister(owner, callback) == 0;
             }
             catch
             {
@@ -2326,44 +2256,145 @@ public sealed class AudioEngine : IAudioEngine
             }
         }
 
-        private void TryDrainStaleVolumeCallbacks(bool forceReleaseOnFailure = false)
+        private void TryDrainStaleCallbacks<TInterface, TCallback>(
+            List<(TInterface Owner, TCallback Callback)> staleCallbacks,
+            Func<TInterface, TCallback, int> unregister,
+            bool forceReleaseOnFailure = false)
+            where TInterface : class
         {
-            for (int i = _staleVolumeCallbacks.Count - 1; i >= 0; i--)
+            for (int i = staleCallbacks.Count - 1; i >= 0; i--)
             {
-                var (owner, cb) = _staleVolumeCallbacks[i];
-                bool unregistered = TryUnregisterVolumeCallback(owner, cb);
+                var (owner, cb) = staleCallbacks[i];
+                bool unregistered = TryUnregisterCallback(owner, cb, unregister);
                 if (unregistered || forceReleaseOnFailure)
                 {
-                    _staleVolumeCallbacks.RemoveAt(i);
+                    staleCallbacks.RemoveAt(i);
                     _engine.ReleaseComObjectRaw(owner);
                 }
             }
         }
 
-        private static bool TryUnregisterSessionNotification(IAudioSessionManager2 sm, SessionManagerNotification notif)
+        private void TryRepairInterface<TInterface, TCallback>(
+            Guid iid,
+            IMMDevice? freshDevice,
+            ref TInterface? currentInterface,
+            ref TCallback? currentCallback,
+            ref bool callbackRegistered,
+            ref bool faulted,
+            List<(TInterface Owner, TCallback Callback)> staleCallbacks,
+            Func<TInterface, TInterface?, (bool ShouldAdopt, bool RemainsFaulted)> probe,
+            Func<TCallback> createCallback,
+            Func<TInterface, TCallback, int> registerCallback,
+            Func<TInterface, TCallback, int> unregisterCallback)
+            where TInterface : class
+            where TCallback : class
         {
-            try
+            if (!faulted && currentInterface != null && callbackRegistered)
             {
-                return sm.UnregisterSessionNotification(notif) == 0;
+                return;
             }
-            catch
-            {
-                return false;
-            }
-        }
 
-        private void TryDrainStaleSessionNotifications(bool forceReleaseOnFailure = false)
-        {
-            for (int i = _staleSessionNotifications.Count - 1; i >= 0; i--)
+            bool callbackOnlyRepaired = false;
+            if (!faulted && currentInterface != null && !callbackRegistered)
             {
-                var (owner, notif) = _staleSessionNotifications[i];
-                bool unregistered = TryUnregisterSessionNotification(owner, notif);
-                if (unregistered || forceReleaseOnFailure)
+                var cb = createCallback();
+                try
                 {
-                    _staleSessionNotifications.RemoveAt(i);
-                    _engine.ReleaseComObjectRaw(owner);
+                    if (registerCallback(currentInterface, cb) == 0)
+                    {
+                        currentCallback = cb;
+                        callbackRegistered = true;
+                        callbackOnlyRepaired = true;
+                    }
+                }
+                catch
+                {
+                    // Fall through to full interface re-activation
                 }
             }
+
+            if (callbackOnlyRepaired || !TryActivateInterface(iid, freshDevice, out var activatedObj))
+            {
+                return;
+            }
+
+            if (activatedObj is not TInterface newInterface)
+            {
+                if (activatedObj != null)
+                {
+                    _engine.ReleaseComObjectRaw(activatedObj);
+                }
+                return;
+            }
+
+            var (shouldAdopt, remainsFaulted) = probe(newInterface, currentInterface);
+            if (!shouldAdopt)
+            {
+                // N3: Always release the failed candidate's acquired COM reference (even on same RCW)
+                _engine.ReleaseComObjectRaw(newInterface);
+                return;
+            }
+
+            // N3 / M2: Unregister old callback BEFORE registering new callback; if unregister fails,
+            // retain the credential for retry and avoid registering a duplicate on the same RCW.
+            var oldInterface = currentInterface;
+            var oldCb = currentCallback;
+            bool oldCbUnregistered = true;
+            if (oldInterface != null && oldCb != null)
+            {
+                oldCbUnregistered = TryUnregisterCallback(oldInterface, oldCb, unregisterCallback);
+            }
+
+            TryDrainStaleCallbacks(staleCallbacks, unregisterCallback);
+
+            TCallback? nextCb;
+            bool nextCbRegistered;
+            bool retainOldOwnership = false;
+            if (!oldCbUnregistered && oldCb != null && ReferenceEquals(oldInterface, newInterface))
+            {
+                // Same RCW still holds oldCb; keep it active without registering a duplicate
+                nextCb = oldCb;
+                nextCbRegistered = true;
+            }
+            else
+            {
+                if (!oldCbUnregistered && oldInterface != null && oldCb != null)
+                {
+                    // M2: Retain both the original interface ownership and callback so future
+                    // retries and Dispose unregister against the exact interface that registered it.
+                    staleCallbacks.Add((oldInterface, oldCb));
+                    retainOldOwnership = true;
+                }
+
+                var candidateCb = createCallback();
+                nextCbRegistered = false;
+                try
+                {
+                    if (registerCallback(newInterface, candidateCb) == 0)
+                    {
+                        nextCbRegistered = true;
+                    }
+                    else
+                    {
+                        candidateCb = null;
+                    }
+                }
+                catch
+                {
+                    candidateCb = null;
+                }
+                nextCb = candidateCb;
+            }
+
+            if (oldInterface != null && !retainOldOwnership)
+            {
+                _engine.ReleaseComObjectRaw(oldInterface);
+            }
+
+            currentInterface = newInterface;
+            currentCallback = nextCb;
+            callbackRegistered = nextCbRegistered;
+            faulted = remainsFaulted;
         }
 
         /// <summary>
@@ -2373,136 +2404,51 @@ public sealed class AudioEngine : IAudioEngine
         {
             if (_staleVolumeCallbacks.Count > 0)
             {
-                TryDrainStaleVolumeCallbacks();
+                TryDrainStaleCallbacks(_staleVolumeCallbacks, static (vol, cb) => vol.UnregisterControlChangeNotify(cb));
             }
             if (_staleSessionNotifications.Count > 0)
             {
-                TryDrainStaleSessionNotifications();
+                TryDrainStaleCallbacks(_staleSessionNotifications, static (sm, notif) => sm.UnregisterSessionNotification(notif));
             }
+
             // 1. Repair IAudioEndpointVolume in-place; probe GetMasterVolumeLevelScalar/GetMute before swapping
-            if (_endpointVolumeFaulted || EndpointVolume == null || !_volumeCallbackRegistered)
-            {
-                bool callbackOnlyRepaired = false;
-                if (!_endpointVolumeFaulted && EndpointVolume != null && !_volumeCallbackRegistered)
+            var endpointVolume = EndpointVolume;
+            TryRepairInterface(
+                CoreAudioGuids.IidIAudioEndpointVolume,
+                freshDevice,
+                ref endpointVolume,
+                ref _volumeCallback,
+                ref _volumeCallbackRegistered,
+                ref _endpointVolumeFaulted,
+                _staleVolumeCallbacks,
+                static (newVol, currentVol) =>
                 {
-                    var cb = new EndpointVolumeCallback(_engine);
+                    int probeVolHr;
+                    int probeMuteHr;
                     try
                     {
-                        if (EndpointVolume.RegisterControlChangeNotify(cb) == 0)
-                        {
-                            _volumeCallback = cb;
-                            _volumeCallbackRegistered = true;
-                            callbackOnlyRepaired = true;
-                        }
+                        probeVolHr = newVol.GetMasterVolumeLevelScalar(out _);
+                        probeMuteHr = newVol.GetMute(out _);
+                    }
+                    catch (COMException comEx)
+                    {
+                        probeVolHr = comEx.HResult;
+                        probeMuteHr = comEx.HResult;
                     }
                     catch
                     {
-                        // Fall through to full EndpointVolume re-activation
+                        probeVolHr = EFail;
+                        probeMuteHr = EFail;
                     }
-                }
 
-                if (!callbackOnlyRepaired)
-                {
-                    if (TryActivateInterface(CoreAudioGuids.IidIAudioEndpointVolume, freshDevice, out var volObj))
-                    {
-                        if (volObj is IAudioEndpointVolume newVol)
-                        {
-                            int probeVolHr;
-                            int probeMuteHr;
-                            try
-                            {
-                                probeVolHr = newVol.GetMasterVolumeLevelScalar(out _);
-                                probeMuteHr = newVol.GetMute(out _);
-                            }
-                            catch (COMException comEx)
-                            {
-                                probeVolHr = comEx.HResult;
-                                probeMuteHr = comEx.HResult;
-                            }
-                            catch
-                            {
-                                probeVolHr = EFail;
-                                probeMuteHr = EFail;
-                            }
-
-                            bool fullyRecovered = probeVolHr == 0 && probeMuteHr == 0;
-                            bool partiallyUseful = EndpointVolume == null && (probeVolHr == 0 || probeMuteHr == 0);
-                            if (fullyRecovered || partiallyUseful)
-                            {
-                                // N3 / M2: Unregister old callback BEFORE registering new callback; if unregister fails,
-                                // retain the credential for retry and avoid registering a duplicate on the same RCW.
-                                var oldVol = EndpointVolume;
-                                var oldCb = _volumeCallback;
-                                bool oldCbUnregistered = true;
-                                if (oldVol != null && oldCb != null)
-                                {
-                                    oldCbUnregistered = TryUnregisterVolumeCallback(oldVol, oldCb);
-                                }
-
-                                TryDrainStaleVolumeCallbacks();
-
-                                EndpointVolumeCallback? nextCb;
-                                bool nextCbRegistered;
-                                bool retainOldVolOwnership = false;
-                                if (!oldCbUnregistered && oldCb != null && ReferenceEquals(oldVol, newVol))
-                                {
-                                    // Same RCW still holds oldCb; keep it active without registering a duplicate
-                                    nextCb = oldCb;
-                                    nextCbRegistered = true;
-                                }
-                                else
-                                {
-                                    if (!oldCbUnregistered && oldVol != null && oldCb != null)
-                                    {
-                                        // M2: Retain both the original interface ownership and callback so future
-                                        // retries and Dispose unregister against the exact interface that registered it.
-                                        _staleVolumeCallbacks.Add((oldVol, oldCb));
-                                        retainOldVolOwnership = true;
-                                    }
-
-                                    var candidateCb = new EndpointVolumeCallback(_engine);
-                                    nextCbRegistered = false;
-                                    try
-                                    {
-                                        if (newVol.RegisterControlChangeNotify(candidateCb) == 0)
-                                        {
-                                            nextCbRegistered = true;
-                                        }
-                                        else
-                                        {
-                                            candidateCb = null;
-                                        }
-                                    }
-                                    catch
-                                    {
-                                        candidateCb = null;
-                                    }
-                                    nextCb = candidateCb;
-                                }
-
-                                if (oldVol != null && !retainOldVolOwnership)
-                                {
-                                    _engine.ReleaseComObjectRaw(oldVol);
-                                }
-
-                                EndpointVolume = newVol;
-                                _volumeCallback = nextCb;
-                                _volumeCallbackRegistered = nextCbRegistered;
-                                _endpointVolumeFaulted = !fullyRecovered;
-                            }
-                            else
-                            {
-                                // N3: Always release the failed candidate's acquired COM reference (even on same RCW)
-                                _engine.ReleaseComObjectRaw(newVol);
-                            }
-                        }
-                        else if (volObj != null)
-                        {
-                            _engine.ReleaseComObjectRaw(volObj);
-                        }
-                    }
-                }
-            }
+                    bool fullyRecovered = probeVolHr == 0 && probeMuteHr == 0;
+                    bool partiallyUseful = currentVol == null && (probeVolHr == 0 || probeMuteHr == 0);
+                    return (ShouldAdopt: fullyRecovered || partiallyUseful, RemainsFaulted: !fullyRecovered);
+                },
+                () => new EndpointVolumeCallback(_engine),
+                static (vol, cb) => vol.RegisterControlChangeNotify(cb),
+                static (vol, cb) => vol.UnregisterControlChangeNotify(cb));
+            EndpointVolume = endpointVolume;
 
             // 2. Repair IAudioMeterInformation in-place if missing
             if (MeterInfo == null &&
@@ -2520,127 +2466,44 @@ public sealed class AudioEngine : IAudioEngine
 
             // 3. Only repair IAudioSessionManager2 if SessionManager itself is faulted/missing/unregistered;
             // never destroy existing Sessions dictionary!
-            if (_sessionManagerFaulted || SessionManager == null || !_sessionNotificationRegistered)
-            {
-                bool notifOnlyRepaired = false;
-                if (!_sessionManagerFaulted && SessionManager != null && !_sessionNotificationRegistered)
+            var sessionManager = SessionManager;
+            TryRepairInterface(
+                CoreAudioGuids.IidIAudioSessionManager2,
+                freshDevice,
+                ref sessionManager,
+                ref _sessionNotification,
+                ref _sessionNotificationRegistered,
+                ref _sessionManagerFaulted,
+                _staleSessionNotifications,
+                (newSm, _) =>
                 {
-                    var notif = new SessionManagerNotification(_engine, DeviceId, Generation);
+                    int probeHr;
+                    IAudioSessionEnumerator? probeEnum = null;
                     try
                     {
-                        if (SessionManager.RegisterSessionNotification(notif) == 0)
-                        {
-                            _sessionNotification = notif;
-                            _sessionNotificationRegistered = true;
-                            notifOnlyRepaired = true;
-                        }
+                        probeHr = newSm.GetSessionEnumerator(out probeEnum);
+                    }
+                    catch (COMException comEx)
+                    {
+                        probeHr = comEx.HResult;
                     }
                     catch
                     {
-                        // Fall through to SessionManager re-activation
+                        probeHr = EFail;
                     }
-                }
 
-                if (!notifOnlyRepaired &&
-                    TryActivateInterface(CoreAudioGuids.IidIAudioSessionManager2, freshDevice, out var smObj))
-                {
-                    if (smObj is IAudioSessionManager2 newSm)
+                    bool ok = probeHr == 0 && probeEnum != null;
+                    if (probeEnum != null)
                     {
-                        int probeHr;
-                        IAudioSessionEnumerator? probeEnum = null;
-                        try
-                        {
-                            probeHr = newSm.GetSessionEnumerator(out probeEnum);
-                        }
-                        catch (COMException comEx)
-                        {
-                            probeHr = comEx.HResult;
-                        }
-                        catch
-                        {
-                            probeHr = EFail;
-                        }
-
-                        if (probeHr == 0 && probeEnum != null)
-                        {
-                            _engine.ReleaseComObjectRaw(probeEnum);
-
-                            // N3 / M2: Unregister old notification BEFORE registering new notification; if unregister fails,
-                            // retain the credential for retry and avoid registering a duplicate on the same RCW.
-                            var oldSm = SessionManager;
-                            var oldNotif = _sessionNotification;
-                            bool oldNotifUnregistered = true;
-                            if (oldSm != null && oldNotif != null)
-                            {
-                                oldNotifUnregistered = TryUnregisterSessionNotification(oldSm, oldNotif);
-                            }
-
-                            TryDrainStaleSessionNotifications();
-
-                            SessionManagerNotification? nextNotif;
-                            bool nextNotifRegistered;
-                            bool retainOldSmOwnership = false;
-                            if (!oldNotifUnregistered && oldNotif != null && ReferenceEquals(oldSm, newSm))
-                            {
-                                nextNotif = oldNotif;
-                                nextNotifRegistered = true;
-                            }
-                            else
-                            {
-                                if (!oldNotifUnregistered && oldSm != null && oldNotif != null)
-                                {
-                                    // M2: Retain both the original SessionManager ownership and callback so future
-                                    // retries and Dispose unregister against the exact interface that registered it.
-                                    _staleSessionNotifications.Add((oldSm, oldNotif));
-                                    retainOldSmOwnership = true;
-                                }
-
-                                var candidateNotif = new SessionManagerNotification(_engine, DeviceId, Generation);
-                                nextNotifRegistered = false;
-                                try
-                                {
-                                    if (newSm.RegisterSessionNotification(candidateNotif) == 0)
-                                    {
-                                        nextNotifRegistered = true;
-                                    }
-                                    else
-                                    {
-                                        candidateNotif = null;
-                                    }
-                                }
-                                catch
-                                {
-                                    candidateNotif = null;
-                                }
-                                nextNotif = candidateNotif;
-                            }
-
-                            if (oldSm != null && !retainOldSmOwnership)
-                            {
-                                _engine.ReleaseComObjectRaw(oldSm);
-                            }
-
-                            SessionManager = newSm;
-                            _sessionNotification = nextNotif;
-                            _sessionNotificationRegistered = nextNotifRegistered;
-                            _sessionManagerFaulted = false;
-                        }
-                        else
-                        {
-                            if (probeEnum != null)
-                            {
-                                _engine.ReleaseComObjectRaw(probeEnum);
-                            }
-                            // N3: Always release the failed candidate's acquired COM reference (even on same RCW)
-                            _engine.ReleaseComObjectRaw(newSm);
-                        }
+                        _engine.ReleaseComObjectRaw(probeEnum);
                     }
-                    else if (smObj != null)
-                    {
-                        _engine.ReleaseComObjectRaw(smObj);
-                    }
-                }
-            }
+
+                    return (ShouldAdopt: ok, RemainsFaulted: false);
+                },
+                () => new SessionManagerNotification(_engine, DeviceId, Generation),
+                static (sm, notif) => sm.RegisterSessionNotification(notif),
+                static (sm, notif) => sm.UnregisterSessionNotification(notif));
+            SessionManager = sessionManager;
         }
 
         public AudioDeviceSnapshot? BuildSnapshot(
@@ -3362,18 +3225,18 @@ public sealed class AudioEngine : IAudioEngine
             Sessions.Clear();
             _lastKnownRawSessions.Clear();
 
-            TryDrainStaleVolumeCallbacks(forceReleaseOnFailure: true);
+            TryDrainStaleCallbacks(_staleVolumeCallbacks, static (vol, cb) => vol.UnregisterControlChangeNotify(cb), forceReleaseOnFailure: true);
             if (EndpointVolume != null && _volumeCallback != null)
             {
-                TryUnregisterVolumeCallback(EndpointVolume, _volumeCallback);
+                TryUnregisterCallback(EndpointVolume, _volumeCallback, static (vol, cb) => vol.UnregisterControlChangeNotify(cb));
                 _volumeCallback = null;
                 _volumeCallbackRegistered = false;
             }
 
-            TryDrainStaleSessionNotifications(forceReleaseOnFailure: true);
+            TryDrainStaleCallbacks(_staleSessionNotifications, static (sm, notif) => sm.UnregisterSessionNotification(notif), forceReleaseOnFailure: true);
             if (SessionManager != null && _sessionNotification != null)
             {
-                TryUnregisterSessionNotification(SessionManager, _sessionNotification);
+                TryUnregisterCallback(SessionManager, _sessionNotification, static (sm, notif) => sm.UnregisterSessionNotification(notif));
                 _sessionNotification = null;
                 _sessionNotificationRegistered = false;
             }
