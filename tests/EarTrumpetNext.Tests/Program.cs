@@ -83,6 +83,11 @@ internal static class Program
         Run("AudioEngine: Empty targets, unrestricted sampling and silent frames", TestPeakFrames);
         Run("PeakLevel: Quantized changes and exact zero", TestPeakQuantization);
         Run("FlyoutViewModel: Meter targets follow visible, active rows", TestFlyoutPeakTargets);
+        Run("TrayIconService: 8-slot HICON cache reuse and minimal uFlags", TestTrayIconCacheReuseAndMinimalFlags);
+        Run("TrayIconService: Coalesces rapid volume sweep under slow shell IPC", TestTrayIconCoalescingUnderSlowShell);
+        Run("TrayIconService: Explorer restart recovery, retry policy, and fallback icon", TestTrayIconExplorerRecoveryAndFallback);
+        Run("TrayIconService: Clean NIM_DELETE and bounded Dispose on hung shell", TestTrayIconCleanAndBoundedDispose);
+        Run("TrayIconService: 100-step volume sweep before-and-after benchmark", TestTrayIconVolumeSweepBenchmark);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -3422,5 +3427,337 @@ internal static class Program
             {
             }
         }
+    }
+
+    private sealed record RecordedTrayCall(uint Message, uint Flags, IntPtr HIcon, string Tooltip, int ThreadId);
+
+    private static TrayIconService.ShellNotifyIconDelegate RecordTrayCalls(
+        ConcurrentQueue<RecordedTrayCall> calls,
+        Func<uint, TrayIconService.NotifyIconData, bool>? handler = null)
+    {
+        return (uint msg, ref TrayIconService.NotifyIconData data) =>
+        {
+            calls.Enqueue(new RecordedTrayCall(msg, data.UFlags, data.HIcon, TrayIconService.GetTip(in data), Environment.CurrentManagedThreadId));
+            return handler == null || handler(msg, data);
+        };
+    }
+
+    private static void TestTrayIconCacheReuseAndMinimalFlags()
+    {
+        int uiThreadId = Environment.CurrentManagedThreadId;
+        var calls = new ConcurrentQueue<RecordedTrayCall>();
+        var createdIcons = new ConcurrentDictionary<(int Bucket, bool IsLight), int>();
+        var destroyedHandles = new ConcurrentBag<IntPtr>();
+        long nextHandle = 0x1000;
+
+        var tray = new TrayIconService(
+            new IntPtr(0xBEEF),
+            RecordTrayCalls(calls),
+            (bucket, isLight) =>
+            {
+                createdIcons.AddOrUpdate((bucket, isLight), 1, (_, c) => c + 1);
+                return new IntPtr(Interlocked.Increment(ref nextHandle));
+            },
+            destroyIcon: h => destroyedHandles.Add(h));
+
+        try
+        {
+            tray.Initialize(0f, isMuted: true, isLightTaskbar: false, "Speakers: 已静音");
+            AssertTrue(tray.WaitForWorkerIdle(), "Initial NIM_ADD should complete");
+
+            AssertTrue(calls.TryDequeue(out var addCall), "Expected initial NIM_ADD");
+            AssertEqual(TrayIconService.NimAdd, addCall!.Message, "Initial message");
+            AssertEqual(TrayIconService.NifMessage | TrayIconService.NifIcon | TrayIconService.NifTip, addCall.Flags, "Initial NIM_ADD flags");
+            AssertTrue(addCall.ThreadId != uiThreadId, "Shell_NotifyIconW must not run on UI thread");
+
+            int prevBucket = 0;
+            for (int pct = 1; pct <= 100; pct++)
+            {
+                float vol = pct / 100f;
+                int bucket = TrayIconService.GetVolumeBucket(vol, isMuted: false);
+                tray.UpdateState(vol, isMuted: false, isLightTaskbar: false, $"Speakers: {pct}%");
+                AssertTrue(tray.WaitForWorkerIdle(), $"Update {pct}% should complete");
+
+                AssertTrue(calls.TryDequeue(out var modCall), $"Expected NIM_MODIFY for {pct}%");
+                AssertEqual(TrayIconService.NimModify, modCall!.Message, "Steady-state message");
+                AssertTrue(modCall.ThreadId != uiThreadId, "NIM_MODIFY must run on background worker");
+                AssertTrue((modCall.Flags & TrayIconService.NifMessage) == 0, "NIM_MODIFY must omit NifMessage");
+
+                uint expectedFlags = bucket == prevBucket ? TrayIconService.NifTip : (TrayIconService.NifTip | TrayIconService.NifIcon);
+                AssertEqual(expectedFlags, modCall.Flags, $"Unexpected uFlags at {pct}%");
+                prevBucket = bucket;
+            }
+
+            AssertEqual(4, createdIcons.Values.Sum(), "Single-theme sweep must rasterize at most 4 icons");
+
+            tray.UpdateState(1.0f, isMuted: false, isLightTaskbar: true, "Speakers: 100%");
+            AssertTrue(tray.WaitForWorkerIdle(), "Theme flip should complete");
+            AssertTrue(calls.TryDequeue(out var themeCall), "Expected NIM_MODIFY for theme flip");
+            AssertEqual(TrayIconService.NimModify, themeCall!.Message, "Theme flip message");
+            AssertEqual(TrayIconService.NifIcon, themeCall.Flags, "Theme-only change must send only NifIcon");
+
+            foreach (bool isLight in new[] { true, false })
+            {
+                for (int pct = 0; pct <= 100; pct += 10)
+                {
+                    tray.UpdateState(pct / 100f, isMuted: pct == 0, isLightTaskbar: isLight, $"Speakers: {pct}%");
+                    AssertTrue(tray.WaitForWorkerIdle(), "Sweep step should complete");
+                }
+            }
+
+            AssertEqual(8, createdIcons.Values.Sum(), "Both themes must rasterize at most 8 icons total");
+            AssertTrue(createdIcons.Values.All(c => c == 1), "Each (bucket, theme) pair must rasterize exactly once");
+            AssertEqual(0, destroyedHandles.Count, "Cached HICONs must not be destroyed before Dispose");
+        }
+        finally
+        {
+            tray.Dispose();
+        }
+
+        AssertEqual(8, destroyedHandles.Count, "Dispose must destroy all 8 cached HICON handles");
+    }
+
+    private static void TestTrayIconCoalescingUnderSlowShell()
+    {
+        var calls = new ConcurrentQueue<RecordedTrayCall>();
+        using var firstModifyEntered = new ManualResetEventSlim(false);
+        using var releaseFirstModify = new ManualResetEventSlim(false);
+        int modifyCount = 0;
+        int iconCreations = 0;
+
+        var tray = new TrayIconService(
+            new IntPtr(0xBEEF),
+            RecordTrayCalls(calls, (msg, _) =>
+            {
+                if (msg == TrayIconService.NimModify && Interlocked.Increment(ref modifyCount) == 1)
+                {
+                    firstModifyEntered.Set();
+                    releaseFirstModify.Wait(TimeSpan.FromSeconds(5));
+                }
+                return true;
+            }),
+            (bucket, isLight) =>
+            {
+                Interlocked.Increment(ref iconCreations);
+                return new IntPtr(100 + bucket + (isLight ? 10 : 0));
+            });
+
+        try
+        {
+            tray.Initialize(0.10f, isMuted: false, isLightTaskbar: false, "Speakers: 10%");
+            AssertTrue(tray.WaitForWorkerIdle(), "Initial add should finish");
+            calls.Clear();
+
+            tray.UpdateState(0.11f, isMuted: false, isLightTaskbar: false, "Speakers: 11%");
+            AssertTrue(firstModifyEntered.Wait(TimeSpan.FromSeconds(2)), "Worker should enter first NIM_MODIFY");
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int pct = 12; pct <= 100; pct++)
+            {
+                tray.UpdateState(pct / 100f, isMuted: false, isLightTaskbar: false, $"Speakers: {pct}%");
+            }
+            sw.Stop();
+            AssertTrue(sw.ElapsedMilliseconds < 200, $"UI-thread UpdateState must not block on Shell_NotifyIconW ({sw.ElapsedMilliseconds}ms)");
+
+            releaseFirstModify.Set();
+            AssertTrue(tray.WaitForWorkerIdle(), "Coalesced follow-up IPC should complete");
+
+            var recorded = calls.ToArray();
+            AssertEqual(2, recorded.Length, "89 rapid updates while busy must coalesce into 1 follow-up NIM_MODIFY");
+            AssertEqual("Speakers: 11%", recorded[0].Tooltip, "First in-flight tooltip");
+            AssertEqual("Speakers: 100%", recorded[1].Tooltip, "Coalesced follow-up must deliver latest tooltip");
+            AssertEqual(new IntPtr(103), recorded[1].HIcon, "Coalesced follow-up must deliver latest bucket-3 icon");
+            AssertEqual(TrayIconService.NifTip | TrayIconService.NifIcon, recorded[1].Flags, "Coalesced bucket change must retain NifIcon | NifTip");
+            AssertEqual(3, iconCreations, "Only buckets 1, 2, 3 should be rasterized once each");
+        }
+        finally
+        {
+            releaseFirstModify.Set();
+            tray.Dispose();
+        }
+    }
+
+    private static void TestTrayIconExplorerRecoveryAndFallback()
+    {
+        var calls = new ConcurrentQueue<RecordedTrayCall>();
+        int failModify = 0, failAddRemaining = 0, addAttempts = 0;
+        using var retriesExhausted = new ManualResetEventSlim(false);
+        var destroyedHandles = new ConcurrentBag<IntPtr>();
+        var fallbackHandle = new IntPtr(0x7777);
+
+        var tray = new TrayIconService(
+            new IntPtr(0xBEEF),
+            RecordTrayCalls(calls, (msg, _) =>
+            {
+                if (msg == TrayIconService.NimModify && Volatile.Read(ref failModify) == 1) return false;
+                if (msg == TrayIconService.NimAdd)
+                {
+                    int n = Interlocked.Increment(ref addAttempts);
+                    if (Interlocked.Decrement(ref failAddRemaining) >= 0)
+                    {
+                        if (n >= TrayIconService.MaxAddRetries + 1) retriesExhausted.Set();
+                        return false;
+                    }
+                }
+                return true;
+            }),
+            (_, _) => IntPtr.Zero,
+            loadFallbackIcon: () => fallbackHandle,
+            destroyIcon: h => destroyedHandles.Add(h),
+            retryIntervalMs: 10);
+
+        try
+        {
+            const uint fullFlags = TrayIconService.NifMessage | TrayIconService.NifIcon | TrayIconService.NifTip;
+
+            Volatile.Write(ref failAddRemaining, TrayIconService.MaxAddRetries + 1);
+            tray.Initialize(0.50f, isMuted: false, isLightTaskbar: false, "Speakers: 50%");
+            AssertTrue(retriesExhausted.Wait(TimeSpan.FromSeconds(3)), "Worker must execute MaxAddRetries retries");
+            AssertTrue(tray.WaitForWorkerIdle(), "Worker should settle after exhausting retries");
+            AssertEqual(TrayIconService.MaxAddRetries + 1, Volatile.Read(ref addAttempts), "Initial + MaxAddRetries NIM_ADD attempts");
+
+            Volatile.Write(ref failAddRemaining, 0);
+            calls.Clear();
+            tray.UpdateState(0.51f, isMuted: false, isLightTaskbar: false, "Speakers: 51%");
+            AssertTrue(tray.WaitForWorkerIdle(), "Recovery add should succeed");
+            AssertTrue(calls.TryDequeue(out var recoveredAdd), "Expected recovery NIM_ADD");
+            AssertEqual(TrayIconService.NimAdd, recoveredAdd!.Message, "Must use NIM_ADD when not yet added");
+            AssertEqual(fallbackHandle, recoveredAdd.HIcon, "Fallback IDI_APPLICATION handle must be used");
+            AssertEqual(fullFlags, recoveredAdd.Flags, "Recovery NIM_ADD must set full flags");
+
+            Volatile.Write(ref failModify, 1);
+            tray.UpdateState(0.52f, isMuted: false, isLightTaskbar: false, "Speakers: 52%");
+            AssertTrue(tray.WaitForWorkerIdle(), "Modify fallback should complete");
+            var modFallback = calls.ToArray();
+            AssertEqual(2, modFallback.Length, "Failed NIM_MODIFY should fall back to NIM_ADD");
+            AssertEqual(TrayIconService.NimModify, modFallback[0].Message, "First call is NIM_MODIFY");
+            AssertEqual(TrayIconService.NifTip, modFallback[0].Flags, "Tooltip-only NIM_MODIFY omits NifIcon");
+            AssertEqual(TrayIconService.NimAdd, modFallback[1].Message, "Fallback call is NIM_ADD");
+            AssertEqual(fullFlags, modFallback[1].Flags, "Fallback NIM_ADD must set full flags");
+            AssertEqual("Speakers: 52%", modFallback[1].Tooltip, "Fallback NIM_ADD must carry latest tooltip");
+            AssertEqual(fallbackHandle, modFallback[1].HIcon, "Fallback NIM_ADD must carry latest icon");
+
+            Volatile.Write(ref failModify, 0);
+            calls.Clear();
+            tray.HandleTaskbarCreated();
+            AssertTrue(tray.WaitForWorkerIdle(), "TaskbarCreated recovery should complete");
+            AssertTrue(calls.TryDequeue(out var taskbarCall), "Expected NIM_ADD on TaskbarCreated");
+            AssertEqual(TrayIconService.NimAdd, taskbarCall!.Message, "TaskbarCreated must send NIM_ADD");
+            AssertEqual(fullFlags, taskbarCall.Flags, "TaskbarCreated NIM_ADD must set full flags");
+        }
+        finally
+        {
+            tray.Dispose();
+        }
+
+        AssertEqual(0, destroyedHandles.Count, "Shared fallback IDI_APPLICATION handle must never be destroyed");
+    }
+
+    private static void TestTrayIconCleanAndBoundedDispose()
+    {
+        var events = new ConcurrentQueue<string>();
+        var tray = new TrayIconService(
+            new IntPtr(0xBEEF),
+            (uint msg, ref TrayIconService.NotifyIconData _) => { events.Enqueue(msg == TrayIconService.NimDelete ? "delete" : "shell"); return true; },
+            (bucket, _) => new IntPtr(500 + bucket),
+            destroyIcon: _ => events.Enqueue("destroy"));
+
+        tray.Initialize(0.5f, isMuted: false, isLightTaskbar: false, "Speakers: 50%");
+        AssertTrue(tray.WaitForWorkerIdle(), "Initial add should finish");
+        tray.Dispose();
+
+        var ordered = events.ToArray();
+        int deleteIdx = Array.LastIndexOf(ordered, "delete");
+        int destroyIdx = Array.IndexOf(ordered, "destroy");
+        AssertTrue(deleteIdx >= 0 && destroyIdx > deleteIdx, "Cached HICONs must be destroyed only after worker sends NIM_DELETE");
+
+        using var shellEntered = new ManualResetEventSlim(false);
+        using var releaseHungShell = new ManualResetEventSlim(false);
+        var hungTray = new TrayIconService(
+            new IntPtr(0xBEEF),
+            (uint msg, ref TrayIconService.NotifyIconData _) =>
+            {
+                if (msg == TrayIconService.NimAdd)
+                {
+                    shellEntered.Set();
+                    releaseHungShell.Wait(TimeSpan.FromSeconds(5));
+                }
+                return true;
+            },
+            (bucket, _) => new IntPtr(600 + bucket),
+            disposeTimeoutMs: 80);
+
+        try
+        {
+            hungTray.Initialize(0.5f, isMuted: false, isLightTaskbar: false, "Speakers: 50%");
+            AssertTrue(shellEntered.Wait(TimeSpan.FromSeconds(2)), "Worker should block in hung Shell_NotifyIconW");
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            hungTray.Dispose();
+            sw.Stop();
+            AssertTrue(sw.ElapsedMilliseconds < 400, $"Dispose must stay bounded when Explorer hangs ({sw.ElapsedMilliseconds}ms)");
+        }
+        finally
+        {
+            releaseHungShell.Set();
+            hungTray.WaitForWorkerIdle(2000);
+        }
+    }
+
+    private static void TestTrayIconVolumeSweepBenchmark()
+    {
+        static void BusyWaitUs(int us)
+        {
+            long target = (long)(us * (System.Diagnostics.Stopwatch.Frequency / 1_000_000.0));
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            while (System.Diagnostics.Stopwatch.GetTimestamp() - start < target) Thread.SpinWait(20);
+        }
+
+        int beforeIpc = 0, beforeRaster = 0, prevBucket = -1;
+        var swBefore = System.Diagnostics.Stopwatch.StartNew();
+        for (int sweep = 0; sweep < 2; sweep++)
+        {
+            for (int pct = 0; pct <= 100; pct++)
+            {
+                int bucket = TrayIconService.GetVolumeBucket(pct / 100f, isMuted: pct == 0);
+                if (bucket != prevBucket) { prevBucket = bucket; beforeRaster++; BusyWaitUs(200); }
+                beforeIpc++;
+                BusyWaitUs(1000);
+            }
+        }
+        swBefore.Stop();
+
+        int afterIpc = 0, afterRaster = 0;
+        var tray = new TrayIconService(
+            new IntPtr(0xBEEF),
+            (uint msg, ref TrayIconService.NotifyIconData _) =>
+            {
+                if (msg != TrayIconService.NimDelete) { Interlocked.Increment(ref afterIpc); BusyWaitUs(1000); }
+                return true;
+            },
+            (bucket, isLight) => { Interlocked.Increment(ref afterRaster); BusyWaitUs(200); return new IntPtr(900 + bucket + (isLight ? 10 : 0)); });
+
+        var swAfter = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            tray.Initialize(0f, isMuted: true, isLightTaskbar: false, "Speakers: 0%");
+            for (int sweep = 0; sweep < 2; sweep++)
+                for (int pct = 0; pct <= 100; pct++)
+                    tray.UpdateState(pct / 100f, isMuted: pct == 0, isLightTaskbar: false, $"Speakers: {pct}%");
+            swAfter.Stop();
+            AssertTrue(tray.WaitForWorkerIdle(5000), "Benchmark worker should drain");
+        }
+        finally
+        {
+            tray.Dispose();
+        }
+
+        Console.WriteLine(
+            $"       [Benchmark 2x100-step sweep] Before: UI={swBefore.Elapsed.TotalMilliseconds:F2}ms, IPC={beforeIpc}, Raster={beforeRaster} | " +
+            $"After: UI={swAfter.Elapsed.TotalMilliseconds:F2}ms, IPC={Volatile.Read(ref afterIpc)}, Raster={Volatile.Read(ref afterRaster)}");
+
+        AssertTrue(swAfter.Elapsed < swBefore.Elapsed, "Offloaded UI dispatch must be faster than synchronous baseline");
+        AssertTrue(Volatile.Read(ref afterIpc) < beforeIpc, "Coalesced IPC count must be lower than baseline");
+        AssertEqual(4, Volatile.Read(ref afterRaster), "Two sweeps on one theme must rasterize at most 4 icons");
     }
 }

@@ -2,7 +2,6 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Threading;
 
 namespace EarTrumpetNext.App.Services;
 
@@ -14,23 +13,53 @@ public sealed partial class TrayIconService : IDisposable
     private const uint WmRButtonUp = 0x0205;
     private const uint WmMButtonUp = 0x0208;
     private const uint MsgfltAllow = 1;
-    private const uint NimAdd = 0x00000000;
-    private const uint NimModify = 0x00000001;
-    private const uint NimDelete = 0x00000002;
-    private const uint NifMessage = 0x00000001;
-    private const uint NifIcon = 0x00000002;
-    private const uint NifTip = 0x00000004;
+    internal const uint NimAdd = 0x00000000;
+    internal const uint NimModify = 0x00000001;
+    internal const uint NimDelete = 0x00000002;
+    internal const uint NifMessage = 0x00000001;
+    internal const uint NifIcon = 0x00000002;
+    internal const uint NifTip = 0x00000004;
     private const uint LcsSrgb = 0x73524742; // 'sRGB'
-    private const int MaxAddRetries = 10;
+    internal const int MaxAddRetries = 10;
+    private const int DefaultRetryIntervalMs = 1500;
+    private const int DefaultDisposeTimeoutMs = 500;
+    private const int IconCacheSlots = 8; // 4 volume buckets x 2 taskbar themes
 
-    private readonly HwndSource _messageWindow;
+    internal delegate bool ShellNotifyIconDelegate(uint dwMessage, ref NotifyIconData lpData);
+
+    private struct PendingTrayUpdate
+    {
+        public IntPtr HIcon;
+        public string Tooltip;
+        public bool IconDirty;
+        public bool TipDirty;
+        public bool ForceAdd;
+    }
+
+    private readonly HwndSource? _messageWindow;
+    private readonly IntPtr _hwnd;
     private readonly uint _taskbarCreatedMsg;
-    private readonly DispatcherTimer _addRetryTimer;
+    private readonly ShellNotifyIconDelegate _shellNotifyIcon;
+    private readonly Func<int, bool, IntPtr> _createSpeakerIcon;
+    private readonly Func<IntPtr> _loadFallbackIcon;
+    private readonly Action<IntPtr> _destroyIcon;
+    private readonly int _retryIntervalMs;
+    private readonly int _disposeTimeoutMs;
+
+    private readonly IntPtr[] _iconCache = new IntPtr[IconCacheSlots];
+    private readonly object _mailboxLock = new();
+    private readonly AutoResetEvent _workSignal = new(false);
+    private readonly ManualResetEventSlim _idleEvent = new(true);
+
+    private Thread? _workerThread;
+    private PendingTrayUpdate _pendingUpdate;
+    private bool _hasPendingUpdate;
+    private bool _stopRequested;
+
     private IntPtr _currentHIcon;
-    private bool _ownsCurrentHIcon;
     private bool _added;
+    private bool _initialized;
     private bool _disposed;
-    private int _addRetryCount;
 
     private float _lastVolume = -1f;
     private bool _lastMuted;
@@ -43,6 +72,13 @@ public sealed partial class TrayIconService : IDisposable
 
     public TrayIconService()
     {
+        _shellNotifyIcon = Shell_NotifyIconW;
+        _createSpeakerIcon = CreateSpeakerIcon;
+        _loadFallbackIcon = LoadFallbackIcon;
+        _destroyIcon = static h => DestroyIcon(h);
+        _retryIntervalMs = DefaultRetryIntervalMs;
+        _disposeTimeoutMs = DefaultDisposeTimeoutMs;
+
         _taskbarCreatedMsg = RegisterWindowMessageW("TaskbarCreated");
 
         var parameters = new HwndSourceParameters("EarTrumpetNext.TrayMessageWindow")
@@ -54,34 +90,47 @@ public sealed partial class TrayIconService : IDisposable
 
         _messageWindow = new HwndSource(parameters);
         _messageWindow.AddHook(WndProc);
-        if (_taskbarCreatedMsg != 0 && _messageWindow.Handle != IntPtr.Zero)
+        _hwnd = _messageWindow.Handle;
+        if (_taskbarCreatedMsg != 0 && _hwnd != IntPtr.Zero)
         {
             try
             {
-                ChangeWindowMessageFilterEx(_messageWindow.Handle, _taskbarCreatedMsg, MsgfltAllow, IntPtr.Zero);
+                ChangeWindowMessageFilterEx(_hwnd, _taskbarCreatedMsg, MsgfltAllow, IntPtr.Zero);
             }
             catch
             {
                 // Ignore on unsupported environments
             }
         }
+    }
 
-        _addRetryTimer = new DispatcherTimer
-        {
-            Interval = TimeSpan.FromMilliseconds(1500)
-        };
-        _addRetryTimer.Tick += OnAddRetryTick;
+    internal TrayIconService(
+        IntPtr messageWindowHandle,
+        ShellNotifyIconDelegate shellNotifyIcon,
+        Func<int, bool, IntPtr> createSpeakerIcon,
+        Func<IntPtr>? loadFallbackIcon = null,
+        Action<IntPtr>? destroyIcon = null,
+        int retryIntervalMs = DefaultRetryIntervalMs,
+        int disposeTimeoutMs = DefaultDisposeTimeoutMs)
+    {
+        _hwnd = messageWindowHandle;
+        _shellNotifyIcon = shellNotifyIcon ?? throw new ArgumentNullException(nameof(shellNotifyIcon));
+        _createSpeakerIcon = createSpeakerIcon ?? throw new ArgumentNullException(nameof(createSpeakerIcon));
+        _loadFallbackIcon = loadFallbackIcon ?? (static () => IntPtr.Zero);
+        _destroyIcon = destroyIcon ?? (static _ => { });
+        _retryIntervalMs = Math.Max(1, retryIntervalMs);
+        _disposeTimeoutMs = Math.Max(1, disposeTimeoutMs);
     }
 
     public void ActivateMessageWindow()
     {
-        if (_disposed || _messageWindow.Handle == IntPtr.Zero)
+        if (_disposed || _hwnd == IntPtr.Zero)
         {
             return;
         }
 
-        SetForegroundWindow(_messageWindow.Handle);
-        PostMessageW(_messageWindow.Handle, WmNull, IntPtr.Zero, IntPtr.Zero);
+        SetForegroundWindow(_hwnd);
+        PostMessageW(_hwnd, WmNull, IntPtr.Zero, IntPtr.Zero);
     }
 
     public void Initialize(float volume, bool isMuted, bool isLightTaskbar, string tooltip)
@@ -91,14 +140,16 @@ public sealed partial class TrayIconService : IDisposable
             return;
         }
 
+        _initialized = true;
         _tooltip = TruncateTooltip(tooltip);
         _lastVolume = volume;
         _lastMuted = isMuted;
         _lastLightTaskbar = isLightTaskbar;
 
-        UpdateHIcon(volume, isMuted, isLightTaskbar);
+        int bucket = GetVolumeBucket(volume, isMuted);
+        UpdateHIcon(bucket, isLightTaskbar);
         EnsureFallbackIconIfNeeded();
-        AddOrUpdateIcon(add: true);
+        EnqueueUpdate(iconDirty: true, tipDirty: true, forceAdd: true);
     }
 
     public void UpdateState(float volume, bool isMuted, bool isLightTaskbar, string tooltip)
@@ -116,11 +167,12 @@ public sealed partial class TrayIconService : IDisposable
         bool tipChanged = !string.Equals(_tooltip, safeTip, StringComparison.Ordinal);
 
         // If the tray icon was never added (e.g. Explorer wasn't ready), always retry adding.
-        if (!iconChanged && !tipChanged && _added)
+        if (!iconChanged && !tipChanged && Volatile.Read(ref _added))
         {
             return;
         }
 
+        _initialized = true;
         _lastVolume = volume;
         _lastMuted = isMuted;
         _lastLightTaskbar = isLightTaskbar;
@@ -128,35 +180,219 @@ public sealed partial class TrayIconService : IDisposable
 
         if (iconChanged)
         {
-            UpdateHIcon(volume, isMuted, isLightTaskbar);
+            UpdateHIcon(newBucket, isLightTaskbar);
             EnsureFallbackIconIfNeeded();
         }
 
-        AddOrUpdateIcon(add: !_added);
+        EnqueueUpdate(iconDirty: iconChanged, tipDirty: tipChanged, forceAdd: false);
     }
 
-    private void OnAddRetryTick(object? sender, EventArgs e)
+    internal void HandleTaskbarCreated()
     {
-        if (_disposed || _added)
+        if (_disposed || !_initialized)
         {
-            _addRetryTimer.Stop();
             return;
         }
 
-        _addRetryCount++;
+        Volatile.Write(ref _added, false);
         EnsureFallbackIconIfNeeded();
-        AddOrUpdateIcon(add: true);
+        EnqueueUpdate(iconDirty: true, tipDirty: true, forceAdd: true);
+    }
 
-        if (_added || _addRetryCount >= MaxAddRetries)
+    internal bool WaitForWorkerIdle(int timeoutMs = 2000)
+    {
+        return _idleEvent.Wait(timeoutMs);
+    }
+
+    private void EnqueueUpdate(bool iconDirty, bool tipDirty, bool forceAdd)
+    {
+        IntPtr icon = _currentHIcon;
+        string tip = _tooltip;
+
+        lock (_mailboxLock)
         {
-            _addRetryTimer.Stop();
+            if (_stopRequested)
+            {
+                return;
+            }
+
+            if (_hasPendingUpdate)
+            {
+                _pendingUpdate.HIcon = icon;
+                _pendingUpdate.Tooltip = tip;
+                _pendingUpdate.IconDirty |= iconDirty;
+                _pendingUpdate.TipDirty |= tipDirty;
+                _pendingUpdate.ForceAdd |= forceAdd;
+            }
+            else
+            {
+                _pendingUpdate = new PendingTrayUpdate
+                {
+                    HIcon = icon,
+                    Tooltip = tip,
+                    IconDirty = iconDirty,
+                    TipDirty = tipDirty,
+                    ForceAdd = forceAdd
+                };
+                _hasPendingUpdate = true;
+            }
+
+            _idleEvent.Reset();
+
+            if (_workerThread == null)
+            {
+                _workerThread = new Thread(WorkerLoop)
+                {
+                    IsBackground = true,
+                    Name = "EarTrumpetNext.TrayIpcWorker"
+                };
+                _workerThread.Start();
+            }
+
+            _workSignal.Set();
         }
     }
 
-    private void AddOrUpdateIcon(bool add)
+    private void WorkerLoop()
+    {
+        bool workerAdded = false;
+        int retryCount = 0;
+        bool hasLastState = false;
+        IntPtr lastHIcon = IntPtr.Zero;
+        string lastTooltip = "EarTrumpetNext";
+
+        try
+        {
+            while (true)
+            {
+                PendingTrayUpdate update = default;
+                bool hasWork = false;
+                bool shouldStop;
+
+                lock (_mailboxLock)
+                {
+                    shouldStop = _stopRequested;
+                    if (!shouldStop && _hasPendingUpdate)
+                    {
+                        update = _pendingUpdate;
+                        _pendingUpdate = default;
+                        _hasPendingUpdate = false;
+                        hasWork = true;
+                    }
+                    else if (!shouldStop)
+                    {
+                        _idleEvent.Set();
+                    }
+                }
+
+                if (shouldStop)
+                {
+                    break;
+                }
+
+                if (!hasWork)
+                {
+                    if (!workerAdded && hasLastState && retryCount < MaxAddRetries)
+                    {
+                        bool signaled = _workSignal.WaitOne(_retryIntervalMs);
+                        if (signaled)
+                        {
+                            continue;
+                        }
+
+                        lock (_mailboxLock)
+                        {
+                            if (_stopRequested || _hasPendingUpdate)
+                            {
+                                continue;
+                            }
+                            _idleEvent.Reset();
+                        }
+
+                        retryCount++;
+                        workerAdded = ExecuteShellAdd(lastHIcon, lastTooltip);
+                        Volatile.Write(ref _added, workerAdded);
+                        if (workerAdded)
+                        {
+                            retryCount = 0;
+                        }
+                        continue;
+                    }
+
+                    _workSignal.WaitOne();
+                    continue;
+                }
+
+                hasLastState = true;
+                string tooltip = update.Tooltip ?? "EarTrumpetNext";
+                lastHIcon = update.HIcon;
+                lastTooltip = tooltip;
+
+                bool doAdd = update.ForceAdd || !workerAdded;
+                if (doAdd)
+                {
+                    if (update.ForceAdd)
+                    {
+                        retryCount = 0;
+                    }
+
+                    workerAdded = ExecuteShellAdd(update.HIcon, tooltip);
+                    Volatile.Write(ref _added, workerAdded);
+                    if (workerAdded)
+                    {
+                        retryCount = 0;
+                    }
+                }
+                else
+                {
+                    uint flags = 0;
+                    if (update.TipDirty)
+                    {
+                        flags |= NifTip;
+                    }
+                    if (update.IconDirty && update.HIcon != IntPtr.Zero)
+                    {
+                        flags |= NifIcon;
+                    }
+
+                    if (flags == 0)
+                    {
+                        continue;
+                    }
+
+                    bool ok = ExecuteShellModify(flags, update.HIcon, tooltip);
+                    if (!ok)
+                    {
+                        // Explorer may have restarted — fall back to NIM_ADD with full flags
+                        retryCount = 0;
+                        workerAdded = ExecuteShellAdd(update.HIcon, tooltip);
+                        Volatile.Write(ref _added, workerAdded);
+                    }
+                }
+            }
+
+            if (workerAdded)
+            {
+                var deleteData = new NotifyIconData
+                {
+                    CbSize = (uint)Marshal.SizeOf<NotifyIconData>(),
+                    HWnd = _hwnd,
+                    UId = 1
+                };
+                _shellNotifyIcon(NimDelete, ref deleteData);
+                Volatile.Write(ref _added, false);
+            }
+        }
+        finally
+        {
+            _idleEvent.Set();
+        }
+    }
+
+    private bool ExecuteShellAdd(IntPtr hIcon, string tooltip)
     {
         uint flags = NifMessage | NifTip;
-        if (_currentHIcon != IntPtr.Zero)
+        if (hIcon != IntPtr.Zero)
         {
             flags |= NifIcon;
         }
@@ -164,34 +400,31 @@ public sealed partial class TrayIconService : IDisposable
         var data = new NotifyIconData
         {
             CbSize = (uint)Marshal.SizeOf<NotifyIconData>(),
-            HWnd = _messageWindow.Handle,
+            HWnd = _hwnd,
             UId = 1,
             UFlags = flags,
             UCallbackMessage = WmAppCallback,
-            HIcon = _currentHIcon
+            HIcon = hIcon
         };
-        SetTip(ref data, _tooltip);
+        SetTip(ref data, tooltip);
+        return _shellNotifyIcon(NimAdd, ref data);
+    }
 
-        bool ok = Shell_NotifyIconW(add ? NimAdd : NimModify, ref data);
-        if (add)
+    private bool ExecuteShellModify(uint flags, IntPtr hIcon, string tooltip)
+    {
+        var data = new NotifyIconData
         {
-            _added = ok;
-        }
-        else if (!ok)
+            CbSize = (uint)Marshal.SizeOf<NotifyIconData>(),
+            HWnd = _hwnd,
+            UId = 1,
+            UFlags = flags,
+            HIcon = (flags & NifIcon) != 0 ? hIcon : IntPtr.Zero
+        };
+        if ((flags & NifTip) != 0)
         {
-            // Explorer may have restarted — try re-adding
-            _added = Shell_NotifyIconW(NimAdd, ref data);
+            SetTip(ref data, tooltip);
         }
-
-        if (_added)
-        {
-            _addRetryCount = 0;
-            _addRetryTimer.Stop();
-        }
-        else if (_addRetryCount < MaxAddRetries && !_addRetryTimer.IsEnabled)
-        {
-            _addRetryTimer.Start();
-        }
+        return _shellNotifyIcon(NimModify, ref data);
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -199,9 +432,7 @@ public sealed partial class TrayIconService : IDisposable
         if ((uint)msg == _taskbarCreatedMsg && _taskbarCreatedMsg != 0)
         {
             // Explorer restarted: restore tray icon automatically!
-            _added = false;
-            _addRetryCount = 0;
-            AddOrUpdateIcon(add: true);
+            HandleTaskbarCreated();
             handled = true;
             return IntPtr.Zero;
         }
@@ -229,22 +460,30 @@ public sealed partial class TrayIconService : IDisposable
         return IntPtr.Zero;
     }
 
-    private void UpdateHIcon(float volume, bool isMuted, bool isLightTaskbar)
+    private void UpdateHIcon(int bucket, bool isLightTaskbar)
     {
-        IntPtr newIcon = CreateSpeakerIcon(volume, isMuted, isLightTaskbar);
-        if (newIcon == IntPtr.Zero)
+        IntPtr icon = GetOrCreateHIcon(bucket, isLightTaskbar);
+        if (icon != IntPtr.Zero)
         {
-            return;
+            _currentHIcon = icon;
+        }
+    }
+
+    private IntPtr GetOrCreateHIcon(int bucket, bool isLightTaskbar)
+    {
+        int cacheIndex = bucket + (isLightTaskbar ? 4 : 0);
+        IntPtr cached = _iconCache[cacheIndex];
+        if (cached != IntPtr.Zero)
+        {
+            return cached;
         }
 
-        IntPtr oldIcon = _currentHIcon;
-        bool ownedOld = _ownsCurrentHIcon;
-        _currentHIcon = newIcon;
-        _ownsCurrentHIcon = true;
-        if (ownedOld && oldIcon != IntPtr.Zero)
+        IntPtr created = _createSpeakerIcon(bucket, isLightTaskbar);
+        if (created != IntPtr.Zero)
         {
-            DestroyIcon(oldIcon);
+            _iconCache[cacheIndex] = created;
         }
+        return created;
     }
 
     private void EnsureFallbackIconIfNeeded()
@@ -255,15 +494,16 @@ public sealed partial class TrayIconService : IDisposable
         }
 
         // System shared IDI_APPLICATION icon (do not DestroyIcon shared handles)
-        IntPtr fallback = LoadIconW(IntPtr.Zero, (IntPtr)32512);
+        IntPtr fallback = _loadFallbackIcon();
         if (fallback != IntPtr.Zero)
         {
             _currentHIcon = fallback;
-            _ownsCurrentHIcon = false;
         }
     }
 
-    private static int GetVolumeBucket(float volume, bool isMuted)
+    private static IntPtr LoadFallbackIcon() => LoadIconW(IntPtr.Zero, (IntPtr)32512);
+
+    internal static int GetVolumeBucket(float volume, bool isMuted)
     {
         if (isMuted || volume <= 0.001f) return 0;
         if (volume < 0.34f) return 1;
@@ -294,11 +534,21 @@ public sealed partial class TrayIconService : IDisposable
         }
     }
 
+    internal static unsafe string GetTip(in NotifyIconData data)
+    {
+        fixed (char* src = data.SzTip)
+        {
+            var span = new ReadOnlySpan<char>(src, 128);
+            int nullIndex = span.IndexOf('\0');
+            return nullIndex >= 0 ? new string(span[..nullIndex]) : new string(span);
+        }
+    }
+
     /// <summary>
     /// Draws a crisp 32x32 vector speaker icon via WPF DrawingVisual and converts it to a Win32 HICON.
     /// Zero System.Drawing / WinForms dependency!
     /// </summary>
-    private static IntPtr CreateSpeakerIcon(float volume, bool isMuted, bool isLightTaskbar)
+    private static IntPtr CreateSpeakerIcon(int bucket, bool isLightTaskbar)
     {
         const int size = 32;
         var fgColor = isLightTaskbar ? Color.FromRgb(0x1B, 0x1B, 0x1B) : Color.FromRgb(0xFF, 0xFF, 0xFF);
@@ -330,7 +580,6 @@ public sealed partial class TrayIconService : IDisposable
             cone.Freeze();
             dc.DrawGeometry(fgBrush, null, cone);
 
-            int bucket = GetVolumeBucket(volume, isMuted);
             if (bucket == 0)
             {
                 // Muted X
@@ -439,30 +688,42 @@ public sealed partial class TrayIconService : IDisposable
         }
 
         _disposed = true;
-        _addRetryTimer.Stop();
-        _addRetryTimer.Tick -= OnAddRetryTick;
 
-        if (_added)
+        Thread? workerToJoin;
+        lock (_mailboxLock)
         {
-            var data = new NotifyIconData
-            {
-                CbSize = (uint)Marshal.SizeOf<NotifyIconData>(),
-                HWnd = _messageWindow.Handle,
-                UId = 1
-            };
-            Shell_NotifyIconW(NimDelete, ref data);
-            _added = false;
+            _stopRequested = true;
+            _hasPendingUpdate = false;
+            _pendingUpdate = default;
+            workerToJoin = _workerThread;
+            _workSignal.Set();
         }
 
-        if (_ownsCurrentHIcon && _currentHIcon != IntPtr.Zero)
+        bool workerExited = workerToJoin == null || workerToJoin.Join(_disposeTimeoutMs);
+
+        for (int i = 0; i < _iconCache.Length; i++)
         {
-            DestroyIcon(_currentHIcon);
+            IntPtr cached = _iconCache[i];
+            if (cached != IntPtr.Zero)
+            {
+                _destroyIcon(cached);
+                _iconCache[i] = IntPtr.Zero;
+            }
         }
         _currentHIcon = IntPtr.Zero;
-        _ownsCurrentHIcon = false;
+        Volatile.Write(ref _added, false);
 
-        _messageWindow.RemoveHook(WndProc);
-        _messageWindow.Dispose();
+        if (_messageWindow != null)
+        {
+            _messageWindow.RemoveHook(WndProc);
+            _messageWindow.Dispose();
+        }
+
+        if (workerExited)
+        {
+            _workSignal.Dispose();
+            _idleEvent.Dispose();
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
