@@ -20,6 +20,8 @@ public sealed class ThemeService : IDisposable
     private const int DwmsbtTransientWindow = 3; // Win11 Acrylic
 
     private volatile bool _disposed;
+    private int _themeReloadScheduled;
+    private bool _hasAppliedTheme;
 
     public bool IsLightTheme { get; private set; }
     public bool IsTaskbarLightTheme { get; private set; }
@@ -40,9 +42,25 @@ public sealed class ThemeService : IDisposable
         }
 
         // Follow Windows shell / taskbar theme for tray flyouts (falls back to AppsUseLightTheme)
-        IsTaskbarLightTheme = ReadRegistryBool(PersonalizeKey, "SystemUsesLightTheme", defaultValue: true);
-        IsLightTheme = ReadRegistryBool(PersonalizeKey, "AppsUseLightTheme", defaultValue: IsTaskbarLightTheme);
-        AccentColor = ReadSystemAccentColor(IsLightTheme);
+        bool nextTaskbarLight = ReadRegistryBool(PersonalizeKey, "SystemUsesLightTheme", defaultValue: true);
+        bool nextLight = ReadRegistryBool(PersonalizeKey, "AppsUseLightTheme", defaultValue: nextTaskbarLight);
+        Color nextAccent = ReadSystemAccentColor(nextLight);
+
+        if (!ShouldReloadTheme(
+            _hasAppliedTheme,
+            IsTaskbarLightTheme,
+            IsLightTheme,
+            AccentColor,
+            nextTaskbarLight,
+            nextLight,
+            nextAccent))
+        {
+            return;
+        }
+
+        IsTaskbarLightTheme = nextTaskbarLight;
+        IsLightTheme = nextLight;
+        AccentColor = nextAccent;
 
         var app = Application.Current;
         if (app == null)
@@ -83,7 +101,23 @@ public sealed class ThemeService : IDisposable
         }
 
         merged.Insert(0, newDict);
+        _hasAppliedTheme = true;
         ThemeChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    internal static bool ShouldReloadTheme(
+        bool hasAppliedTheme,
+        bool currentTaskbarLight,
+        bool currentLight,
+        Color currentAccent,
+        bool nextTaskbarLight,
+        bool nextLight,
+        Color nextAccent)
+    {
+        return !hasAppliedTheme
+            || currentTaskbarLight != nextTaskbarLight
+            || currentLight != nextLight
+            || currentAccent != nextAccent;
     }
 
     public void ConfigureWindowChrome(Window window)
@@ -149,6 +183,38 @@ public sealed class ThemeService : IDisposable
         return brush;
     }
 
+    internal bool TryScheduleThemeReload(Action<Action> dispatch, Action? reloadAction = null)
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        if (Interlocked.Exchange(ref _themeReloadScheduled, 1) != 0)
+        {
+            return false;
+        }
+
+        var action = reloadAction ?? ApplyCurrentTheme;
+        try
+        {
+            dispatch(() =>
+            {
+                Interlocked.Exchange(ref _themeReloadScheduled, 0);
+                if (!_disposed)
+                {
+                    action();
+                }
+            });
+            return true;
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _themeReloadScheduled, 0);
+            throw;
+        }
+    }
+
     private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
     {
         if (_disposed)
@@ -158,13 +224,13 @@ public sealed class ThemeService : IDisposable
 
         if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color)
         {
-            Application.Current?.Dispatcher.BeginInvoke(() =>
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
             {
-                if (!_disposed)
-                {
-                    ApplyCurrentTheme();
-                }
-            });
+                return;
+            }
+
+            TryScheduleThemeReload(action => _ = dispatcher.BeginInvoke(action));
         }
     }
 
