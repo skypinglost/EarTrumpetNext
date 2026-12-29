@@ -83,6 +83,9 @@ internal static class Program
         Run("AudioEngine: Empty targets, unrestricted sampling and silent frames", TestPeakFrames);
         Run("PeakLevel: Quantized changes and exact zero", TestPeakQuantization);
         Run("FlyoutViewModel: Meter targets follow visible, active rows", TestFlyoutPeakTargets);
+        Run("AudioDeviceViewModel: Collapsed devices defer ExpandedSessions and release ItemsControl items on collapse", TestDeferredExpandedSessionsAndItemsControlBinding);
+        Run("FlyoutPositioner: ApplyLayoutBounds enforces safe assignment order and skips no-op updates", TestFlyoutPositionerApplyLayoutBounds);
+        Run("FlyoutWindow: ShowFlyout suppresses in-flight SizeChanged and skips no-op deferred reposition", TestFlyoutWindowOpenLayoutCoalescing);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -2766,6 +2769,206 @@ internal static class Program
         AssertTrue(!dirty, "SourceInitialized must clear dirty flag");
         AssertTrue(!FlyoutWindow.ConsumePendingBackdropUpdate(ref dirty),
             "ShowFlyout after SourceInitialized must not run duplicate backdrop update");
+    }
+
+    private static void TestDeferredExpandedSessionsAndItemsControlBinding()
+    {
+        var defaultSession = MakeSession("inst-def-1", 1001, "Browser", @"C:\Apps\browser.exe", Guid.NewGuid());
+        var secSessions = new[]
+        {
+            MakeSession("inst-sec-1", 2001, "Music", @"C:\Apps\music.exe", Guid.NewGuid(), volume: 0.4f),
+            MakeSession("inst-sec-2", 2002, "Chat", @"C:\Apps\chat.exe", Guid.NewGuid(), isMuted: true),
+            MakeSession("inst-sec-3", 2003, "Game", @"C:\Apps\game.exe", Guid.NewGuid(), volume: 0.9f)
+        };
+
+        var defaultDevice = new AudioDeviceSnapshot(
+            DeviceId: "dev-default",
+            FriendlyName: "Speakers (Default)",
+            ShortName: "Speakers",
+            Description: "Default Device",
+            IconPath: null,
+            Volume: 0.8f,
+            IsMuted: false,
+            IsDefaultMultimedia: true,
+            IsDefaultCommunications: true,
+            IsActive: true,
+            Sessions: new[] { defaultSession },
+            IsVolumeAvailable: true);
+
+        var secondaryDevice = new AudioDeviceSnapshot(
+            DeviceId: "dev-secondary",
+            FriendlyName: "Headphones (Secondary)",
+            ShortName: "Headphones",
+            Description: "Secondary Device",
+            IconPath: null,
+            Volume: 0.6f,
+            IsMuted: false,
+            IsDefaultMultimedia: false,
+            IsDefaultCommunications: false,
+            IsActive: true,
+            Sessions: secSessions,
+            IsVolumeAvailable: true);
+
+        var state = new AudioStateSnapshot(
+            Version: 1,
+            Timestamp: DateTimeOffset.UtcNow,
+            IsConnected: true,
+            ErrorMessage: null,
+            DefaultMultimediaDeviceId: "dev-default",
+            DefaultCommunicationsDeviceId: "dev-default",
+            Devices: new[] { defaultDevice, secondaryDevice },
+            IsPerAppRoutingSupported: true,
+            PerAppRoutingInitHResult: 0);
+
+        var engine = new FakeAudioEngine(state);
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            var defVm = vm.VisibleDevices.Single(d => d.DeviceId == "dev-default");
+            var secVm = vm.VisibleDevices.Single(d => d.DeviceId == "dev-secondary");
+
+            AssertTrue(defVm.IsExpanded, "Default device should start expanded");
+            AssertTrue(ReferenceEquals(defVm.Sessions, defVm.ExpandedSessions),
+                "Expanded default device must expose Sessions via ExpandedSessions");
+
+            AssertTrue(!secVm.IsExpanded, "Secondary device should start collapsed");
+            AssertTrue(secVm.HasSessions, "Collapsed device must keep HasSessions accurate for expand toggle");
+            AssertEqual(3, secVm.Sessions.Count, "Collapsed device must keep Sessions collection accurate");
+            AssertTrue(secVm.ExpandedSessions == null, "Collapsed device must return null ExpandedSessions");
+
+            var changedProps = new List<string?>();
+            secVm.PropertyChanged += (_, e) => changedProps.Add(e.PropertyName);
+
+            var itemsControl = new System.Windows.Controls.ItemsControl { DataContext = secVm };
+            itemsControl.SetBinding(
+                System.Windows.Controls.ItemsControl.ItemsSourceProperty,
+                new System.Windows.Data.Binding(nameof(AudioDeviceViewModel.ExpandedSessions)));
+
+            AssertTrue(itemsControl.ItemsSource == null, "Collapsed ItemsControl must have null ItemsSource");
+            AssertEqual(0, itemsControl.Items.Count, "Collapsed ItemsControl must have 0 realized items");
+
+            secVm.IsExpanded = true;
+            AssertTrue(changedProps.Contains(nameof(AudioDeviceViewModel.ExpandedSessions)),
+                "Expanding must raise PropertyChanged for ExpandedSessions");
+            AssertTrue(ReferenceEquals(secVm.Sessions, secVm.ExpandedSessions),
+                "Expanded device must expose Sessions via ExpandedSessions");
+            AssertEqual(3, itemsControl.Items.Count, "Expanded ItemsControl must realize all session items");
+
+            changedProps.Clear();
+            secVm.IsExpanded = false;
+            AssertTrue(changedProps.Contains(nameof(AudioDeviceViewModel.ExpandedSessions)),
+                "Collapsing must raise PropertyChanged for ExpandedSessions");
+            AssertTrue(secVm.ExpandedSessions == null, "Collapsed device must release ExpandedSessions");
+            AssertTrue(itemsControl.ItemsSource == null, "Collapsed ItemsControl must unbind ItemsSource");
+            AssertEqual(0, itemsControl.Items.Count, "Collapsed ItemsControl must clear all session items");
+            AssertTrue(secVm.HasSessions && secVm.Sessions.Count == 3,
+                "Collapsing must preserve underlying Sessions and HasSessions state");
+
+            secVm.IsExpanded = true;
+            AssertEqual(3, itemsControl.Items.Count, "Re-expanding must restore all session items");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestFlyoutPositionerApplyLayoutBounds()
+    {
+        double width = 372;
+        double minHeight = 140;
+        double maxHeight = 720;
+        var order = new List<string>();
+
+        // Already within 1.0 DIP tolerance -> no-op, no layout change
+        bool unchanged = FlyoutPositioner.ApplyLayoutBounds(
+            width, minHeight, maxHeight,
+            targetWidth: 372.5, targetMinHeight: 140.4, targetMaxHeight: 719.6,
+            w => { width = w; order.Add("Width"); },
+            minH => { minHeight = minH; order.Add("MinHeight"); },
+            maxH => { maxHeight = maxH; order.Add("MaxHeight"); });
+        AssertTrue(!unchanged, "Bounds within 1.0 DIP tolerance must not report layoutChanged");
+        AssertEqual(0, order.Count, "No setters should run when bounds already match");
+
+        // Shrinking to tiny monitor work area: MinHeight must update before MaxHeight
+        var tiny = FlyoutPositioner.ComputeLayoutBounds(180, 120);
+        bool shrank = FlyoutPositioner.ApplyLayoutBounds(
+            width, minHeight, maxHeight,
+            tiny.Width, tiny.MinHeight, tiny.MaxHeight,
+            w => { width = w; order.Add("Width"); },
+            minH => { minHeight = minH; order.Add("MinHeight"); },
+            maxH => { maxHeight = maxH; order.Add("MaxHeight"); });
+        AssertTrue(shrank, "Clamping to smaller work area must report layoutChanged");
+        AssertEqual(tiny.Width, width, "Width clamped");
+        AssertEqual(tiny.MinHeight, minHeight, "MinHeight clamped");
+        AssertEqual(tiny.MaxHeight, maxHeight, "MaxHeight clamped");
+        AssertTrue(order.IndexOf("MinHeight") < order.IndexOf("MaxHeight"),
+            "Shrinking must lower MinHeight before MaxHeight");
+
+        // Re-applying identical bounds after pre-layout clamp must be a no-op
+        order.Clear();
+        bool secondPass = FlyoutPositioner.ApplyLayoutBounds(
+            width, minHeight, maxHeight,
+            tiny.Width, tiny.MinHeight, tiny.MaxHeight,
+            w => { width = w; order.Add("Width"); },
+            minH => { minHeight = minH; order.Add("MinHeight"); },
+            maxH => { maxHeight = maxH; order.Add("MaxHeight"); });
+        AssertTrue(!secondPass, "Second bounds pass with matching bounds must be a no-op");
+        AssertEqual(0, order.Count, "Second pass must not mutate window dimensions");
+
+        // Growing back to standard monitor: MaxHeight must update before MinHeight
+        var standard = FlyoutPositioner.ComputeLayoutBounds(1920, 1040);
+        bool grew = FlyoutPositioner.ApplyLayoutBounds(
+            width, minHeight, maxHeight,
+            standard.Width, standard.MinHeight, standard.MaxHeight,
+            w => { width = w; order.Add("Width"); },
+            minH => { minHeight = minH; order.Add("MinHeight"); },
+            maxH => { maxHeight = maxH; order.Add("MaxHeight"); });
+        AssertTrue(grew, "Expanding to standard monitor must report layoutChanged");
+        AssertTrue(order.IndexOf("MaxHeight") < order.IndexOf("MinHeight"),
+            "Growing must raise MaxHeight before MinHeight");
+    }
+
+    private static void TestFlyoutWindowOpenLayoutCoalescing()
+    {
+        // SizeChanged repositioning is suppressed while opening, pre-warming, or hidden
+        AssertTrue(!FlyoutWindow.ShouldRepositionOnSizeChanged(isVisible: true, isPreWarming: false, isOpening: true),
+            "SizeChanged must be suppressed while ShowFlyout is in flight");
+        AssertTrue(!FlyoutWindow.ShouldRepositionOnSizeChanged(isVisible: true, isPreWarming: true, isOpening: false),
+            "SizeChanged must be suppressed while PreWarm is running");
+        AssertTrue(!FlyoutWindow.ShouldRepositionOnSizeChanged(isVisible: false, isPreWarming: false, isOpening: false),
+            "SizeChanged must be suppressed while window is hidden");
+        AssertTrue(FlyoutWindow.ShouldRepositionOnSizeChanged(isVisible: true, isPreWarming: false, isOpening: false),
+            "SizeChanged must reposition when visible and not opening or pre-warming");
+
+        // Deferred post-Show reposition skips when rendered bounds match pre-Show positioned bounds
+        AssertTrue(!FlyoutWindow.ShouldRepositionAfterShow(
+                isVisible: true, actualWidth: 372, actualHeight: 280,
+                lastPositionedWidth: 372, lastPositionedHeight: 280),
+            "Matching rendered dimensions must skip deferred reposition");
+        AssertTrue(!FlyoutWindow.ShouldRepositionAfterShow(
+                isVisible: true, actualWidth: 372.4, actualHeight: 280.3,
+                lastPositionedWidth: 372, lastPositionedHeight: 280),
+            "Sub-pixel drift within 0.5 DIP must skip deferred reposition");
+        AssertTrue(!FlyoutWindow.ShouldRepositionAfterShow(
+                isVisible: false, actualWidth: 372, actualHeight: 350,
+                lastPositionedWidth: 372, lastPositionedHeight: 280),
+            "Hidden window must never run deferred reposition");
+
+        // Deferred post-Show reposition runs when height/width diverged or pre-Show size was unmeasured
+        AssertTrue(FlyoutWindow.ShouldRepositionAfterShow(
+                isVisible: true, actualWidth: 372, actualHeight: 340,
+                lastPositionedWidth: 372, lastPositionedHeight: 280),
+            "Diverged height must trigger deferred reposition");
+        AssertTrue(FlyoutWindow.ShouldRepositionAfterShow(
+                isVisible: true, actualWidth: 350, actualHeight: 280,
+                lastPositionedWidth: 372, lastPositionedHeight: 280),
+            "Diverged width must trigger deferred reposition");
+        AssertTrue(FlyoutWindow.ShouldRepositionAfterShow(
+                isVisible: true, actualWidth: 372, actualHeight: 280,
+                lastPositionedWidth: double.NaN, lastPositionedHeight: double.NaN),
+            "Unmeasured pre-Show dimensions must trigger deferred reposition");
     }
 
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);

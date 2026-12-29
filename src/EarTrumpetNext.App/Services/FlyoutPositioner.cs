@@ -52,71 +52,102 @@ public static partial class FlyoutPositioner
         return MonitorFromPoint(new PointStruct { X = 0, Y = 0 }, MonitorDefaultToPrimary);
     }
 
-    public static void PositionNearTray(Window window, IntPtr anchorMonitor = default)
+    internal static bool ApplyLayoutBounds(
+        double currentWidth,
+        double currentMinHeight,
+        double currentMaxHeight,
+        double targetWidth,
+        double targetMinHeight,
+        double targetMaxHeight,
+        Action<double> setWidth,
+        Action<double> setMinHeight,
+        Action<double> setMaxHeight)
     {
-        var mi = new MonitorInfo { CbSize = (uint)Marshal.SizeOf<MonitorInfo>() };
-        IntPtr monitor = anchorMonitor;
-
-        // R12: If the anchored monitor was unplugged while open, fall back to cursor monitor / primary monitor
-        if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref mi))
-        {
-            monitor = CaptureAnchorMonitor();
-            if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref mi))
-            {
-                return;
-            }
-        }
-
-        double scaleX = 1.0;
-        double scaleY = 1.0;
-        if (GetDpiForMonitor(monitor, MdtEffectiveDpi, out uint dpiX, out uint dpiY) == 0 && dpiX > 0 && dpiY > 0)
-        {
-            scaleX = dpiX / 96.0;
-            scaleY = dpiY / 96.0;
-        }
-
-        // F13: Clamp Width, MinHeight, MaxHeight, and dynamic margins to usable work area so tiny/high-DPI screens never clip
-        double workWidthDip = Math.Max(1.0, (mi.RcWork.Right - mi.RcWork.Left) / scaleX);
-        double workHeightDip = Math.Max(1.0, (mi.RcWork.Bottom - mi.RcWork.Top) / scaleY);
-        var bounds = ComputeLayoutBounds(workWidthDip, workHeightDip);
-
         bool layoutChanged = false;
-        if (Math.Abs(window.Width - bounds.Width) > 1.0)
+        if (Math.Abs(currentWidth - targetWidth) > 1.0)
         {
-            window.Width = bounds.Width;
+            setWidth(targetWidth);
             layoutChanged = true;
         }
 
-        if (bounds.MinHeight < window.MinHeight)
+        if (targetMinHeight < currentMinHeight)
         {
-            if (Math.Abs(window.MinHeight - bounds.MinHeight) > 1.0)
+            if (Math.Abs(currentMinHeight - targetMinHeight) > 1.0)
             {
-                window.MinHeight = bounds.MinHeight;
+                setMinHeight(targetMinHeight);
                 layoutChanged = true;
             }
-            if (Math.Abs(window.MaxHeight - bounds.MaxHeight) > 1.0)
+            if (Math.Abs(currentMaxHeight - targetMaxHeight) > 1.0)
             {
-                window.MaxHeight = bounds.MaxHeight;
+                setMaxHeight(targetMaxHeight);
                 layoutChanged = true;
             }
         }
         else
         {
-            if (Math.Abs(window.MaxHeight - bounds.MaxHeight) > 1.0)
+            if (Math.Abs(currentMaxHeight - targetMaxHeight) > 1.0)
             {
-                window.MaxHeight = bounds.MaxHeight;
+                setMaxHeight(targetMaxHeight);
                 layoutChanged = true;
             }
-            if (Math.Abs(window.MinHeight - bounds.MinHeight) > 1.0)
+            if (Math.Abs(currentMinHeight - targetMinHeight) > 1.0)
             {
-                window.MinHeight = bounds.MinHeight;
+                setMinHeight(targetMinHeight);
                 layoutChanged = true;
             }
         }
 
-        if (layoutChanged)
+        return layoutChanged;
+    }
+
+    public static bool ApplyMonitorLayoutBounds(Window window, IntPtr anchorMonitor = default)
+    {
+        if (!TryGetMonitorMetrics(anchorMonitor, out var metrics))
         {
-            window.UpdateLayout();
+            return false;
+        }
+
+        return ApplyLayoutBounds(
+            window.Width,
+            window.MinHeight,
+            window.MaxHeight,
+            metrics.Bounds.Width,
+            metrics.Bounds.MinHeight,
+            metrics.Bounds.MaxHeight,
+            w => window.Width = w,
+            minH => window.MinHeight = minH,
+            maxH => window.MaxHeight = maxH);
+    }
+
+    public static bool PositionNearTray(Window window, IntPtr anchorMonitor = default, bool applyLayoutBounds = true)
+    {
+        if (!TryGetMonitorMetrics(anchorMonitor, out var metrics))
+        {
+            return false;
+        }
+
+        var mi = metrics.MonitorInfo;
+        double scaleX = metrics.ScaleX;
+        double scaleY = metrics.ScaleY;
+        var bounds = metrics.Bounds;
+
+        if (applyLayoutBounds)
+        {
+            bool layoutChanged = ApplyLayoutBounds(
+                window.Width,
+                window.MinHeight,
+                window.MaxHeight,
+                bounds.Width,
+                bounds.MinHeight,
+                bounds.MaxHeight,
+                w => window.Width = w,
+                minH => window.MinHeight = minH,
+                maxH => window.MaxHeight = maxH);
+
+            if (layoutChanged)
+            {
+                window.UpdateLayout();
+            }
         }
 
         int marginPxX = (int)Math.Round(bounds.MarginX * scaleX);
@@ -198,7 +229,48 @@ public static partial class FlyoutPositioner
                 window.Top = yPx / scaleY;
             }
         }
+
+        return true;
     }
+
+    private static bool TryGetMonitorMetrics(IntPtr anchorMonitor, out MonitorMetrics metrics)
+    {
+        var mi = new MonitorInfo { CbSize = (uint)Marshal.SizeOf<MonitorInfo>() };
+        IntPtr monitor = anchorMonitor;
+
+        // R12: If the anchored monitor was unplugged while open, fall back to cursor monitor / primary monitor
+        if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref mi))
+        {
+            monitor = CaptureAnchorMonitor();
+            if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref mi))
+            {
+                metrics = default;
+                return false;
+            }
+        }
+
+        double scaleX = 1.0;
+        double scaleY = 1.0;
+        if (GetDpiForMonitor(monitor, MdtEffectiveDpi, out uint dpiX, out uint dpiY) == 0 && dpiX > 0 && dpiY > 0)
+        {
+            scaleX = dpiX / 96.0;
+            scaleY = dpiY / 96.0;
+        }
+
+        // F13: Clamp Width, MinHeight, MaxHeight, and dynamic margins to usable work area so tiny/high-DPI screens never clip
+        double workWidthDip = Math.Max(1.0, (mi.RcWork.Right - mi.RcWork.Left) / scaleX);
+        double workHeightDip = Math.Max(1.0, (mi.RcWork.Bottom - mi.RcWork.Top) / scaleY);
+        var bounds = ComputeLayoutBounds(workWidthDip, workHeightDip);
+
+        metrics = new MonitorMetrics(mi, scaleX, scaleY, bounds);
+        return true;
+    }
+
+    private readonly record struct MonitorMetrics(
+        MonitorInfo MonitorInfo,
+        double ScaleX,
+        double ScaleY,
+        (double Width, double MaxHeight, double MinHeight, double MarginX, double MarginY) Bounds);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PointStruct

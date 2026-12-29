@@ -337,7 +337,7 @@
                                             BorderBrush="{DynamicResource DividerBrush}"
                                             BorderThickness="0,1,0,0"
                                             Visibility="{Binding IsExpanded, Converter={StaticResource BoolToVis}}">
-                                        <ItemsControl ItemsSource="{Binding Sessions}">
+                                        <ItemsControl ItemsSource="{Binding ExpandedSessions}">
                                             <ItemsControl.ItemTemplate>
                                                 <DataTemplate DataType="{x:Type vm:AudioSessionViewModel}">
                                                     <Grid Margin="0,2,0,3">
