@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Media;
 using EarTrumpetNext.App.Services;
@@ -15,6 +16,8 @@ public sealed class RouteTargetItem(string? deviceId, string displayName, bool i
 
 public sealed class AudioSessionViewModel : ObservableObject
 {
+    private static readonly PropertyChangedEventArgs PeakLevelChangedEventArgs = new(nameof(PeakLevel));
+
     private readonly record struct PendingSessionVolumePush(
         IReadOnlyList<string> TargetInstanceIds,
         string DeviceId,
@@ -25,6 +28,7 @@ public sealed class AudioSessionViewModel : ObservableObject
     private readonly SettingsService _settings;
     private readonly AppIconCache _iconCache;
     private readonly Action<string?> _reportTransientError;
+    private readonly Action? _onMeteringStateChanged;
 
     private string _displayName = string.Empty;
     private string _processName = string.Empty;
@@ -227,6 +231,11 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(ShowMutedIndicator));
                 OnPropertyChanged(nameof(MuteToolTip));
                 OnPropertyChanged(nameof(MuteAutomationName));
+                if (ShowMutedIndicator)
+                {
+                    PeakLevel = 0;
+                }
+                _onMeteringStateChanged?.Invoke();
                 if (!_suppressAudioPush)
                 {
                     _ = PushMuteAsync(value);
@@ -240,7 +249,7 @@ public sealed class AudioSessionViewModel : ObservableObject
     public double PeakLevel
     {
         get => _peakLevel;
-        set => SetProperty(ref _peakLevel, Math.Clamp(value, 0.0, 1.0));
+        set => SetProperty(ref _peakLevel, AudioDeviceViewModel.QuantizePeakLevel(value), PeakLevelChangedEventArgs);
     }
 
     public string VolumeText => IsVolumeAvailable ? ((int)Math.Round(VolumePercent)).ToString() : "--";
@@ -272,7 +281,8 @@ public sealed class AudioSessionViewModel : ObservableObject
         IAudioEngine engine,
         SettingsService settings,
         AppIconCache iconCache,
-        Action<string?> reportTransientError)
+        Action<string?> reportTransientError,
+        Action? onMeteringStateChanged = null)
     {
         GroupKey = string.IsNullOrWhiteSpace(snapshot.GroupKey) ? snapshot.InstanceId : snapshot.GroupKey;
         InstanceId = snapshot.InstanceId;
@@ -282,6 +292,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         _settings = settings;
         _iconCache = iconCache;
         _reportTransientError = reportTransientError;
+        _onMeteringStateChanged = onMeteringStateChanged;
 
         ToggleMuteCommand = new RelayCommand(
             () =>
@@ -376,6 +387,11 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(SpeakerGlyph));
                 OnPropertyChanged(nameof(MuteToolTip));
                 OnPropertyChanged(nameof(MuteAutomationName));
+            }
+
+            if (ShowMutedIndicator || !IsActive)
+            {
+                PeakLevel = 0;
             }
         }
         finally
@@ -551,6 +567,11 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(SpeakerGlyph));
                 OnPropertyChanged(nameof(MuteToolTip));
                 OnPropertyChanged(nameof(MuteAutomationName));
+                if (ShowMutedIndicator)
+                {
+                    PeakLevel = 0;
+                }
+                _onMeteringStateChanged?.Invoke();
             }
         }
         finally

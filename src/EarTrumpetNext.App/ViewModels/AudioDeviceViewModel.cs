@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using EarTrumpetNext.App.Services;
 using EarTrumpetNext.Audio;
 using EarTrumpetNext.Audio.Models;
@@ -7,12 +8,17 @@ namespace EarTrumpetNext.App.ViewModels;
 
 public sealed class AudioDeviceViewModel : ObservableObject
 {
+    internal const double PeakQuantizationStep = 0.005;
+    private const int PeakQuantizationSteps = 200; // 1.0 / 0.005
+    private static readonly PropertyChangedEventArgs PeakLevelChangedEventArgs = new(nameof(PeakLevel));
+
     private readonly record struct PendingDeviceVolumePush(float Volume, long Sequence);
 
     private readonly IAudioEngine _engine;
     private readonly SettingsService _settings;
     private readonly AppIconCache _iconCache;
     private readonly Action<string?> _reportTransientError;
+    private readonly Action? _onMeteringStateChanged;
 
     private string _friendlyName = string.Empty;
     private string _shortName = string.Empty;
@@ -91,6 +97,11 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 OnPropertyChanged(nameof(ExpandGlyph));
                 OnPropertyChanged(nameof(ExpandToolTip));
                 OnPropertyChanged(nameof(ExpandAutomationName));
+                if (!value)
+                {
+                    ClearSessionPeaks();
+                }
+                _onMeteringStateChanged?.Invoke();
             }
         }
     }
@@ -180,6 +191,11 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 OnPropertyChanged(nameof(MuteToolTip));
                 OnPropertyChanged(nameof(MuteAutomationName));
                 OnPropertyChanged(nameof(ToggleMuteMenuHeader));
+                if (IsEffectivelyMuted)
+                {
+                    ClearPeaks();
+                }
+                _onMeteringStateChanged?.Invoke();
                 if (!_suppressAudioPush)
                 {
                     _ = PushMuteAsync(value);
@@ -191,7 +207,23 @@ public sealed class AudioDeviceViewModel : ObservableObject
     public double PeakLevel
     {
         get => _peakLevel;
-        set => SetProperty(ref _peakLevel, Math.Clamp(value, 0.0, 1.0));
+        set => SetProperty(ref _peakLevel, QuantizePeakLevel(value), PeakLevelChangedEventArgs);
+    }
+
+    internal static double QuantizePeakLevel(double value)
+    {
+        if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0.0)
+        {
+            return 0.0;
+        }
+
+        if (value >= 1.0)
+        {
+            return 1.0;
+        }
+
+        double quantized = Math.Round(value * PeakQuantizationSteps, MidpointRounding.AwayFromZero) / PeakQuantizationSteps;
+        return Math.Clamp(quantized, 0.0, 1.0);
     }
 
     public string VolumeText => IsVolumeAvailable ? ((int)Math.Round(VolumePercent)).ToString() : "--";
@@ -229,13 +261,15 @@ public sealed class AudioDeviceViewModel : ObservableObject
         IAudioEngine engine,
         SettingsService settings,
         AppIconCache iconCache,
-        Action<string?> reportTransientError)
+        Action<string?> reportTransientError,
+        Action? onMeteringStateChanged = null)
     {
         DeviceId = snapshot.DeviceId;
         _engine = engine;
         _settings = settings;
         _iconCache = iconCache;
         _reportTransientError = reportTransientError;
+        _onMeteringStateChanged = onMeteringStateChanged;
 
         // Only default device starts expanded so secondary / virtual devices stay compact and accessible
         _isExpanded = snapshot.IsDefaultMultimedia;
@@ -295,6 +329,10 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 OnPropertyChanged(nameof(MuteToolTip));
                 OnPropertyChanged(nameof(MuteAutomationName));
                 OnPropertyChanged(nameof(ToggleMuteMenuHeader));
+                if (IsEffectivelyMuted)
+                {
+                    ClearPeaks();
+                }
             }
         }
         finally
@@ -364,7 +402,8 @@ public sealed class AudioDeviceViewModel : ObservableObject
                     _engine,
                     _settings,
                     _iconCache,
-                    _reportTransientError);
+                    _reportTransientError,
+                    _onMeteringStateChanged);
 
                 existingByKey[key] = created;
                 if (targetIndex <= Sessions.Count)
@@ -395,6 +434,11 @@ public sealed class AudioDeviceViewModel : ObservableObject
             PeakLevel = 0;
         }
 
+        if (!IsExpanded)
+        {
+            return;
+        }
+
         foreach (var session in Sessions)
         {
             float maxPeak = 0f;
@@ -414,6 +458,11 @@ public sealed class AudioDeviceViewModel : ObservableObject
     public void ClearPeaks()
     {
         PeakLevel = 0;
+        ClearSessionPeaks();
+    }
+
+    private void ClearSessionPeaks()
+    {
         foreach (var session in Sessions)
         {
             session.PeakLevel = 0;
@@ -513,6 +562,11 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 OnPropertyChanged(nameof(MuteToolTip));
                 OnPropertyChanged(nameof(MuteAutomationName));
                 OnPropertyChanged(nameof(ToggleMuteMenuHeader));
+                if (IsEffectivelyMuted)
+                {
+                    ClearPeaks();
+                }
+                _onMeteringStateChanged?.Invoke();
             }
         }
         finally

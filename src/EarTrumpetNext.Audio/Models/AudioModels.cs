@@ -88,3 +88,47 @@ public sealed record AudioStateSnapshot(
 public sealed record AudioPeakSnapshot(
     IReadOnlyDictionary<string, float> DevicePeaks,
     IReadOnlyDictionary<string, float> SessionPeaks);
+
+public sealed class AudioPeakMeterTargets
+{
+    public static AudioPeakMeterTargets Empty { get; } = new(
+        Array.Empty<string>(),
+        Array.Empty<string>());
+
+    public IReadOnlySet<string> DeviceIds { get; }
+    public IReadOnlySet<string> SessionInstanceIds { get; }
+
+    public bool IsEmpty => DeviceIds.Count == 0 && SessionInstanceIds.Count == 0;
+
+    public AudioPeakMeterTargets(
+        IEnumerable<string>? deviceIds,
+        IEnumerable<string>? sessionInstanceIds)
+    {
+        var devSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (deviceIds != null)
+        {
+            foreach (var id in deviceIds)
+            {
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    devSet.Add(id);
+                }
+            }
+        }
+
+        var sessSet = new HashSet<string>(StringComparer.Ordinal);
+        if (sessionInstanceIds != null)
+        {
+            foreach (var id in sessionInstanceIds)
+            {
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    sessSet.Add(id);
+                }
+            }
+        }
+
+        DeviceIds = devSet;
+        SessionInstanceIds = sessSet;
+    }
+}

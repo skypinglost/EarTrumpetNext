@@ -16,6 +16,10 @@ public sealed class AudioEngine : IAudioEngine
 {
     private const int DebounceMs = 75;
     private const int PeakIntervalMs = 33; // ~30 fps when flyout is open
+    internal const float PeakNoiseFloor = 0.001f;
+    private static readonly Dictionary<string, float> EmptyDevicePeaks = new(0, StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, float> EmptySessionPeaks = new(0, StringComparer.Ordinal);
+    private static readonly AudioPeakSnapshot EmptyPeakSnapshot = new(EmptyDevicePeaks, EmptySessionPeaks);
     private const int UnregisteredSessionPollMs = 1500;
     private const int BaseReconnectDelayMs = 400;
     private const int MaxReconnectDelayMs = 10000;
@@ -57,6 +61,8 @@ public sealed class AudioEngine : IAudioEngine
 
     private volatile bool _peakMeteringEnabled;
     private volatile bool _disposed;
+    private AudioPeakMeterTargets _peakMeterTargets = AudioPeakMeterTargets.Empty;
+    private int _peakBaselineResetRequested;
     private long _snapshotVersion;
     private long _deviceGenerationCounter;
     private long _deviceEventSeq;
@@ -70,6 +76,10 @@ public sealed class AudioEngine : IAudioEngine
     private IPolicyConfig? _policyConfig;
     private IAudioPolicyConfigBridge? _policyConfigBridge;
     private readonly Dictionary<string, TrackedDevice> _trackedDevices = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, float> _scratchDevicePeaks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, float> _scratchSessionPeaks = new(StringComparer.Ordinal);
+    private Dictionary<string, float>? _lastDevicePeaks;
+    private Dictionary<string, float>? _lastSessionPeaks;
 
     private AudioStateSnapshot _currentState = new(
         Version: 0,
@@ -749,7 +759,13 @@ public sealed class AudioEngine : IAudioEngine
 
     public void SetPeakMeteringEnabled(bool enabled)
     {
+        bool changed = _peakMeteringEnabled != enabled;
         _peakMeteringEnabled = enabled;
+        if (changed)
+        {
+            Interlocked.Exchange(ref _peakBaselineResetRequested, 1);
+        }
+
         lock (_timerLock)
         {
             if (_disposed)
@@ -767,6 +783,11 @@ public sealed class AudioEngine : IAudioEngine
                 _peakTimer?.Change(Timeout.Infinite, Timeout.Infinite);
             }
         }
+    }
+
+    public void SetPeakMeterTargets(AudioPeakMeterTargets targets)
+    {
+        Volatile.Write(ref _peakMeterTargets, targets ?? AudioPeakMeterTargets.Empty);
     }
 
     private void WorkerLoop(TaskCompletionSource readyTcs)
@@ -1488,43 +1509,82 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        var devicePeaks = new Dictionary<string, float>(_trackedDevices.Count, StringComparer.OrdinalIgnoreCase);
-        var sessionPeaks = new Dictionary<string, float>(StringComparer.Ordinal);
-
-        foreach (var (deviceId, tracked) in _trackedDevices)
+        if (Interlocked.Exchange(ref _peakBaselineResetRequested, 0) != 0)
         {
-            if (tracked.MeterInfo != null)
+            _lastDevicePeaks = null;
+            _lastSessionPeaks = null;
+        }
+
+        var targets = Volatile.Read(ref _peakMeterTargets);
+        if (targets.IsEmpty)
+        {
+            if (_lastDevicePeaks != null && _lastDevicePeaks.Count == 0 &&
+                _lastSessionPeaks != null && _lastSessionPeaks.Count == 0)
             {
-                try
-                {
-                    if (tracked.MeterInfo.GetPeakValue(out float dPeak) == 0)
-                    {
-                        devicePeaks[deviceId] = SanitizeScalar(dPeak);
-                    }
-                }
-                catch
-                {
-                    // Ignore transient peak failure
-                }
+                return;
             }
 
-            foreach (var (instanceId, session) in tracked.Sessions)
+            _lastDevicePeaks = EmptyDevicePeaks;
+            _lastSessionPeaks = EmptySessionPeaks;
+            if (!_disposed)
             {
-                if (session.MeterInfo == null)
+                RaiseEventSafe(PeaksUpdated, EmptyPeakSnapshot, nameof(PeaksUpdated));
+            }
+            return;
+        }
+
+        _scratchDevicePeaks.Clear();
+        _scratchSessionPeaks.Clear();
+
+        foreach (var deviceId in targets.DeviceIds)
+        {
+            if (!_trackedDevices.TryGetValue(deviceId, out var tracked) || tracked.MeterInfo == null)
+            {
+                continue;
+            }
+
+            try
+            {
+                if (tracked.MeterInfo.GetPeakValue(out float dPeak) == 0)
+                {
+                    _scratchDevicePeaks[deviceId] = SanitizePeak(dPeak);
+                }
+            }
+            catch
+            {
+                // Ignore transient peak failure
+            }
+        }
+
+        if (targets.SessionInstanceIds.Count > 0)
+        {
+            foreach (var (_, tracked) in _trackedDevices)
+            {
+                if (tracked.Sessions.Count == 0)
                 {
                     continue;
                 }
 
-                try
+                foreach (var instanceId in targets.SessionInstanceIds)
                 {
-                    if (session.MeterInfo.GetPeakValue(out float sPeak) == 0)
+                    if (_scratchSessionPeaks.ContainsKey(instanceId) ||
+                        !tracked.Sessions.TryGetValue(instanceId, out var session) ||
+                        session.MeterInfo == null)
                     {
-                        sessionPeaks[instanceId] = SanitizeScalar(sPeak);
+                        continue;
                     }
-                }
-                catch
-                {
-                    // Ignore transient peak failure
+
+                    try
+                    {
+                        if (session.MeterInfo.GetPeakValue(out float sPeak) == 0)
+                        {
+                            _scratchSessionPeaks[instanceId] = SanitizePeak(sPeak);
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore transient peak failure
+                    }
                 }
             }
         }
@@ -1534,7 +1594,23 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        RaiseEventSafe(PeaksUpdated, new AudioPeakSnapshot(devicePeaks, sessionPeaks), nameof(PeaksUpdated));
+        if (PeakMapsEqual(_lastDevicePeaks, _scratchDevicePeaks) &&
+            PeakMapsEqual(_lastSessionPeaks, _scratchSessionPeaks))
+        {
+            return;
+        }
+
+        var publishedDevicePeaks = _scratchDevicePeaks.Count == 0
+            ? EmptyDevicePeaks
+            : new Dictionary<string, float>(_scratchDevicePeaks, StringComparer.OrdinalIgnoreCase);
+        var publishedSessionPeaks = _scratchSessionPeaks.Count == 0
+            ? EmptySessionPeaks
+            : new Dictionary<string, float>(_scratchSessionPeaks, StringComparer.Ordinal);
+
+        _lastDevicePeaks = publishedDevicePeaks;
+        _lastSessionPeaks = publishedSessionPeaks;
+
+        RaiseEventSafe(PeaksUpdated, new AudioPeakSnapshot(publishedDevicePeaks, publishedSessionPeaks), nameof(PeaksUpdated));
     }
 
     internal void ScheduleDebouncedRefresh(int delayMs = DebounceMs, bool preserveEarlier = false)
@@ -1752,6 +1828,32 @@ public sealed class AudioEngine : IAudioEngine
     internal static float SanitizeScalar(float value)
     {
         return float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
+    }
+
+    internal static float SanitizePeak(float value)
+    {
+        float sanitized = SanitizeScalar(value);
+        return sanitized < PeakNoiseFloor ? 0f : sanitized;
+    }
+
+    private static bool PeakMapsEqual(
+        Dictionary<string, float>? previous,
+        Dictionary<string, float> current)
+    {
+        if (previous == null || previous.Count != current.Count)
+        {
+            return false;
+        }
+
+        foreach (var (key, value) in current)
+        {
+            if (!previous.TryGetValue(key, out float prevValue) || prevValue != value)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private Task<AudioCommandResult> EnqueueAsync(Func<AudioCommandResult> action)

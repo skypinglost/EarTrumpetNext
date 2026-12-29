@@ -20,9 +20,26 @@ public abstract class ObservableObject : INotifyPropertyChanged
         return true;
     }
 
+    protected bool SetProperty<T>(ref T field, T value, PropertyChangedEventArgs eventArgs)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value))
+        {
+            return false;
+        }
+
+        field = value;
+        OnPropertyChanged(eventArgs);
+        return true;
+    }
+
     protected void OnPropertyChanged([CallerMemberName] string? propertyName = null)
     {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+    }
+
+    protected void OnPropertyChanged(PropertyChangedEventArgs eventArgs)
+    {
+        PropertyChanged?.Invoke(this, eventArgs);
     }
 }
 
