@@ -1,0 +1,78 @@
+name: PR checks
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  pr-description:
+    name: ${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'large-pr-ok' && 'Unrelated label event' || 'PR description' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Skip unrelated label event
+        if: ${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'large-pr-ok' }}
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+        run: |
+          echo "Skipping PR description check for unrelated label event (${EVENT_ACTION}: ${EVENT_LABEL})."
+
+      - name: Checkout PR check script
+        if: ${{ !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'large-pr-ok') }}
+        uses: actions/checkout@v4
+        with:
+          repository: skypinglost/.github
+          ref: main
+          sparse-checkout: scripts/pr_check.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Run PR description check
+        if: ${{ !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'large-pr-ok') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+        run: |
+          set -euo pipefail
+
+          printf '%s' "$PR_BODY" > body.md
+
+          gh api "repos/$REPO/pulls/$NUMBER/files" --paginate \
+            --jq '.[] | [.filename, .status, ((.patch == null) and (.changes == 0) and (.status != "removed") and (.status != "renamed")), .additions, .deletions, .sha] | @tsv' \
+            > files.tsv
+
+          extra_args=()
+          if [[ "$EVENT_ACTION" == "labeled" && "$EVENT_LABEL" == "large-pr-ok" ]]; then
+            gh api "repos/$REPO/pulls/$NUMBER" > pr.json
+            live_head="$(jq -r '.head.sha' pr.json)"
+            live_base="$(jq -r '.base.ref' pr.json)"
+            live_has_label="$(jq -r 'any(.labels[]?; .name == "large-pr-ok")' pr.json)"
+            live_body_b64="$(jq -r '(.body // "") | @base64' pr.json)"
+            event_body_b64="$(base64 -w 0 body.md)"
+
+            if [[ "$live_head" == "$HEAD" && "$live_base" == "$BASE_REF" && "$live_has_label" == "true" && "$live_body_b64" == "$event_body_b64" ]]; then
+              extra_args+=(--allow-large-pr)
+            else
+              echo "::warning::Live PR state no longer matches the large-pr-ok label event; skipping --allow-large-pr."
+            fi
+          fi
+
+          python3 scripts/pr_check.py \
+            --body body.md \
+            --head "$HEAD" \
+            --files files.tsv \
+            --repo "$REPO" \
+            --allow-binary-prefix "docs/screenshots/" \
+            "${extra_args[@]}"
