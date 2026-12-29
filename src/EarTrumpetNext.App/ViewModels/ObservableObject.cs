@@ -24,6 +24,22 @@ public abstract class ObservableObject : INotifyPropertyChanged
     {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
     }
+
+    protected void OnPropertyChanged(PropertyChangedEventArgs args)
+    {
+        PropertyChanged?.Invoke(this, args);
+    }
+
+    protected void SetPeakLevel(ref double field, double value, PropertyChangedEventArgs args)
+    {
+        const double step = 0.005;
+        double level = value > 0.001 ? Math.Round(Math.Min(value, 1.0) / step) * step : 0.0;
+        if (field != level)
+        {
+            field = level;
+            OnPropertyChanged(args);
+        }
+    }
 }
 
 public sealed class RelayCommand(Action<object?> execute, Func<object?, bool>? canExecute = null) : ICommand

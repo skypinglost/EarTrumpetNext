@@ -11,6 +11,7 @@ public sealed partial class ThemeService : IDisposable
 {
     private const string PersonalizeKey = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 
+    private const int DwmwaCloak = 13;
     private const int DwmwaUseImmersiveDarkMode = 20;
     private const int DwmwaWindowCornerPreference = 33;
     private const int DwmwaBorderColor = 34;
@@ -130,6 +131,18 @@ public sealed partial class ThemeService : IDisposable
             ResizeBorderThickness = new Thickness(0),
             UseAeroCaptionButtons = false
         });
+    }
+
+    public void SetWindowCloak(Window window, bool cloaked)
+    {
+        IntPtr hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        int value = cloaked ? 1 : 0;
+        _ = DwmSetWindowAttribute(hwnd, DwmwaCloak, ref value, sizeof(int));
     }
 
     public void ApplyWindowBackdrop(Window window)

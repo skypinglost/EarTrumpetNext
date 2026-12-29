@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
@@ -18,12 +19,7 @@ public sealed class AudioEngine : IAudioEngine
     private const int PeakIntervalMs = 33; // ~30 fps when flyout is open
     private const int UnregisteredSessionPollMs = 1500;
     private const int BaseReconnectDelayMs = 400;
-    private const int MaxReconnectDelayMs = 10000;
-    private const int MaxRetryDelayMs = 30000;
-    private const int EnumFailureBaseRetryDelayMs = 300;
-    private const int DeviceRepairBaseRetryDelayMs = 500;
-    private const int FaultedReadBaseRetryDelayMs = 300;
-    private const int SessionRefreshBaseRetryDelayMs = 300;
+    private const int MaxReconnectDelayMs = 30_000;
     private const int EFail = unchecked((int)0x80004005);
     private const int ENotImpl = unchecked((int)0x80004001);
     private const int EInvalidArg = unchecked((int)0x80070057);
@@ -32,6 +28,7 @@ public sealed class AudioEngine : IAudioEngine
 
     private readonly record struct WorkItem(Action Execute, Action? Cancel);
 
+    private readonly WorkItem _samplePeaksWorkItem;
     private readonly Channel<WorkItem> _workQueue = Channel.CreateUnbounded<WorkItem>(new UnboundedChannelOptions
     {
         SingleReader = true,
@@ -62,18 +59,20 @@ public sealed class AudioEngine : IAudioEngine
     private Timer? _reconnectTimer;
 
     private volatile bool _peakMeteringEnabled;
-    private volatile bool _isFlyoutOpen;
+    private volatile AudioPeakMeterTargets? _peakMeterTargets;
+    private int _resetPeakHistory;
     private volatile bool _disposed;
     private long _snapshotVersion;
     private long _deviceGenerationCounter;
     private long _deviceEventSeq;
     private int _reconnectAttempt;
-    private int _consecutiveEnumFailures;
-    private int _retryBackoffResetPending;
-    private int _hasPendingRetry;
-    private int _deferredHiddenWork;
     private int _peakSampleQueued;
     private int _refreshQueued;
+    private int _flyoutVisible = 1;
+    private int _hiddenDirty;
+    private int _hasPendingRetry;
+    private int _enumerationRetryCount;
+    private readonly ConcurrentDictionary<string, int> _deviceRetryCounts = new(StringComparer.OrdinalIgnoreCase);
 
     // COM state — ONLY touched on _workerThread
     private IMMDeviceEnumerator? _enumerator;
@@ -81,6 +80,12 @@ public sealed class AudioEngine : IAudioEngine
     private IPolicyConfig? _policyConfig;
     private IAudioPolicyConfigBridge? _policyConfigBridge;
     private readonly Dictionary<string, TrackedDevice> _trackedDevices = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly AudioPeakSnapshot EmptyPeaks = new(
+        FrozenDictionary<string, float>.Empty, FrozenDictionary<string, float>.Empty);
+    private AudioPeakSnapshot _lastPeaks = EmptyPeaks;
+    private readonly Dictionary<string, float> _devicePeaks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, float> _sessionPeaks = new(StringComparer.Ordinal);
 
     private AudioStateSnapshot _currentState = new(
         Version: 0,
@@ -113,9 +118,8 @@ public sealed class AudioEngine : IAudioEngine
         _onReleaseComObject = onReleaseComObject;
         _onDebouncedRefreshScheduled = onDebouncedRefreshScheduled;
         _processResolver = new ProcessInfoResolver(processCreationTimeProvider);
+        _samplePeaksWorkItem = new WorkItem(SamplePeaksOnWorker, () => Interlocked.Exchange(ref _peakSampleQueued, 0));
     }
-
-    private bool IsFlyoutOpen => _isFlyoutOpen;
 
     internal Action<object>? OnReleaseComObject
     {
@@ -179,12 +183,108 @@ public sealed class AudioEngine : IAudioEngine
 
     public Task RefreshAsync()
     {
-        RequestRetryBackoffReset();
         return EnqueueAsync(() =>
         {
+            ResetRetryCounters();
             RebuildAllDevicesAndPublish();
             return AudioCommandResult.Ok();
         });
+    }
+
+    public void SetFlyoutVisible(bool visible)
+    {
+        if (!visible)
+        {
+            Volatile.Write(ref _flyoutVisible, 0);
+            return;
+        }
+
+        Volatile.Write(ref _flyoutVisible, 1);
+        if (_disposed)
+        {
+            return;
+        }
+
+        ResetRetryCounters();
+        if (Interlocked.Exchange(ref _hiddenDirty, 0) != 0 ||
+            Interlocked.Exchange(ref _hasPendingRetry, 0) != 0)
+        {
+            ScheduleDebouncedRefresh(0);
+        }
+    }
+
+    internal static int ComputeRetryDelayMs(int retryCount, int initialDelayMs, int maxDelayMs = 30_000)
+    {
+        if (initialDelayMs <= 0 || maxDelayMs <= 0)
+        {
+            return 0;
+        }
+
+        long delay = initialDelayMs;
+        int shifts = Math.Max(0, retryCount - 1);
+        for (int i = 0; i < shifts && delay < maxDelayMs; i++)
+        {
+            delay = Math.Min(maxDelayMs, delay * 2);
+        }
+
+        return (int)Math.Min(maxDelayMs, delay);
+    }
+
+    private bool IsFlyoutVisible => Volatile.Read(ref _flyoutVisible) != 0;
+
+    private bool IsDefaultMultimediaDevice(string deviceId)
+    {
+        return string.Equals(
+            Volatile.Read(ref _currentState).DefaultMultimediaDeviceId,
+            deviceId,
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal void MarkHiddenDirty()
+    {
+        Interlocked.Exchange(ref _hiddenDirty, 1);
+        if (Volatile.Read(ref _flyoutVisible) != 0 &&
+            Interlocked.Exchange(ref _hiddenDirty, 0) != 0)
+        {
+            ScheduleDebouncedRefresh(0);
+        }
+    }
+
+    private void ResetRetryCounters()
+    {
+        Interlocked.Exchange(ref _reconnectAttempt, 0);
+        Interlocked.Exchange(ref _enumerationRetryCount, 0);
+        _deviceRetryCounts.Clear();
+    }
+
+    private void ScheduleDeviceRetry(string deviceId, int initialDelayMs, int maxDelayMs = 30_000, bool? isDefaultDevice = null)
+    {
+        int delay = ComputeDeviceRetryDelay(deviceId, initialDelayMs, maxDelayMs);
+        ScheduleRetryOrMarkHidden(deviceId, delay, isDefaultDevice);
+    }
+
+    private int ComputeDeviceRetryDelay(string deviceId, int initialDelayMs, int maxDelayMs = 30_000)
+    {
+        int retry = _deviceRetryCounts.AddOrUpdate(deviceId, 1, (_, previous) => previous + 1);
+        return ComputeRetryDelayMs(retry, initialDelayMs, maxDelayMs);
+    }
+
+    private void ScheduleRetryOrMarkHidden(string deviceId, int delay, bool? isDefaultDevice = null)
+    {
+        bool isDefault = isDefaultDevice ?? IsDefaultMultimediaDevice(deviceId);
+        if (!IsFlyoutVisible && !isDefault)
+        {
+            MarkHiddenDirty();
+            return;
+        }
+
+        Interlocked.Exchange(ref _hasPendingRetry, 1);
+        ScheduleDebouncedRefresh(delay, preserveEarlier: true);
+    }
+
+    private void ResetDeviceRetry(string deviceId)
+    {
+        _deviceRetryCounts.TryRemove(deviceId, out _);
     }
 
     public Task<AudioCommandResult> SetDeviceVolumeAsync(string deviceId, float volume)
@@ -473,6 +573,7 @@ public sealed class AudioEngine : IAudioEngine
                 int hr = session.SimpleVolume.SetMute(isMuted, ref ctx);
                 if (hr == 0)
                 {
+                    session.IsMuted = isMuted;
                     succeeded++;
                 }
                 else
@@ -763,9 +864,10 @@ public sealed class AudioEngine : IAudioEngine
             : ProcessInfoResolver.TryGetProcessCreationTime(processId);
     }
 
+    public void SetPeakMeterTargets(AudioPeakMeterTargets? targets) => _peakMeterTargets = targets;
+
     public void SetPeakMeteringEnabled(bool enabled)
     {
-        _peakMeteringEnabled = enabled;
         lock (_timerLock)
         {
             if (_disposed)
@@ -773,6 +875,7 @@ public sealed class AudioEngine : IAudioEngine
                 return;
             }
 
+            _peakMeteringEnabled = enabled;
             if (enabled)
             {
                 _peakTimer ??= new Timer(_ => PostSamplePeaks(), null, Timeout.Infinite, Timeout.Infinite);
@@ -781,24 +884,9 @@ public sealed class AudioEngine : IAudioEngine
             else
             {
                 _peakTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                // The flyout clears its bars on close, even if the next sample is identical.
+                Interlocked.Exchange(ref _resetPeakHistory, 1);
             }
-        }
-    }
-
-    public void SetFlyoutOpen(bool isOpen)
-    {
-        _isFlyoutOpen = isOpen;
-        if (!isOpen || _disposed)
-        {
-            return;
-        }
-
-        RequestRetryBackoffReset();
-        bool hadDeferredWork = Interlocked.Exchange(ref _deferredHiddenWork, 0) != 0;
-        bool hadPendingRetry = Volatile.Read(ref _hasPendingRetry) != 0;
-        if (hadDeferredWork || hadPendingRetry)
-        {
-            ScheduleDebouncedRefresh(0);
         }
     }
 
@@ -1051,9 +1139,9 @@ public sealed class AudioEngine : IAudioEngine
         }
         _trackedDevices.Clear();
         _confirmedRemovedDeviceIds.Clear();
-        Interlocked.Exchange(ref _consecutiveEnumFailures, 0);
+        ResetRetryCounters();
         Interlocked.Exchange(ref _hasPendingRetry, 0);
-        Interlocked.Exchange(ref _deferredHiddenWork, 0);
+        Interlocked.Exchange(ref _hiddenDirty, 0);
 
         if (_enumerator != null && _notificationClient != null)
         {
@@ -1099,16 +1187,6 @@ public sealed class AudioEngine : IAudioEngine
     {
         Interlocked.Exchange(ref _refreshQueued, 0);
         Interlocked.Exchange(ref _hasPendingRetry, 0);
-        Interlocked.Exchange(ref _deferredHiddenWork, 0);
-
-        if (Interlocked.Exchange(ref _retryBackoffResetPending, 0) != 0)
-        {
-            Interlocked.Exchange(ref _consecutiveEnumFailures, 0);
-            foreach (var tracked in _trackedDevices.Values)
-            {
-                tracked.ResetRetryCounters();
-            }
-        }
 
         if (_enumerator == null)
         {
@@ -1137,11 +1215,13 @@ public sealed class AudioEngine : IAudioEngine
             {
                 // N5: Consume explicit removal evidence even when EnumAudioEndpoints fails non-fatally
                 ConsumeRemovedSnapshotOnEnumFailure(removedSnapshot, defaultMultimediaId, defaultCommsId);
-                int attempt = IncrementEnumFailureCount();
-                ScheduleRetryRefresh(ComputeRetryDelayMs(attempt, EnumFailureBaseRetryDelayMs));
+                int retry = Interlocked.Increment(ref _enumerationRetryCount);
+                Interlocked.Exchange(ref _hasPendingRetry, 1);
+                ScheduleDebouncedRefresh(ComputeRetryDelayMs(retry, 250), preserveEarlier: true);
             }
             return;
         }
+        Interlocked.Exchange(ref _enumerationRetryCount, 0);
 
         var seenDeviceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var activePids = new HashSet<int>();
@@ -1203,32 +1283,28 @@ public sealed class AudioEngine : IAudioEngine
                             if (!tracked.IsHealthy)
                             {
                                 // N7: Schedule autonomous repair if initial activation or callback registration failed
-                                ScheduleDeviceRepairOrDefer(tracked, isDefaultDevice);
+                                ScheduleDeviceRetry(deviceId, 500, isDefaultDevice: isDefaultDevice);
                             }
                         }
                         else if (!tracked.IsHealthy)
                         {
-                            if (_isFlyoutOpen || isDefaultDevice)
+                            // F4: Repair faulted/missing interfaces in-place without destroying healthy Sessions
+                            if (IsFlyoutVisible || isDefaultDevice)
                             {
-                                // F4: Repair faulted/missing interfaces in-place without destroying healthy Sessions
                                 tracked.TryRepairFaultedInterfaces(mmDevice);
-                                if (tracked.IsHealthy)
-                                {
-                                    tracked.ResetHealthRetryCounters();
-                                }
-                                else
-                                {
-                                    ScheduleDeviceRepairOrDefer(tracked, isDefaultDevice);
-                                }
+                            }
+                            if (!tracked.IsHealthy)
+                            {
+                                ScheduleDeviceRetry(deviceId, 500, isDefaultDevice: isDefaultDevice);
                             }
                             else
                             {
-                                MarkDeferredHiddenWork();
+                                ResetDeviceRetry(deviceId);
                             }
                         }
                         else
                         {
-                            tracked.ResetRepairRetryCount();
+                            ResetDeviceRetry(deviceId);
                         }
 
                         var snapshot = tracked.BuildSnapshot(
@@ -1294,6 +1370,7 @@ public sealed class AudioEngine : IAudioEngine
 
         if (!_confirmedRemovedDeviceIds.IsEmpty)
         {
+            Interlocked.Exchange(ref _hasPendingRetry, 1);
             ScheduleDebouncedRefresh(DebounceMs, preserveEarlier: true);
         }
 
@@ -1301,7 +1378,7 @@ public sealed class AudioEngine : IAudioEngine
         // If incomplete, merge last known snapshots for unread tracked devices AND recompute default flags.
         if (completeEnumeration)
         {
-            Interlocked.Exchange(ref _consecutiveEnumFailures, 0);
+            Interlocked.Exchange(ref _enumerationRetryCount, 0);
             var removedIds = _trackedDevices.Keys.Where(id => !seenDeviceIds.Contains(id)).ToList();
             foreach (var removedId in removedIds)
             {
@@ -1315,8 +1392,9 @@ public sealed class AudioEngine : IAudioEngine
         }
         else
         {
-            int attempt = IncrementEnumFailureCount();
-            ScheduleRetryRefresh(ComputeRetryDelayMs(attempt, EnumFailureBaseRetryDelayMs));
+            int retry = Interlocked.Increment(ref _enumerationRetryCount);
+            Interlocked.Exchange(ref _hasPendingRetry, 1);
+            ScheduleDebouncedRefresh(ComputeRetryDelayMs(retry, 250), preserveEarlier: true);
             var previousState = Volatile.Read(ref _currentState);
             var capturedIds = new HashSet<string>(deviceSnapshots.Select(d => d.DeviceId), StringComparer.OrdinalIgnoreCase);
             foreach (var prevDevice in previousState.Devices)
@@ -1474,6 +1552,13 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
+        if (!IsFlyoutVisible)
+        {
+            MarkHiddenDirty();
+            EnqueueComRelease(newSession);
+            return;
+        }
+
         // H05: Transfer ownership of the COM session reference to the worker thread instead of releasing early
         bool written = _workQueue.Writer.TryWrite(new WorkItem(
             Execute: () =>
@@ -1497,6 +1582,7 @@ public sealed class AudioEngine : IAudioEngine
                                 tracked.Sessions[instanceId] = new TrackedSession(
                                     control2,
                                     this,
+                                    deviceId,
                                     isNotificationCreated: true);
                                 consumed = true;
                             }
@@ -1522,6 +1608,17 @@ public sealed class AudioEngine : IAudioEngine
         if (!written)
         {
             ReleaseComObjectRaw(newSession);
+        }
+    }
+
+    private void EnqueueComRelease(object comObject)
+    {
+        var release = new WorkItem(
+            Execute: () => ReleaseComObjectRaw(comObject),
+            Cancel: () => ReleaseComObjectRaw(comObject));
+        if (!_workQueue.Writer.TryWrite(release))
+        {
+            ReleaseComObjectRaw(comObject);
         }
     }
 
@@ -1552,58 +1649,128 @@ public sealed class AudioEngine : IAudioEngine
     {
         Interlocked.Exchange(ref _peakSampleQueued, 0);
 
-        if (_disposed || !_peakMeteringEnabled || _trackedDevices.Count == 0)
+        if (_disposed || !_peakMeteringEnabled)
         {
             return;
         }
 
-        var devicePeaks = new Dictionary<string, float>(_trackedDevices.Count, StringComparer.OrdinalIgnoreCase);
-        var sessionPeaks = new Dictionary<string, float>(StringComparer.Ordinal);
-
-        foreach (var (deviceId, tracked) in _trackedDevices)
+        if (Interlocked.Exchange(ref _resetPeakHistory, 0) != 0)
         {
-            if (tracked.MeterInfo != null)
+            _lastPeaks = EmptyPeaks;
+        }
+
+        var targets = _peakMeterTargets;
+        if (targets is { IsEmpty: true } || _trackedDevices.Count == 0)
+        {
+            if (!ReferenceEquals(_lastPeaks, EmptyPeaks))
             {
-                try
+                _lastPeaks = EmptyPeaks;
+                RaiseEventSafe(PeaksUpdated, EmptyPeaks, nameof(PeaksUpdated));
+            }
+            return;
+        }
+
+        _devicePeaks.Clear();
+        _sessionPeaks.Clear();
+        if (targets == null)
+        {
+            foreach (var (deviceId, device) in _trackedDevices)
+            {
+                SamplePeak(device.MeterInfo, deviceId, _devicePeaks);
+                foreach (var (instanceId, session) in device.Sessions)
                 {
-                    if (tracked.MeterInfo.GetPeakValue(out float dPeak) == 0)
-                    {
-                        devicePeaks[deviceId] = SanitizeScalar(dPeak);
-                    }
-                }
-                catch
-                {
-                    // Ignore transient peak failure
+                    SamplePeak(session.MeterInfo, instanceId, _sessionPeaks);
                 }
             }
-
-            foreach (var (instanceId, session) in tracked.Sessions)
+        }
+        else
+        {
+            foreach (var deviceId in targets.DeviceIds)
             {
-                if (session.MeterInfo == null)
+                if (_trackedDevices.TryGetValue(deviceId, out var device))
+                {
+                    SamplePeak(device.MeterInfo, device.DeviceId, _devicePeaks);
+                }
+            }
+            foreach (var (deviceId, instanceIds) in targets.SessionIdsByDevice)
+            {
+                if (!_trackedDevices.TryGetValue(deviceId, out var device))
                 {
                     continue;
                 }
-
-                try
+                foreach (var instanceId in instanceIds)
                 {
-                    if (session.MeterInfo.GetPeakValue(out float sPeak) == 0)
+                    // A visible group can also contain silent or inactive streams.
+                    if (device.Sessions.TryGetValue(instanceId, out var session) && session.IsActive && !session.IsMuted)
                     {
-                        sessionPeaks[instanceId] = SanitizeScalar(sPeak);
+                        SamplePeak(session.MeterInfo, instanceId, _sessionPeaks);
                     }
-                }
-                catch
-                {
-                    // Ignore transient peak failure
                 }
             }
         }
 
-        if (_disposed)
+        if (_disposed || !_peakMeteringEnabled)
         {
             return;
         }
 
-        RaiseEventSafe(PeaksUpdated, new AudioPeakSnapshot(devicePeaks, sessionPeaks), nameof(PeaksUpdated));
+        var devices = CapturePeaks(_devicePeaks, _lastPeaks.DevicePeaks);
+        var sessions = CapturePeaks(_sessionPeaks, _lastPeaks.SessionPeaks);
+        if (ReferenceEquals(devices, _lastPeaks.DevicePeaks) && ReferenceEquals(sessions, _lastPeaks.SessionPeaks))
+        {
+            return;
+        }
+
+        _lastPeaks = devices.Count == 0 && sessions.Count == 0
+            ? EmptyPeaks
+            : new AudioPeakSnapshot(devices, sessions);
+        RaiseEventSafe(PeaksUpdated, _lastPeaks, nameof(PeaksUpdated));
+    }
+
+    private static void SamplePeak(IAudioMeterInformation? meter, string id, Dictionary<string, float> peaks)
+    {
+        try
+        {
+            if (meter != null && meter.GetPeakValue(out float value) == 0)
+            {
+                float peak = SanitizeScalar(value);
+                if (peak >= 0.001f)
+                {
+                    peaks[id] = peak;
+                }
+            }
+        }
+        catch
+        {
+            // A transient meter failure only silences this row.
+        }
+    }
+
+    private static bool PeakMapsEqual(Dictionary<string, float> current, IReadOnlyDictionary<string, float> previous)
+    {
+        if (current.Count != previous.Count)
+        {
+            return false;
+        }
+        foreach (var (id, peak) in current)
+        {
+            if (!previous.TryGetValue(id, out float value) || value != peak)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static IReadOnlyDictionary<string, float> CapturePeaks(
+        Dictionary<string, float> peaks, IReadOnlyDictionary<string, float> previous)
+    {
+        if (PeakMapsEqual(peaks, previous))
+        {
+            return previous;
+        }
+        return peaks.Count == 0 ? FrozenDictionary<string, float>.Empty
+            : peaks.ToFrozenDictionary(peaks.Comparer);
     }
 
     internal void ScheduleDebouncedRefresh(int delayMs = DebounceMs, bool preserveEarlier = false)
@@ -1668,7 +1835,7 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        if (!_workQueue.Writer.TryWrite(new WorkItem(SamplePeaksOnWorker, () => Interlocked.Exchange(ref _peakSampleQueued, 0))))
+        if (!_workQueue.Writer.TryWrite(_samplePeaksWorkItem))
         {
             Interlocked.Exchange(ref _peakSampleQueued, 0);
         }
@@ -1683,70 +1850,7 @@ public sealed class AudioEngine : IAudioEngine
 
     private static int ComputeReconnectDelayMs(int attempt)
     {
-        int shift = Math.Clamp(attempt - 1, 0, 10);
-        long delay = (long)BaseReconnectDelayMs << shift;
-        return (int)Math.Min(MaxReconnectDelayMs, delay);
-    }
-
-    internal static int ComputeRetryDelayMs(int attempt, int baseDelayMs = 300, int maxDelayMs = MaxRetryDelayMs)
-    {
-        if (baseDelayMs <= 0)
-        {
-            return 0;
-        }
-
-        int effectiveMax = Math.Max(baseDelayMs, maxDelayMs);
-        int shift = Math.Clamp(attempt - 1, 0, 16);
-        long delay = (long)baseDelayMs << shift;
-        return (int)Math.Min(effectiveMax, delay);
-    }
-
-    private int IncrementEnumFailureCount()
-    {
-        while (true)
-        {
-            int current = Volatile.Read(ref _consecutiveEnumFailures);
-            if (current >= 30)
-            {
-                return current;
-            }
-
-            int next = current + 1;
-            if (Interlocked.CompareExchange(ref _consecutiveEnumFailures, next, current) == current)
-            {
-                return next;
-            }
-        }
-    }
-
-    private void RequestRetryBackoffReset()
-    {
-        Interlocked.Exchange(ref _consecutiveEnumFailures, 0);
-        Interlocked.Exchange(ref _retryBackoffResetPending, 1);
-    }
-
-    private void ScheduleRetryRefresh(int delayMs)
-    {
-        Interlocked.Exchange(ref _hasPendingRetry, 1);
-        ScheduleDebouncedRefresh(delayMs, preserveEarlier: true);
-    }
-
-    private void MarkDeferredHiddenWork()
-    {
-        Interlocked.Exchange(ref _deferredHiddenWork, 1);
-    }
-
-    private void ScheduleDeviceRepairOrDefer(TrackedDevice tracked, bool isDefaultDevice)
-    {
-        if (_isFlyoutOpen || isDefaultDevice)
-        {
-            int attempt = tracked.IncrementRepairRetryCount();
-            ScheduleRetryRefresh(ComputeRetryDelayMs(attempt, DeviceRepairBaseRetryDelayMs));
-        }
-        else
-        {
-            MarkDeferredHiddenWork();
-        }
+        return ComputeRetryDelayMs(attempt, BaseReconnectDelayMs, MaxReconnectDelayMs);
     }
 
     private void ScheduleReconnect()
@@ -1868,7 +1972,7 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        foreach (Delegate subscriber in handler.GetInvocationList())
+        foreach (var subscriber in Delegate.EnumerateInvocationList(handler))
         {
             if (_disposed)
             {
@@ -1877,7 +1981,7 @@ public sealed class AudioEngine : IAudioEngine
 
             try
             {
-                ((EventHandler<T>)subscriber).Invoke(this, payload);
+                subscriber(this, payload);
             }
             catch (Exception ex)
             {
@@ -2070,7 +2174,7 @@ public sealed class AudioEngine : IAudioEngine
                 engine.MarkDeviceRemovedOrInactive(pwstrDeviceId);
             }
 
-            engine.RequestRetryBackoffReset();
+            engine.ResetRetryCounters();
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
@@ -2078,7 +2182,7 @@ public sealed class AudioEngine : IAudioEngine
         public int OnDeviceAdded(string pwstrDeviceId)
         {
             engine.ClearDeviceRemovedMarker(pwstrDeviceId);
-            engine.RequestRetryBackoffReset();
+            engine.ResetRetryCounters();
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
@@ -2086,7 +2190,7 @@ public sealed class AudioEngine : IAudioEngine
         public int OnDeviceRemoved(string pwstrDeviceId)
         {
             engine.MarkDeviceRemovedOrInactive(pwstrDeviceId);
-            engine.RequestRetryBackoffReset();
+            engine.ResetRetryCounters();
             engine.ScheduleDebouncedRefresh();
             return 0;
         }
@@ -2095,7 +2199,7 @@ public sealed class AudioEngine : IAudioEngine
         {
             if (flow == EDataFlow.Render)
             {
-                engine.RequestRetryBackoffReset();
+                engine.ResetRetryCounters();
                 engine.ScheduleDebouncedRefresh(30);
             }
             return 0;
@@ -2106,14 +2210,14 @@ public sealed class AudioEngine : IAudioEngine
             // L03: Match exact PROPERTYKEY (FmtId + Pid) for tracked device metadata
             if (CoreAudioGuids.IsTrackedDeviceProperty(key))
             {
-                engine.RequestRetryBackoffReset();
+                engine.ResetDeviceRetry(pwstrDeviceId);
                 engine.ScheduleDebouncedRefresh(120);
             }
             return 0;
         }
     }
 
-    private sealed class EndpointVolumeCallback(AudioEngine engine) : IAudioEndpointVolumeCallback
+    private sealed class EndpointVolumeCallback(AudioEngine engine, string deviceId) : IAudioEndpointVolumeCallback
     {
         public int OnNotify(IntPtr pNotifyData)
         {
@@ -2135,7 +2239,14 @@ public sealed class AudioEngine : IAudioEngine
                 }
             }
 
-            engine.ScheduleDebouncedRefresh(25);
+            if (!engine.IsFlyoutVisible && !engine.IsDefaultMultimediaDevice(deviceId))
+            {
+                engine.MarkHiddenDirty();
+            }
+            else
+            {
+                engine.ScheduleDebouncedRefresh(25);
+            }
             return 0;
         }
     }
@@ -2150,7 +2261,14 @@ public sealed class AudioEngine : IAudioEngine
             }
             else
             {
-                engine.ScheduleDebouncedRefresh(60);
+                if (!engine.IsFlyoutVisible)
+                {
+                    engine.MarkHiddenDirty();
+                }
+                else
+                {
+                    engine.ScheduleDebouncedRefresh(60);
+                }
             }
             return 0;
         }
@@ -2161,15 +2279,27 @@ public sealed class AudioEngine : IAudioEngine
         Action? onDisconnected = null,
         Action? onExpired = null) : IAudioSessionEvents
     {
+        private void MarkOrRefresh(int delayMs)
+        {
+            if (!engine.IsFlyoutVisible)
+            {
+                engine.MarkHiddenDirty();
+            }
+            else
+            {
+                engine.ScheduleDebouncedRefresh(delayMs);
+            }
+        }
+
         public int OnDisplayNameChanged(string newDisplayName, IntPtr eventContext)
         {
-            engine.ScheduleDebouncedRefresh();
+            MarkOrRefresh(DebounceMs);
             return 0;
         }
 
         public int OnIconPathChanged(string newIconPath, IntPtr eventContext)
         {
-            engine.ScheduleDebouncedRefresh();
+            MarkOrRefresh(DebounceMs);
             return 0;
         }
 
@@ -2179,7 +2309,7 @@ public sealed class AudioEngine : IAudioEngine
                 Marshal.PtrToStructure<Guid>(eventContext) == CoreAudioGuids.EventContext;
             if (!isSelfContext)
             {
-                engine.ScheduleDebouncedRefresh(30);
+                MarkOrRefresh(30);
             }
             return 0;
         }
@@ -2188,7 +2318,7 @@ public sealed class AudioEngine : IAudioEngine
 
         public int OnGroupingParamChanged(ref Guid newGroupingParam, IntPtr eventContext)
         {
-            engine.ScheduleDebouncedRefresh();
+            MarkOrRefresh(DebounceMs);
             return 0;
         }
 
@@ -2199,14 +2329,14 @@ public sealed class AudioEngine : IAudioEngine
                 onExpired?.Invoke();
             }
 
-            engine.ScheduleDebouncedRefresh(60);
+            MarkOrRefresh(60);
             return 0;
         }
 
         public int OnSessionDisconnected(AudioSessionDisconnectReason disconnectReason)
         {
             onDisconnected?.Invoke();
-            engine.ScheduleDebouncedRefresh(60);
+            MarkOrRefresh(60);
             return 0;
         }
     }
@@ -2218,6 +2348,8 @@ public sealed class AudioEngine : IAudioEngine
         public IAudioSessionControl2 Control { get; }
         public ISimpleAudioVolume? SimpleVolume { get; }
         public IAudioMeterInformation? MeterInfo { get; }
+        public bool IsActive { get; set; }
+        public bool IsMuted { get; set; }
         public bool IsNotificationCreated { get; set; }
         public bool NeedsStatePolling { get; }
         public volatile bool IsDisconnected;
@@ -2231,7 +2363,11 @@ public sealed class AudioEngine : IAudioEngine
 
         private SessionEventsCallback? _events;
 
-        public TrackedSession(IAudioSessionControl2 control, AudioEngine engine, bool isNotificationCreated = false)
+        public TrackedSession(
+            IAudioSessionControl2 control,
+            AudioEngine engine,
+            string deviceId,
+            bool isNotificationCreated = false)
         {
             _engine = engine;
             Control = control;
@@ -2315,10 +2451,6 @@ public sealed class AudioEngine : IAudioEngine
         private bool _sessionNotificationRegistered;
         private bool _endpointVolumeFaulted;
         private bool _sessionManagerFaulted;
-        private int _repairRetryCount;
-        private int _endpointVolumeRetryCount;
-        private int _sessionManagerRetryCount;
-        private int _sessionRefreshRetryCount;
 
         public bool IsHealthy =>
             !_endpointVolumeFaulted &&
@@ -2329,35 +2461,6 @@ public sealed class AudioEngine : IAudioEngine
             SessionManager != null &&
             _sessionNotificationRegistered &&
             _staleSessionNotifications.Count == 0;
-
-        public int IncrementRepairRetryCount()
-        {
-            if (_repairRetryCount < 30)
-            {
-                _repairRetryCount++;
-            }
-
-            return _repairRetryCount;
-        }
-
-        public void ResetRepairRetryCount() => _repairRetryCount = 0;
-
-        public void ResetHealthRetryCounters()
-        {
-            _repairRetryCount = 0;
-            _endpointVolumeRetryCount = 0;
-            _sessionManagerRetryCount = 0;
-        }
-
-        public void ResetRetryCounters()
-        {
-            ResetHealthRetryCounters();
-            _sessionRefreshRetryCount = 0;
-            foreach (var session in Sessions.Values)
-            {
-                session.ConsecutiveStateReadFailures = 0;
-            }
-        }
 
         private TrackedDevice(string deviceId, long generation, IMMDevice device, AudioEngine engine)
         {
@@ -2390,7 +2493,7 @@ public sealed class AudioEngine : IAudioEngine
                 if (volObj is IAudioEndpointVolume vol)
                 {
                     EndpointVolume = vol;
-                    _volumeCallback = new EndpointVolumeCallback(_engine);
+                    _volumeCallback = new EndpointVolumeCallback(_engine, DeviceId);
                     try
                     {
                         if (EndpointVolume.RegisterControlChangeNotify(_volumeCallback) == 0)
@@ -2560,7 +2663,7 @@ public sealed class AudioEngine : IAudioEngine
                 bool callbackOnlyRepaired = false;
                 if (!_endpointVolumeFaulted && EndpointVolume != null && !_volumeCallbackRegistered)
                 {
-                    var cb = new EndpointVolumeCallback(_engine);
+                    var cb = new EndpointVolumeCallback(_engine, DeviceId);
                     try
                     {
                         if (EndpointVolume.RegisterControlChangeNotify(cb) == 0)
@@ -2635,7 +2738,7 @@ public sealed class AudioEngine : IAudioEngine
                                         retainOldVolOwnership = true;
                                     }
 
-                                    var candidateCb = new EndpointVolumeCallback(_engine);
+                                    var candidateCb = new EndpointVolumeCallback(_engine, DeviceId);
                                     nextCbRegistered = false;
                                     try
                                     {
@@ -2871,26 +2974,13 @@ public sealed class AudioEngine : IAudioEngine
                 if (volHr == 0 && muteHr == 0)
                 {
                     _endpointVolumeFaulted = false;
-                    _endpointVolumeRetryCount = 0;
                 }
                 else
                 {
                     // F4: Only mark endpoint volume faulted so next refresh repairs EndpointVolume in-place
                     // without destroying healthy Sessions
                     _endpointVolumeFaulted = true;
-                    if (_engine.IsFlyoutOpen || isDefaultDevice)
-                    {
-                        if (_endpointVolumeRetryCount < 30)
-                        {
-                            _endpointVolumeRetryCount++;
-                        }
-
-                        _engine.ScheduleRetryRefresh(ComputeRetryDelayMs(_endpointVolumeRetryCount, FaultedReadBaseRetryDelayMs));
-                    }
-                    else
-                    {
-                        _engine.MarkDeferredHiddenWork();
-                    }
+                    _engine.ScheduleDeviceRetry(DeviceId, 300, isDefaultDevice: isDefaultDevice);
                 }
             }
 
@@ -2934,7 +3024,6 @@ public sealed class AudioEngine : IAudioEngine
             var seenInstanceIds = new HashSet<string>(StringComparer.Ordinal);
             var confirmedTerminatedIds = new HashSet<string>(StringComparer.Ordinal);
             bool completeEnumeration = false;
-            bool hasSessionRefreshFailure = false;
             int? transientRetryDelayMs = null;
 
             if (SessionManager != null)
@@ -2947,7 +3036,6 @@ public sealed class AudioEngine : IAudioEngine
                         if (enumerator.GetCount(out int count) == 0)
                         {
                             _sessionManagerFaulted = false;
-                            _sessionManagerRetryCount = 0;
                             completeEnumeration = true;
                             for (int i = 0; i < count; i++)
                             {
@@ -3025,7 +3113,7 @@ public sealed class AudioEngine : IAudioEngine
                                     }
                                     else
                                     {
-                                        trackedSession = new TrackedSession(control2, _engine);
+                                        trackedSession = new TrackedSession(control2, _engine, DeviceId);
                                         ownsControl = false;
                                         Sessions[instanceId] = trackedSession;
                                     }
@@ -3060,7 +3148,9 @@ public sealed class AudioEngine : IAudioEngine
                                         // M4: Session instanceId was already enumerated into seenInstanceIds;
                                         // schedule an identity re-probe without marking the whole enumeration incomplete,
                                         // so other disappeared sessions can still be pruned cleanly.
-                                        hasSessionRefreshFailure = true;
+                                        transientRetryDelayMs = MinDelay(
+                                            transientRetryDelayMs,
+                                            _engine.ComputeDeviceRetryDelay(DeviceId, 250));
                                     }
                                 }
                                 catch (COMException comEx) when (IsDefiniteSessionTerminationError(comEx.HResult))
@@ -3096,19 +3186,7 @@ public sealed class AudioEngine : IAudioEngine
                 else
                 {
                     _sessionManagerFaulted = true;
-                    if (_engine.IsFlyoutOpen || isDefaultDevice)
-                    {
-                        if (_sessionManagerRetryCount < 30)
-                        {
-                            _sessionManagerRetryCount++;
-                        }
-
-                        _engine.ScheduleRetryRefresh(ComputeRetryDelayMs(_sessionManagerRetryCount, FaultedReadBaseRetryDelayMs));
-                    }
-                    else
-                    {
-                        _engine.MarkDeferredHiddenWork();
-                    }
+                    _engine.ScheduleDeviceRetry(DeviceId, 300, isDefaultDevice: isDefaultDevice);
                 }
             }
 
@@ -3177,7 +3255,9 @@ public sealed class AudioEngine : IAudioEngine
 
                                     if (buildResult.Status != SessionBuildStatus.Success)
                                     {
-                                        hasSessionRefreshFailure = true;
+                                        transientRetryDelayMs = MinDelay(
+                                            transientRetryDelayMs,
+                                            _engine.ComputeDeviceRetryDelay(DeviceId, 250));
                                     }
                                 }
                             }
@@ -3308,51 +3388,38 @@ public sealed class AudioEngine : IAudioEngine
                     }
                 }
 
-                hasSessionRefreshFailure = true;
-            }
-
-            if (hasSessionRefreshFailure)
-            {
-                if (_sessionRefreshRetryCount < 30)
-                {
-                    _sessionRefreshRetryCount++;
-                }
-
                 transientRetryDelayMs = MinDelay(
                     transientRetryDelayMs,
-                    ComputeRetryDelayMs(_sessionRefreshRetryCount, SessionRefreshBaseRetryDelayMs));
-            }
-            else
-            {
-                _sessionRefreshRetryCount = 0;
+                    _engine.ComputeDeviceRetryDelay(DeviceId, 250));
             }
 
             if (transientRetryDelayMs.HasValue)
             {
-                if (_engine.IsFlyoutOpen || isDefaultDevice)
-                {
-                    _engine.ScheduleRetryRefresh(transientRetryDelayMs.Value);
-                }
-                else
-                {
-                    _engine.MarkDeferredHiddenWork();
-                }
+                _engine.ScheduleRetryOrMarkHidden(DeviceId, transientRetryDelayMs.Value, isDefaultDevice: isDefaultDevice);
             }
 
             // F2: If any active session failed RegisterAudioSessionNotification, schedule low-frequency GetState poll
-            // only while the flyout is open; pause background polling while hidden to preserve 0% idle CPU.
+            // only while the flyout is visible; pause background polling while hidden to preserve 0% idle CPU.
             if (Sessions.Values.Any(s => s.NeedsStatePolling))
             {
-                if (_engine.IsFlyoutOpen)
+                if (_engine.IsFlyoutVisible)
                 {
-                    _engine.ScheduleRetryRefresh(UnregisteredSessionPollMs);
+                    _engine.ScheduleDeviceRetry(DeviceId, UnregisteredSessionPollMs);
                 }
                 else
                 {
-                    _engine.MarkDeferredHiddenWork();
+                    _engine.MarkHiddenDirty();
                 }
             }
 
+            foreach (var (id, snapshot) in currentPassRawSnapshots)
+            {
+                if (Sessions.TryGetValue(id, out var session))
+                {
+                    session.IsActive = snapshot.State == AudioSessionVisualState.Active;
+                    session.IsMuted = snapshot.IsMuteAvailable && snapshot.IsMuted;
+                }
+            }
             return SessionGroupingHelper.GroupAndSort(currentPassRawSnapshots.Values);
         }
 
@@ -3381,7 +3448,7 @@ public sealed class AudioEngine : IAudioEngine
                 }
             }
 
-            int backoffMs = ComputeRetryDelayMs(trackedSession.ConsecutiveStateReadFailures, SessionRefreshBaseRetryDelayMs);
+            int backoffMs = _engine.ComputeDeviceRetryDelay(DeviceId, 300, 5_000);
             transientRetryDelayMs = MinDelay(transientRetryDelayMs, backoffMs);
         }
 
