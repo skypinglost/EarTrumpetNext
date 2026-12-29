@@ -148,6 +148,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     public void OnFlyoutOpened()
     {
         _isFlyoutOpen = true;
+        _engine.SetFlyoutOpen(true);
         _engine.SetPeakMeteringEnabled(_settings.Current.ShowPeakMeters);
     }
 
@@ -155,6 +156,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     {
         _isFlyoutOpen = false;
         Interlocked.Exchange(ref _pendingPeaks, null);
+        _engine.SetFlyoutOpen(false);
         _engine.SetPeakMeteringEnabled(false);
         foreach (var dev in AllDevices)
         {

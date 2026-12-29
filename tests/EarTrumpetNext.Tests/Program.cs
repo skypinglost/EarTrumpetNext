@@ -69,6 +69,9 @@ internal static class Program
         Run("R19: Device/Session mute failure rolls back UI IsMuted to snapshot and reports error", TestR19MuteFailureRollsBackUiAndReportsError);
         Run("R20: FlyoutViewModel/AudioDeviceViewModel tolerate duplicate keys and guard post-Dispose callbacks", TestR20DuplicateKeysAndDisposeCallbackGuards);
         Run("R21: SettingsService disk write failure rolls back Current and suppresses SettingsChanged", TestR21SettingsSaveFailureRollsBackAndSuppressesEvent);
+        Run("R22: ComputeRetryDelayMs doubles from base and caps at 30000ms", TestComputeRetryDelayMsBoundsAndProgression);
+        Run("R23: Enum and default-device retries back off exponentially and reset on device event or RefreshAsync", TestEnumAndDeviceRetryBackoffAndResets);
+        Run("R24: Hidden state skips non-default repairs and unregistered session polling until SetFlyoutOpen(true)", TestHiddenStateGatingPausesNonDefaultRepairAndUnregisteredPolling);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -2220,6 +2223,299 @@ internal static class Program
 
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);
 
+    private static void TestComputeRetryDelayMsBoundsAndProgression()
+    {
+        AssertEqual(300, AudioEngine.ComputeRetryDelayMs(0, 300), "Attempt 0 should clamp to base delay");
+        AssertEqual(300, AudioEngine.ComputeRetryDelayMs(1, 300), "Attempt 1 with 300ms base");
+        AssertEqual(600, AudioEngine.ComputeRetryDelayMs(2, 300), "Attempt 2 with 300ms base");
+        AssertEqual(1200, AudioEngine.ComputeRetryDelayMs(3, 300), "Attempt 3 with 300ms base");
+        AssertEqual(2400, AudioEngine.ComputeRetryDelayMs(4, 300), "Attempt 4 with 300ms base");
+        AssertEqual(4800, AudioEngine.ComputeRetryDelayMs(5, 300), "Attempt 5 with 300ms base");
+        AssertEqual(9600, AudioEngine.ComputeRetryDelayMs(6, 300), "Attempt 6 with 300ms base");
+        AssertEqual(19200, AudioEngine.ComputeRetryDelayMs(7, 300), "Attempt 7 with 300ms base");
+        AssertEqual(30000, AudioEngine.ComputeRetryDelayMs(8, 300), "Attempt 8 should cap at 30000ms");
+        AssertEqual(30000, AudioEngine.ComputeRetryDelayMs(25, 300), "High attempt count should remain capped at 30000ms");
+
+        AssertEqual(500, AudioEngine.ComputeRetryDelayMs(1, 500), "Attempt 1 with 500ms base");
+        AssertEqual(1000, AudioEngine.ComputeRetryDelayMs(2, 500), "Attempt 2 with 500ms base");
+        AssertEqual(2000, AudioEngine.ComputeRetryDelayMs(3, 500), "Attempt 3 with 500ms base");
+        AssertEqual(16000, AudioEngine.ComputeRetryDelayMs(6, 500), "Attempt 6 with 500ms base");
+        AssertEqual(30000, AudioEngine.ComputeRetryDelayMs(7, 500), "Attempt 7 with 500ms base should cap at 30000ms");
+    }
+
+    private static void TestEnumAndDeviceRetryBackoffAndResets()
+    {
+        const int eFail = unchecked((int)0x80004005);
+
+        // 1. Enumeration failure backoff and reset on external device event + manual RefreshAsync
+        var enumDelays = new List<int>();
+        var twoEnumRetries = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postEventFirstRetry = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postEventSecondRetry = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postRefreshRetry = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int phase = 0;
+
+        var enumFailEnumerator = new FakeMMDeviceEnumerator
+        {
+            EnumAudioEndpointsHResult = eFail
+        };
+
+        var enumEngine = new AudioEngine(
+            enumeratorFactory: () => enumFailEnumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L,
+            onDebouncedRefreshScheduled: delayMs =>
+            {
+                int currentPhase = Volatile.Read(ref phase);
+                if (currentPhase == 0)
+                {
+                    lock (enumDelays)
+                    {
+                        enumDelays.Add(delayMs);
+                        if (enumDelays.Count >= 2)
+                        {
+                            twoEnumRetries.TrySetResult(true);
+                        }
+                    }
+                }
+                else if (currentPhase == 1 && delayMs >= 300)
+                {
+                    if (!postEventFirstRetry.TrySetResult(delayMs))
+                    {
+                        postEventSecondRetry.TrySetResult(delayMs);
+                    }
+                }
+                else if (currentPhase == 2 && delayMs >= 300)
+                {
+                    postRefreshRetry.TrySetResult(delayMs);
+                }
+            });
+
+        try
+        {
+            enumEngine.StartAsync().GetAwaiter().GetResult();
+            AssertTrue(twoEnumRetries.Task.Wait(TimeSpan.FromSeconds(5)),
+                "Expected at least two enum failure retries to be scheduled");
+
+            int firstDelay;
+            int secondDelay;
+            lock (enumDelays)
+            {
+                firstDelay = enumDelays[0];
+                secondDelay = enumDelays[1];
+            }
+
+            AssertEqual(300, firstDelay, "First enum failure retry should start at 300ms");
+            AssertTrue(secondDelay > firstDelay,
+                $"Second enum failure retry must back off (first={firstDelay}ms, second={secondDelay}ms)");
+
+            Volatile.Write(ref phase, 1);
+            enumFailEnumerator.NotifyDeviceAdded("dev-hotplug");
+            AssertTrue(postEventFirstRetry.Task.Wait(TimeSpan.FromSeconds(5)),
+                "External device event should trigger refresh and reschedule enum retry");
+            AssertEqual(300, postEventFirstRetry.Task.Result,
+                "External device event must reset enum failure backoff to initial 300ms delay");
+            AssertTrue(postEventSecondRetry.Task.Wait(TimeSpan.FromSeconds(5)),
+                "Subsequent enum failure after reset should back off again");
+            AssertTrue(postEventSecondRetry.Task.Result > 300,
+                $"Subsequent enum failure should exceed 300ms (actual={postEventSecondRetry.Task.Result}ms)");
+
+            Volatile.Write(ref phase, 2);
+            enumEngine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(postRefreshRetry.Task.Wait(TimeSpan.FromSeconds(5)),
+                "Manual RefreshAsync should reset enum failure backoff");
+            AssertEqual(300, postRefreshRetry.Task.Result,
+                "Manual RefreshAsync must reset enum failure backoff to initial 300ms delay");
+        }
+        finally
+        {
+            enumEngine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        // 2. Unhealthy default device repair backoff while hidden, plus reset on SetFlyoutOpen(true)
+        var repairDelays = new List<int>();
+        var twoRepairRetries = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var openRefreshTriggered = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int repairPhase = 0;
+
+        var brokenDefaultDev = new FakeMMDevice("dev-1")
+        {
+            EndpointVolumeActivateHandler = () => (eFail, null)
+        };
+        var repairEnumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        repairEnumerator.Devices.Add(brokenDefaultDev);
+
+        var repairEngine = new AudioEngine(
+            enumeratorFactory: () => repairEnumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L,
+            onDebouncedRefreshScheduled: delayMs =>
+            {
+                int currentPhase = Volatile.Read(ref repairPhase);
+                if (currentPhase == 0)
+                {
+                    lock (repairDelays)
+                    {
+                        repairDelays.Add(delayMs);
+                        if (repairDelays.Count >= 2)
+                        {
+                            twoRepairRetries.TrySetResult(true);
+                        }
+                    }
+                }
+                else if (currentPhase == 1 && delayMs == 0)
+                {
+                    openRefreshTriggered.TrySetResult(delayMs);
+                }
+            });
+
+        try
+        {
+            repairEngine.StartAsync().GetAwaiter().GetResult();
+            AssertTrue(twoRepairRetries.Task.Wait(TimeSpan.FromSeconds(5)),
+                "Faulted default device should continue retrying while hidden with backoff");
+
+            int firstRepairDelay;
+            int secondRepairDelay;
+            lock (repairDelays)
+            {
+                firstRepairDelay = repairDelays[0];
+                secondRepairDelay = repairDelays[1];
+            }
+
+            AssertEqual(500, firstRepairDelay, "First unhealthy device repair retry should start at 500ms");
+            AssertTrue(secondRepairDelay > firstRepairDelay,
+                $"Unhealthy device repair retry must back off (first={firstRepairDelay}ms, second={secondRepairDelay}ms)");
+
+            Volatile.Write(ref repairPhase, 1);
+            repairEngine.SetFlyoutOpen(true);
+            AssertTrue(openRefreshTriggered.Task.Wait(TimeSpan.FromSeconds(2)),
+                "SetFlyoutOpen(true) must immediately trigger a refresh when repairs remain pending");
+        }
+        finally
+        {
+            repairEngine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestHiddenStateGatingPausesNonDefaultRepairAndUnregisteredPolling()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        var scheduledDelays = new List<int>();
+        var openPollingScheduled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nonDefaultRepaired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int failNonDefaultOnce = 1;
+
+        var unregisteredSession = new FakeAudioSessionControl("inst-unreg", 999_701, "Player", Guid.NewGuid())
+        {
+            RegisterAudioSessionNotificationHResult = eFail
+        };
+        var defaultSm = new FakeAudioSessionManager2();
+        defaultSm.SetSessions(unregisteredSession);
+        var defaultDev = new FakeMMDevice("dev-1", sessionManager: defaultSm);
+
+        var healthyNonDefaultVol = new FakeAudioEndpointVolume { Volume = 0.6f };
+        var nonDefaultDev = new FakeMMDevice("dev-2", endpointVolume: healthyNonDefaultVol)
+        {
+            EndpointVolumeActivateHandler = () =>
+            {
+                if (Interlocked.Decrement(ref failNonDefaultOnce) >= 0)
+                {
+                    return (eFail, null);
+                }
+                return (0, healthyNonDefaultVol);
+            }
+        };
+
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(defaultDev);
+        enumerator.Devices.Add(nonDefaultDev);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L,
+            onDebouncedRefreshScheduled: delayMs =>
+            {
+                lock (scheduledDelays)
+                {
+                    scheduledDelays.Add(delayMs);
+                }
+                if (delayMs == 1500)
+                {
+                    openPollingScheduled.TrySetResult(true);
+                }
+            });
+
+        engine.StateChanged += (_, s) =>
+        {
+            var secondary = s.Devices.FirstOrDefault(d => d.DeviceId == "dev-2");
+            if (secondary != null && secondary.IsVolumeAvailable)
+            {
+                nonDefaultRepaired.TrySetResult(true);
+            }
+        };
+
+        try
+        {
+            // Engine starts hidden (flyout closed)
+            engine.StartAsync().GetAwaiter().GetResult();
+
+            var initialSecondary = engine.CurrentState.Devices.FirstOrDefault(d => d.DeviceId == "dev-2");
+            AssertTrue(initialSecondary != null && !initialSecondary.IsVolumeAvailable,
+                "Non-default device should initially start with IsVolumeAvailable=false");
+
+            Thread.Sleep(200);
+            lock (scheduledDelays)
+            {
+                AssertEqual(0, scheduledDelays.Count,
+                    "Hidden engine must not schedule non-default repairs or 1500ms unregistered session polling");
+            }
+
+            // Opening the flyout must trigger immediate repair of deferred non-default device and resume 1500ms polling
+            engine.SetFlyoutOpen(true);
+            AssertTrue(nonDefaultRepaired.Task.Wait(TimeSpan.FromSeconds(5)),
+                "SetFlyoutOpen(true) must trigger deferred non-default device repair");
+            AssertTrue(openPollingScheduled.Task.Wait(TimeSpan.FromSeconds(5)),
+                "SetFlyoutOpen(true) must resume unregistered session polling while open");
+
+            // Closing the flyout pauses polling again
+            engine.SetFlyoutOpen(false);
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        // Verify FlyoutViewModel forwards OnFlyoutOpened / OnFlyoutClosed to IAudioEngine.SetFlyoutOpen
+        var settings = CreateTempSettings(out string tempDir, out _);
+        try
+        {
+            var fakeEngine = new FakeAudioEngine(MakeState(isRoutingSupported: true));
+            using var vm = new FlyoutViewModel(fakeEngine, settings, new AppIconCache());
+
+            vm.OnFlyoutOpened();
+            AssertTrue(fakeEngine.IsFlyoutOpen, "OnFlyoutOpened must call SetFlyoutOpen(true)");
+            AssertEqual(1, fakeEngine.SetFlyoutOpenCalls, "OnFlyoutOpened should invoke SetFlyoutOpen once");
+
+            vm.OnFlyoutClosed();
+            AssertTrue(!fakeEngine.IsFlyoutOpen, "OnFlyoutClosed must call SetFlyoutOpen(false)");
+            AssertEqual(2, fakeEngine.SetFlyoutOpenCalls, "OnFlyoutClosed should invoke SetFlyoutOpen");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
     private static SettingsService CreateTempSettings(out string tempDir, out string settingsPath)
     {
         tempDir = Path.Combine(Path.GetTempPath(), "EarTrumpetNextTests_" + Guid.NewGuid().ToString("N"));
@@ -2333,7 +2629,14 @@ internal static class Program
         public Task<AudioCommandResult> SetSessionMuteAsync(string deviceId, IReadOnlyList<string> sessionInstanceIds, bool isMuted)
             => OnSetSessionMute != null ? OnSetSessionMute(isMuted) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> RouteProcessesToDeviceAsync(IReadOnlyList<int> processIds, string? targetDeviceId, bool includeCommunications = true, IReadOnlyList<string>? expectedInstanceIds = null) => Task.FromResult(NextCommandResult);
+        public bool IsFlyoutOpen { get; private set; }
+        public int SetFlyoutOpenCalls { get; private set; }
         public void SetPeakMeteringEnabled(bool enabled) { }
+        public void SetFlyoutOpen(bool isOpen)
+        {
+            IsFlyoutOpen = isOpen;
+            SetFlyoutOpenCalls++;
+        }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
@@ -2698,6 +3001,7 @@ internal static class Program
         public volatile int GetProcessIdHResult;
         public volatile int GetMasterVolumeHResult;
         public volatile int GetMuteHResult;
+        public volatile int RegisterAudioSessionNotificationHResult;
         public volatile float Volume;
         public volatile bool Muted;
 
@@ -2772,6 +3076,12 @@ internal static class Program
         public int RegisterAudioSessionNotification(IAudioSessionEvents newNotifications)
         {
             Interlocked.Increment(ref _registerCount);
+            int hr = RegisterAudioSessionNotificationHResult;
+            if (hr != 0)
+            {
+                return hr;
+            }
+
             Volatile.Write(ref _registeredEvents, newNotifications);
             return 0;
         }
