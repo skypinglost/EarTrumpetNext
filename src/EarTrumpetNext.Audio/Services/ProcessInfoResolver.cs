@@ -17,56 +17,153 @@ internal sealed class ProcessInfoResolver
 {
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const int ErrorInsufficientBuffer = 122;
+    private const int MaxIndirectStringCacheEntries = 512;
+    internal const long DefaultFallbackCacheTtlMs = 30_000;
 
-    private readonly ConcurrentDictionary<int, ResolvedProcessInfo> _cache = new();
+    private readonly record struct CachedProcessEntry(
+        ResolvedProcessInfo Info,
+        bool IsFallback,
+        long ExpiresAtTick);
+
+    private static readonly ConcurrentDictionary<string, string?> _indirectStringCache = new(StringComparer.Ordinal);
+
+    private readonly ConcurrentDictionary<int, CachedProcessEntry> _cache = new();
     private readonly Func<int, long>? _processCreationTimeProvider;
+    private readonly Func<int, string?>? _fallbackProcessNameProvider;
+    private readonly Func<long> _tickProvider;
+    private readonly long _fallbackCacheTtlMs;
+    private int _resolveCallCount;
 
-    public ProcessInfoResolver(Func<int, long>? processCreationTimeProvider = null)
+    internal int ResolveCallCount => Volatile.Read(ref _resolveCallCount);
+
+    public ProcessInfoResolver(
+        Func<int, long>? processCreationTimeProvider = null,
+        Func<int, string?>? fallbackProcessNameProvider = null,
+        Func<long>? tickProvider = null,
+        long fallbackCacheTtlMs = DefaultFallbackCacheTtlMs)
     {
         _processCreationTimeProvider = processCreationTimeProvider;
+        _fallbackProcessNameProvider = fallbackProcessNameProvider;
+        _tickProvider = tickProvider ?? (() => Environment.TickCount64);
+        _fallbackCacheTtlMs = fallbackCacheTtlMs > 0 ? fallbackCacheTtlMs : DefaultFallbackCacheTtlMs;
     }
 
     public ResolvedProcessInfo Resolve(int processId, string? sessionDisplayName, bool isSystemSounds)
     {
+        Interlocked.Increment(ref _resolveCallCount);
+
         if (isSystemSounds)
         {
             return new ResolvedProcessInfo("系统声音", "SystemSounds", null, null, 0);
         }
 
-        string? resolvedSessionName = ResolveIndirectString(sessionDisplayName);
-
         // R9: Non-system-sounds sessions with PID 0 (e.g. failed GetProcessId) must NEVER be labeled "系统声音"
         if (processId <= 0)
         {
+            string? resolvedSessionName = ResolveIndirectString(sessionDisplayName);
             string fallbackName = !string.IsNullOrWhiteSpace(resolvedSessionName) ? resolvedSessionName : "未知应用";
             return new ResolvedProcessInfo(fallbackName, "Unknown", null, null, 0);
         }
 
-        // Query lightweight process creation time + path/package in a single OpenProcess call
-        // when not cached or when validating against PID reuse.
-        long liveCreationTime = _processCreationTimeProvider != null
-            ? _processCreationTimeProvider(processId)
-            : TryGetProcessCreationTime(processId);
-
-        if (liveCreationTime != 0 &&
-            _cache.TryGetValue(processId, out var cached) &&
-            cached.CreationTimeUtcTicks != 0 &&
-            cached.CreationTimeUtcTicks == liveCreationTime)
+        ResolvedProcessInfo processInfo;
+        if (_processCreationTimeProvider != null)
         {
-            if (!string.IsNullOrWhiteSpace(resolvedSessionName) &&
-                !string.Equals(cached.DisplayName, resolvedSessionName, StringComparison.Ordinal))
+            long liveCreationTime = _processCreationTimeProvider(processId);
+            if (liveCreationTime != 0)
             {
-                return cached with { DisplayName = resolvedSessionName };
-            }
+                if (_cache.TryGetValue(processId, out var cached) &&
+                    !cached.IsFallback &&
+                    cached.Info.CreationTimeUtcTicks == liveCreationTime)
+                {
+                    return ApplySessionDisplayName(cached.Info, sessionDisplayName);
+                }
 
-            return cached;
+                var (exePath, packageFamilyName, _) = QueryProcessIdentity(processId);
+                processInfo = BuildProcessInfo(processId, exePath, packageFamilyName, liveCreationTime);
+                _cache[processId] = new CachedProcessEntry(processInfo, IsFallback: false, ExpiresAtTick: 0);
+            }
+            else
+            {
+                processInfo = ResolveOrCacheFallback(processId);
+            }
+        }
+        else
+        {
+            // Reuse a single OpenProcess handle for both cache validation and cache-miss identity queries.
+            IntPtr handle = TryOpenProcessQueryHandle(processId);
+            if (handle != IntPtr.Zero)
+            {
+                try
+                {
+                    long liveCreationTime = TryGetProcessCreationTimeFromHandle(handle);
+                    if (liveCreationTime != 0 &&
+                        _cache.TryGetValue(processId, out var cached) &&
+                        !cached.IsFallback &&
+                        cached.Info.CreationTimeUtcTicks == liveCreationTime)
+                    {
+                        return ApplySessionDisplayName(cached.Info, sessionDisplayName);
+                    }
+
+                    var (exePath, packageFamilyName) = QueryProcessIdentityFromHandle(handle);
+                    processInfo = BuildProcessInfo(processId, exePath, packageFamilyName, liveCreationTime);
+                    if (liveCreationTime != 0)
+                    {
+                        _cache[processId] = new CachedProcessEntry(processInfo, IsFallback: false, ExpiresAtTick: 0);
+                    }
+                    else
+                    {
+                        long now = _tickProvider();
+                        _cache[processId] = new CachedProcessEntry(processInfo, IsFallback: true, ExpiresAtTick: now + _fallbackCacheTtlMs);
+                    }
+                }
+                finally
+                {
+                    CloseProcessHandle(handle);
+                }
+            }
+            else
+            {
+                processInfo = ResolveOrCacheFallback(processId);
+            }
         }
 
-        var (exePath, packageFamilyName, queriedCreationTime) = QueryProcessIdentity(processId);
-        long creationTime = _processCreationTimeProvider != null
-            ? liveCreationTime
-            : (queriedCreationTime != 0 ? queriedCreationTime : liveCreationTime);
+        return ApplySessionDisplayName(processInfo, sessionDisplayName);
+    }
 
+    internal static ResolvedProcessInfo ApplySessionDisplayName(ResolvedProcessInfo processInfo, string? sessionDisplayName)
+    {
+        if (processInfo.ProcessName == "SystemSounds")
+        {
+            return processInfo;
+        }
+
+        string? resolvedSessionName = ResolveIndirectString(sessionDisplayName);
+        if (!string.IsNullOrWhiteSpace(resolvedSessionName) &&
+            !string.Equals(processInfo.DisplayName, resolvedSessionName, StringComparison.Ordinal))
+        {
+            return processInfo with { DisplayName = resolvedSessionName };
+        }
+
+        return processInfo;
+    }
+
+    private ResolvedProcessInfo ResolveOrCacheFallback(int processId)
+    {
+        long now = _tickProvider();
+        if (_cache.TryGetValue(processId, out var cached) &&
+            cached.IsFallback &&
+            now < cached.ExpiresAtTick)
+        {
+            return cached.Info;
+        }
+
+        var fallbackInfo = BuildProcessInfo(processId, exePath: null, packageFamilyName: null, creationTime: 0);
+        _cache[processId] = new CachedProcessEntry(fallbackInfo, IsFallback: true, ExpiresAtTick: now + _fallbackCacheTtlMs);
+        return fallbackInfo;
+    }
+
+    private ResolvedProcessInfo BuildProcessInfo(int processId, string? exePath, string? packageFamilyName, long creationTime)
+    {
         string processName = string.Empty;
         string? fileDescription = null;
 
@@ -78,38 +175,33 @@ internal sealed class ProcessInfoResolver
 
         if (string.IsNullOrWhiteSpace(processName))
         {
-            try
-            {
-                using var proc = Process.GetProcessById(processId);
-                processName = proc.ProcessName;
-            }
-            catch
-            {
-                processName = $"PID {processId}";
-            }
+            processName = ResolveFallbackProcessName(processId);
         }
 
         string defaultDisplayName = !string.IsNullOrWhiteSpace(fileDescription)
             ? fileDescription
             : FormatProcessName(processName);
 
-        var processInfo = new ResolvedProcessInfo(defaultDisplayName, processName, exePath, packageFamilyName, creationTime);
-        if (creationTime != 0)
+        return new ResolvedProcessInfo(defaultDisplayName, processName, exePath, packageFamilyName, creationTime);
+    }
+
+    private string ResolveFallbackProcessName(int processId)
+    {
+        if (_fallbackProcessNameProvider != null)
         {
-            _cache[processId] = processInfo;
-        }
-        else
-        {
-            _cache.TryRemove(processId, out _);
+            string? provided = _fallbackProcessNameProvider(processId);
+            return !string.IsNullOrWhiteSpace(provided) ? provided : $"PID {processId}";
         }
 
-        if (!string.IsNullOrWhiteSpace(resolvedSessionName) &&
-            !string.Equals(processInfo.DisplayName, resolvedSessionName, StringComparison.Ordinal))
+        try
         {
-            return processInfo with { DisplayName = resolvedSessionName };
+            using var proc = Process.GetProcessById(processId);
+            return proc.ProcessName;
         }
-
-        return processInfo;
+        catch
+        {
+            return $"PID {processId}";
+        }
     }
 
     public void Prune(HashSet<int> activeProcessIds)
@@ -135,6 +227,22 @@ internal sealed class ProcessInfoResolver
             return input.Trim();
         }
 
+        if (_indirectStringCache.TryGetValue(input, out var cached))
+        {
+            return cached;
+        }
+
+        string? resolved = LoadIndirectStringCore(input);
+        if (_indirectStringCache.Count < MaxIndirectStringCacheEntries)
+        {
+            _indirectStringCache.TryAdd(input, resolved);
+        }
+
+        return resolved;
+    }
+
+    private static string? LoadIndirectStringCore(string input)
+    {
         var buffer = new StringBuilder(512);
         int hr = SHLoadIndirectString(input, buffer, (uint)buffer.Capacity, IntPtr.Zero);
         if (hr == 0)
@@ -194,7 +302,7 @@ internal sealed class ProcessInfoResolver
 
     private static (string? ExePath, string? PackageFamilyName, long CreationTime) QueryProcessIdentity(int processId)
     {
-        IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)processId);
+        IntPtr handle = TryOpenProcessQueryHandle(processId);
         if (handle == IntPtr.Zero)
         {
             return (null, null, 0);
@@ -202,24 +310,28 @@ internal sealed class ProcessInfoResolver
 
         try
         {
-            string? exePath = null;
-            var buffer = new StringBuilder(1024);
-            uint size = (uint)buffer.Capacity;
-            if (QueryFullProcessImageNameW(handle, 0, buffer, ref size) && size > 0)
-            {
-                exePath = buffer.ToString(0, (int)size);
-            }
-
-            long creation = 0;
-            GetProcessTimes(handle, out creation, out _, out _, out _);
-
-            string? packageFamilyName = TryGetPackageFamilyName(handle);
+            var (exePath, packageFamilyName) = QueryProcessIdentityFromHandle(handle);
+            long creation = TryGetProcessCreationTimeFromHandle(handle);
             return (exePath, packageFamilyName, creation);
         }
         finally
         {
-            CloseHandle(handle);
+            CloseProcessHandle(handle);
         }
+    }
+
+    private static (string? ExePath, string? PackageFamilyName) QueryProcessIdentityFromHandle(IntPtr handle)
+    {
+        string? exePath = null;
+        var buffer = new StringBuilder(1024);
+        uint size = (uint)buffer.Capacity;
+        if (QueryFullProcessImageNameW(handle, 0, buffer, ref size) && size > 0)
+        {
+            exePath = buffer.ToString(0, (int)size);
+        }
+
+        string? packageFamilyName = TryGetPackageFamilyName(handle);
+        return (exePath, packageFamilyName);
     }
 
     private static string? TryGetPackageFamilyName(IntPtr processHandle)

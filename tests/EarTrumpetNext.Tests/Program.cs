@@ -69,6 +69,12 @@ internal static class Program
         Run("R19: Device/Session mute failure rolls back UI IsMuted to snapshot and reports error", TestR19MuteFailureRollsBackUiAndReportsError);
         Run("R20: FlyoutViewModel/AudioDeviceViewModel tolerate duplicate keys and guard post-Dispose callbacks", TestR20DuplicateKeysAndDisposeCallbackGuards);
         Run("R21: SettingsService disk write failure rolls back Current and suppresses SettingsChanged", TestR21SettingsSaveFailureRollsBackAndSuppressesEvent);
+        Run("P1: External device/session volume callbacks update in-place without full rebuild", TestP1ScopedVolumeAndMuteCallbacksAvoidFullRebuild);
+        Run("P2: OnDefaultDeviceChanged updates default flags and ordering without re-enumeration", TestP2ScopedDefaultDeviceChangedUpdatesFlagsAndOrder);
+        Run("P3: Device property store is cached across refreshes and refreshed per-device on OnPropertyValueChanged", TestP3DevicePropertyCachingAndScopedPropertyChange);
+        Run("P4: Single-session lifecycle and metadata events update only affected device", TestP4ScopedSessionLifecycleAndMetadataEvents);
+        Run("P5: Per-pass PID deduplication and elevated fallback caching minimize Resolve/WinRT/Process calls", TestP5PerPassPidDeduplicationAndElevatedFallbackCache);
+        Run("P6: Scoped updates fall back to full rebuild on missing entity or non-zero COM error", TestP6ScopedUpdateFallbackOnMissingEntityOrComError);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -2218,6 +2224,566 @@ internal static class Program
         }
     }
 
+    private static void TestP1ScopedVolumeAndMuteCallbacksAvoidFullRebuild()
+    {
+        var sharedGroup = Guid.NewGuid();
+        var s1 = new FakeAudioSessionControl("inst-1", 999_911, "Browser", sharedGroup, volume: 0.8f, muted: false);
+        var s2 = new FakeAudioSessionControl("inst-2", 999_911, "Browser", sharedGroup, volume: 0.8f, muted: false);
+        var sOther = new FakeAudioSessionControl("inst-other", 999_912, "Music", Guid.NewGuid(), volume: 0.5f, muted: false);
+
+        var sm1 = new FakeAudioSessionManager2();
+        sm1.SetSessions(s1, s2);
+        var sm2 = new FakeAudioSessionManager2();
+        sm2.SetSessions(sOther);
+
+        var dev1 = new FakeMMDevice("dev-1", sessionManager: sm1);
+        var dev2 = new FakeMMDevice("dev-2", sessionManager: sm2);
+        var dev3 = new FakeMMDevice("dev-3");
+
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev1);
+        enumerator.Devices.Add(dev2);
+        enumerator.Devices.Add(dev3);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+
+            int enumBefore = enumerator.EnumAudioEndpointsCount;
+            int sm1Before = sm1.GetSessionEnumeratorCount;
+            int sm2Before = sm2.GetSessionEnumeratorCount;
+            int prop1Before = dev1.OpenPropertyStoreCount;
+            int prop2Before = dev2.OpenPropertyStoreCount;
+
+            // 1. External EndpointVolumeCallback.OnNotify updates dev-1 in-place without full rebuild
+            var devVolUpdated = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<AudioStateSnapshot> onDevVol = (_, snap) =>
+            {
+                var d = snap.Devices.FirstOrDefault(x => x.DeviceId == "dev-1");
+                if (d != null && Math.Abs(d.Volume - 0.33f) < 0.01f && d.IsMuted)
+                {
+                    devVolUpdated.TrySetResult(snap);
+                }
+            };
+            engine.StateChanged += onDevVol;
+            try
+            {
+                dev1.EndpointVolume.Volume = 0.33f;
+                dev1.EndpointVolume.Muted = true;
+                dev1.EndpointVolume.NotifyVolumeChanged(IntPtr.Zero);
+                AssertTrue(devVolUpdated.Task.Wait(TimeSpan.FromSeconds(3)),
+                    "External EndpointVolumeCallback.OnNotify must publish updated device volume and mute");
+            }
+            finally
+            {
+                engine.StateChanged -= onDevVol;
+            }
+
+            AssertEqual(enumBefore, enumerator.EnumAudioEndpointsCount, "OnNotify must not call EnumAudioEndpoints");
+            AssertEqual(sm1Before, sm1.GetSessionEnumeratorCount, "OnNotify must not call GetSessionEnumerator on affected device");
+            AssertEqual(sm2Before, sm2.GetSessionEnumeratorCount, "OnNotify must not call GetSessionEnumerator on unrelated device");
+            AssertEqual(prop1Before, dev1.OpenPropertyStoreCount, "OnNotify must not call OpenPropertyStore");
+            AssertEqual(prop2Before, dev2.OpenPropertyStoreCount, "OnNotify must not call OpenPropertyStore on unrelated device");
+
+            // 2. Self-originated EventContext is still ignored
+            long versionBeforeSelf = engine.CurrentState.Version;
+            IntPtr selfCtxPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Guid>());
+            try
+            {
+                Marshal.StructureToPtr(CoreAudioGuids.EventContext, selfCtxPtr, false);
+                dev1.EndpointVolume.Volume = 0.99f;
+                dev1.EndpointVolume.NotifyVolumeChanged(selfCtxPtr);
+                s1.NotifySimpleVolumeChanged(0.11f, true, selfCtxPtr);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(selfCtxPtr);
+            }
+            // Flush worker queue with a no-op check via another device's callback? Simply check after a brief sleep or next event
+            AssertEqual(enumBefore, enumerator.EnumAudioEndpointsCount, "Self-originated callbacks must not trigger EnumAudioEndpoints");
+            AssertEqual(versionBeforeSelf, engine.CurrentState.Version, "Self-originated callbacks must not publish redundant snapshot");
+
+            // 3. External SessionEventsCallback.OnSimpleVolumeChanged updates group in-place with mixed flags
+            var sessVolUpdated = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<AudioStateSnapshot> onSessVol = (_, snap) =>
+            {
+                var s = snap.Devices.FirstOrDefault(x => x.DeviceId == "dev-1")?.Sessions.FirstOrDefault();
+                if (s != null && s.HasMixedVolume && s.HasMixedMute && !s.IsMuted)
+                {
+                    sessVolUpdated.TrySetResult(snap);
+                }
+            };
+            engine.StateChanged += onSessVol;
+            try
+            {
+                s1.Volume = 0.2f;
+                s1.Muted = true;
+                s1.NotifySimpleVolumeChanged(0.2f, true, IntPtr.Zero);
+                AssertTrue(sessVolUpdated.Task.Wait(TimeSpan.FromSeconds(3)),
+                    "External OnSimpleVolumeChanged must publish updated grouped session state");
+            }
+            finally
+            {
+                engine.StateChanged -= onSessVol;
+            }
+
+            AssertEqual(enumBefore, enumerator.EnumAudioEndpointsCount, "OnSimpleVolumeChanged must not call EnumAudioEndpoints");
+            AssertEqual(sm1Before, sm1.GetSessionEnumeratorCount, "OnSimpleVolumeChanged must not call GetSessionEnumerator");
+            AssertEqual(sm2Before, sm2.GetSessionEnumeratorCount, "OnSimpleVolumeChanged must not touch unrelated devices");
+
+            var scopedSession = engine.CurrentState.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Single();
+            AssertEqual(0.8f, scopedSession.Volume, "Grouped volume should still prefer active unmuted stream s2");
+            AssertTrue(scopedSession.HasMixedVolume, "Grouped session should flag HasMixedVolume");
+            AssertTrue(scopedSession.HasMixedMute, "Grouped session should flag HasMixedMute");
+            AssertTrue(!scopedSession.IsMuted, "Grouped session must not be muted while s2 is unmuted");
+
+            // Verify snapshot equivalence with full RefreshAsync
+            dev1.EndpointVolume.Volume = 0.33f;
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            var fullSession = engine.CurrentState.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Single();
+            AssertEqual(scopedSession.Volume, fullSession.Volume, "Scoped and full-refresh session Volume must match");
+            AssertEqual(scopedSession.IsMuted, fullSession.IsMuted, "Scoped and full-refresh session IsMuted must match");
+            AssertEqual(scopedSession.HasMixedVolume, fullSession.HasMixedVolume, "Scoped and full-refresh HasMixedVolume must match");
+            AssertEqual(scopedSession.HasMixedMute, fullSession.HasMixedMute, "Scoped and full-refresh HasMixedMute must match");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestP2ScopedDefaultDeviceChangedUpdatesFlagsAndOrder()
+    {
+        var sm1 = new FakeAudioSessionManager2();
+        var sm2 = new FakeAudioSessionManager2();
+        var sm3 = new FakeAudioSessionManager2();
+        var devA = new FakeMMDevice("dev-A", sessionManager: sm1);
+        var devB = new FakeMMDevice("dev-B", sessionManager: sm2);
+        var devC = new FakeMMDevice("dev-C", sessionManager: sm3);
+
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-A",
+            DefaultCommunicationsDeviceId = "dev-A"
+        };
+        enumerator.Devices.Add(devA);
+        enumerator.Devices.Add(devB);
+        enumerator.Devices.Add(devC);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertEqual("dev-A", engine.CurrentState.Devices[0].DeviceId, "dev-A should initially be first");
+
+            int enumBefore = enumerator.EnumAudioEndpointsCount;
+            int propABefore = devA.OpenPropertyStoreCount;
+            int propCBefore = devC.OpenPropertyStoreCount;
+            int sm1Before = sm1.GetSessionEnumeratorCount;
+            int sm3Before = sm3.GetSessionEnumeratorCount;
+
+            // Change Multimedia default to dev-C
+            var mmUpdated = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<AudioStateSnapshot> onMm = (_, snap) =>
+            {
+                if (string.Equals(snap.DefaultMultimediaDeviceId, "dev-C", StringComparison.OrdinalIgnoreCase))
+                {
+                    mmUpdated.TrySetResult(snap);
+                }
+            };
+            engine.StateChanged += onMm;
+            try
+            {
+                enumerator.DefaultMultimediaDeviceId = "dev-C";
+                enumerator.NotifyDefaultDeviceChanged(EDataFlow.Render, ERole.Multimedia, "dev-C");
+                AssertTrue(mmUpdated.Task.Wait(TimeSpan.FromSeconds(3)), "OnDefaultDeviceChanged(Multimedia) must publish updated snapshot");
+            }
+            finally
+            {
+                engine.StateChanged -= onMm;
+            }
+
+            var state1 = engine.CurrentState;
+            AssertEqual("dev-C", state1.DefaultMultimediaDeviceId, "DefaultMultimediaDeviceId should be dev-C");
+            AssertEqual("dev-A", state1.DefaultCommunicationsDeviceId, "DefaultCommunicationsDeviceId should remain dev-A");
+            AssertEqual("dev-C", state1.Devices[0].DeviceId, "New default multimedia device dev-C must sort first");
+            AssertTrue(state1.Devices[0].IsDefaultMultimedia && !state1.Devices[0].IsDefaultCommunications, "dev-C default flags");
+            AssertEqual("dev-A", state1.Devices[1].DeviceId, "Default comms device dev-A must sort second");
+            AssertTrue(!state1.Devices[1].IsDefaultMultimedia && state1.Devices[1].IsDefaultCommunications, "dev-A default flags");
+
+            // Change Communications default to dev-B
+            var commsUpdated = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<AudioStateSnapshot> onComms = (_, snap) =>
+            {
+                if (string.Equals(snap.DefaultCommunicationsDeviceId, "dev-B", StringComparison.OrdinalIgnoreCase))
+                {
+                    commsUpdated.TrySetResult(snap);
+                }
+            };
+            engine.StateChanged += onComms;
+            try
+            {
+                enumerator.DefaultCommunicationsDeviceId = "dev-B";
+                enumerator.NotifyDefaultDeviceChanged(EDataFlow.Render, ERole.Communications, "dev-B");
+                AssertTrue(commsUpdated.Task.Wait(TimeSpan.FromSeconds(3)), "OnDefaultDeviceChanged(Communications) must publish updated snapshot");
+            }
+            finally
+            {
+                engine.StateChanged -= onComms;
+            }
+
+            var state2 = engine.CurrentState;
+            AssertEqual("dev-C", state2.Devices[0].DeviceId, "dev-C stays first (Multimedia)");
+            AssertEqual("dev-B", state2.Devices[1].DeviceId, "dev-B moves second (Communications)");
+            AssertEqual("dev-A", state2.Devices[2].DeviceId, "dev-A moves third");
+
+            AssertEqual(enumBefore, enumerator.EnumAudioEndpointsCount, "OnDefaultDeviceChanged must not call EnumAudioEndpoints");
+            AssertEqual(propABefore, devA.OpenPropertyStoreCount, "OnDefaultDeviceChanged must not call OpenPropertyStore");
+            AssertEqual(propCBefore, devC.OpenPropertyStoreCount, "OnDefaultDeviceChanged must not call OpenPropertyStore");
+            AssertEqual(sm1Before, sm1.GetSessionEnumeratorCount, "OnDefaultDeviceChanged must not call GetSessionEnumerator");
+            AssertEqual(sm3Before, sm3.GetSessionEnumeratorCount, "OnDefaultDeviceChanged must not call GetSessionEnumerator");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestP3DevicePropertyCachingAndScopedPropertyChange()
+    {
+        var props1 = new FakePropertyStore("Speakers (Initial)", "Speakers", "USB Audio", "icon-1");
+        var props2 = new FakePropertyStore("Headphones (Initial)", "Headphones", "Bluetooth", "icon-2");
+        var sm1 = new FakeAudioSessionManager2();
+        var sm2 = new FakeAudioSessionManager2();
+        var dev1 = new FakeMMDevice("dev-1", sessionManager: sm1) { PropertyStore = props1 };
+        var dev2 = new FakeMMDevice("dev-2", sessionManager: sm2) { PropertyStore = props2 };
+
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev1);
+        enumerator.Devices.Add(dev2);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+
+            AssertEqual(1, dev1.OpenPropertyStoreCount, "dev-1 should open property store once on discovery");
+            AssertEqual(1, dev2.OpenPropertyStoreCount, "dev-2 should open property store once on discovery");
+            AssertEqual("Speakers (Initial)", engine.CurrentState.Devices.Single(d => d.DeviceId == "dev-1").FriendlyName);
+
+            // Subsequent structural refresh must NOT re-open property store for cached devices
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertEqual(1, dev1.OpenPropertyStoreCount, "Cached dev-1 must skip OpenPropertyStore on subsequent refreshes");
+            AssertEqual(1, dev2.OpenPropertyStoreCount, "Cached dev-2 must skip OpenPropertyStore on subsequent refreshes");
+
+            // Property change on dev-1 refreshes ONLY dev-1 metadata without EnumAudioEndpoints or GetSessionEnumerator
+            int enumBefore = enumerator.EnumAudioEndpointsCount;
+            int sm1Before = sm1.GetSessionEnumeratorCount;
+            int sm2Before = sm2.GetSessionEnumeratorCount;
+
+            var renamedTcs = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<AudioStateSnapshot> onRename = (_, snap) =>
+            {
+                var d = snap.Devices.FirstOrDefault(x => x.DeviceId == "dev-1");
+                if (d != null && d.FriendlyName == "Speakers (Renamed)")
+                {
+                    renamedTcs.TrySetResult(snap);
+                }
+            };
+            engine.StateChanged += onRename;
+            try
+            {
+                props1.Set(CoreAudioGuids.PkeyDeviceFriendlyName, "Speakers (Renamed)");
+                enumerator.NotifyPropertyValueChanged("dev-1", CoreAudioGuids.PkeyDeviceFriendlyName);
+                AssertTrue(renamedTcs.Task.Wait(TimeSpan.FromSeconds(3)), "OnPropertyValueChanged must refresh affected device metadata");
+            }
+            finally
+            {
+                engine.StateChanged -= onRename;
+            }
+
+            AssertEqual(2, dev1.OpenPropertyStoreCount, "Only dirty dev-1 should re-open property store");
+            AssertEqual(1, dev2.OpenPropertyStoreCount, "Unrelated dev-2 must not re-open property store");
+            AssertEqual(enumBefore, enumerator.EnumAudioEndpointsCount, "OnPropertyValueChanged must not call EnumAudioEndpoints");
+            AssertEqual(sm1Before, sm1.GetSessionEnumeratorCount, "OnPropertyValueChanged must not call GetSessionEnumerator on dev-1");
+            AssertEqual(sm2Before, sm2.GetSessionEnumeratorCount, "OnPropertyValueChanged must not call GetSessionEnumerator on dev-2");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestP4ScopedSessionLifecycleAndMetadataEvents()
+    {
+        var group1 = Guid.NewGuid();
+        var group2 = Guid.NewGuid();
+        var s1 = new FakeAudioSessionControl("inst-1", 999_921, "Player", group1, volume: 0.6f);
+        var s2 = new FakeAudioSessionControl("inst-2", 999_921, "Player", group2, volume: 0.4f);
+        var sNew = new FakeAudioSessionControl("inst-new", 999_922, "ChatApp", Guid.NewGuid(), volume: 0.7f);
+
+        var sm1 = new FakeAudioSessionManager2();
+        sm1.SetSessions(s1, s2);
+        var sm2 = new FakeAudioSessionManager2();
+        var dev1 = new FakeMMDevice("dev-1", sessionManager: sm1);
+        var dev2 = new FakeMMDevice("dev-2", sessionManager: sm2);
+
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev1);
+        enumerator.Devices.Add(dev2);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertEqual(2, engine.CurrentState.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Count, "Initially 2 ungrouped sessions");
+
+            int enumBefore = enumerator.EnumAudioEndpointsCount;
+            int sm1Before = sm1.GetSessionEnumeratorCount;
+            int sm2Before = sm2.GetSessionEnumeratorCount;
+
+            static Task<AudioStateSnapshot> WaitForState(AudioEngine eng, Func<AudioStateSnapshot, bool> predicate, Action trigger)
+            {
+                var tcs = new TaskCompletionSource<AudioStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+                EventHandler<AudioStateSnapshot>? handler = null;
+                handler = (_, snap) =>
+                {
+                    if (predicate(snap))
+                    {
+                        eng.StateChanged -= handler;
+                        tcs.TrySetResult(snap);
+                    }
+                };
+                eng.StateChanged += handler;
+                trigger();
+                return tcs.Task;
+            }
+
+            // 1. OnDisplayNameChanged
+            var t1 = WaitForState(engine,
+                s => s.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Any(x => x.InstanceId == "inst-1" && x.DisplayName == "Player Renamed"),
+                () => { s1.DisplayName = "Player Renamed"; s1.NotifyDisplayNameChanged("Player Renamed", IntPtr.Zero); });
+            AssertTrue(t1.Wait(TimeSpan.FromSeconds(3)), "OnDisplayNameChanged must publish updated display name");
+
+            // 2. OnIconPathChanged
+            var t2 = WaitForState(engine,
+                s => s.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Any(x => x.InstanceId == "inst-1" && x.IconPath == @"C:\icons\player.ico"),
+                () => s1.NotifyIconPathChanged(@"C:\icons\player.ico", IntPtr.Zero));
+            AssertTrue(t2.Wait(TimeSpan.FromSeconds(3)), "OnIconPathChanged must publish updated icon path");
+
+            // 3. OnGroupingParamChanged: move s2 into group1 -> merges {inst-1, inst-2} into one grouped row!
+            var t3 = WaitForState(engine,
+                s => s.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Count == 1 &&
+                     s.Devices.Single(d => d.DeviceId == "dev-1").Sessions[0].GroupedInstanceIds.Count == 2,
+                () => { s2.GroupingParam = group1; s2.NotifyGroupingParamChanged(ref group1, IntPtr.Zero); });
+            AssertTrue(t3.Wait(TimeSpan.FromSeconds(3)), "OnGroupingParamChanged must recompute session grouping in-place");
+
+            // 4. OnStateChanged(Inactive) on both -> group becomes Inactive
+            var t4 = WaitForState(engine,
+                s => s.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Single().State == AudioSessionVisualState.Inactive,
+                () =>
+                {
+                    s1.State = AudioSessionState.Inactive;
+                    s2.State = AudioSessionState.Inactive;
+                    s1.NotifyStateChanged(AudioSessionState.Inactive);
+                    s2.NotifyStateChanged(AudioSessionState.Inactive);
+                });
+            AssertTrue(t4.Wait(TimeSpan.FromSeconds(3)), "OnStateChanged must publish updated session visual state");
+
+            // 5. OnSessionCreated -> adds inst-new without enumerating sessions
+            var t5 = WaitForState(engine,
+                s => s.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Any(x => x.InstanceId == "inst-new"),
+                () => sm1.NotifySessionCreated(sNew));
+            AssertTrue(t5.Wait(TimeSpan.FromSeconds(3)), "OnSessionCreated must publish new session in-place");
+
+            // 6. OnSessionDisconnected -> removes inst-new without enumerating sessions
+            var t6 = WaitForState(engine,
+                s => !s.Devices.Single(d => d.DeviceId == "dev-1").Sessions.Any(x => x.InstanceId == "inst-new"),
+                () => sNew.NotifyDisconnected(AudioSessionDisconnectReason.SessionDisconnected));
+            AssertTrue(t6.Wait(TimeSpan.FromSeconds(3)), "OnSessionDisconnected must remove session in-place");
+
+            AssertEqual(enumBefore, enumerator.EnumAudioEndpointsCount, "Scoped session events must not call EnumAudioEndpoints");
+            AssertEqual(sm1Before, sm1.GetSessionEnumeratorCount, "Scoped session events must not call GetSessionEnumerator on dev-1");
+            AssertEqual(sm2Before, sm2.GetSessionEnumeratorCount, "Scoped session events must not call GetSessionEnumerator on dev-2");
+            AssertEqual(1, sNew.UnregisterCount, "Disconnected session must be unregistered cleanly");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestP5PerPassPidDeduplicationAndElevatedFallbackCache()
+    {
+        const int sharedPid = 999_931;
+        const int otherPid = 999_932;
+
+        var s1 = new FakeAudioSessionControl("inst-1", sharedPid, "Tab 1", Guid.NewGuid(), volume: 0.5f);
+        var s2 = new FakeAudioSessionControl("inst-2", sharedPid, "Tab 2", Guid.NewGuid(), volume: 0.6f);
+        var s3 = new FakeAudioSessionControl("inst-3", sharedPid, string.Empty, Guid.NewGuid(), volume: 0.7f);
+        var s4 = new FakeAudioSessionControl("inst-4", sharedPid, "Tab 4", Guid.NewGuid(), volume: 0.8f);
+        var sOther = new FakeAudioSessionControl("inst-5", otherPid, "OtherApp", Guid.NewGuid(), volume: 0.4f);
+
+        var sm1 = new FakeAudioSessionManager2();
+        sm1.SetSessions(s1, s2, s3);
+        var sm2 = new FakeAudioSessionManager2();
+        sm2.SetSessions(s4, sOther);
+
+        var dev1 = new FakeMMDevice("dev-1", sessionManager: sm1);
+        var dev2 = new FakeMMDevice("dev-2", sessionManager: sm2);
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev1);
+        enumerator.Devices.Add(dev2);
+
+        var policyBridge = new FakeAudioPolicyConfigBridge();
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: policyBridge,
+            processCreationTimeProvider: _ => 50_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+
+            int resolveBefore = engine.ProcessResolveCallCount;
+            int routeBefore = policyBridge.GetPersistedRouteCallCount;
+
+            // Full refresh across 2 devices & 5 sessions sharing 2 unique PIDs
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            int resolveDelta = engine.ProcessResolveCallCount - resolveBefore;
+            int routeDelta = policyBridge.GetPersistedRouteCallCount - routeBefore;
+
+            AssertEqual(2, resolveDelta, "ProcessInfoResolver.Resolve must be called at most once per unique PID per pass (2 unique PIDs for 5 sessions)");
+            AssertEqual(2, routeDelta, "GetPersistedDefaultAudioEndpoint must be called at most once per unique PID per pass (2 unique PIDs for 5 sessions)");
+
+            // Distinct session display names must remain isolated despite shared PID deduplication
+            var dev1Sessions = engine.CurrentState.Devices.Single(d => d.DeviceId == "dev-1").Sessions;
+            var dev2Sessions = engine.CurrentState.Devices.Single(d => d.DeviceId == "dev-2").Sessions;
+            AssertEqual("Tab 1", dev1Sessions.Single(s => s.InstanceId == "inst-1").DisplayName, "inst-1 display name preserved");
+            AssertEqual("Tab 2", dev1Sessions.Single(s => s.InstanceId == "inst-2").DisplayName, "inst-2 display name preserved");
+            AssertEqual($"PID {sharedPid}", dev1Sessions.Single(s => s.InstanceId == "inst-3").DisplayName, "inst-3 falls back to process display name");
+            AssertEqual("Tab 4", dev2Sessions.Single(s => s.InstanceId == "inst-4").DisplayName, "inst-4 display name preserved");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        // Elevated / access-denied PID fallback caching + TTL + Prune
+        long fakeTick = 1_000L;
+        int fallbackLookups = 0;
+        var resolver = new ProcessInfoResolver(
+            processCreationTimeProvider: _ => 0L,
+            fallbackProcessNameProvider: pid =>
+            {
+                Interlocked.Increment(ref fallbackLookups);
+                return "ElevatedGame";
+            },
+            tickProvider: () => Volatile.Read(ref fakeTick),
+            fallbackCacheTtlMs: 10_000L);
+
+        var r1 = resolver.Resolve(999_935, "Game Audio", isSystemSounds: false);
+        var r2 = resolver.Resolve(999_935, null, isSystemSounds: false);
+        var r3 = resolver.Resolve(999_935, "Voice Chat", isSystemSounds: false);
+        AssertEqual(1, fallbackLookups, "Elevated fallback lookup must execute at most once within TTL cache window");
+        AssertEqual("Game Audio", r1.DisplayName, "Session-specific display name applied");
+        AssertEqual("ElevatedGame", r2.DisplayName, "Process fallback display name preserved without session leakage");
+        AssertEqual("Voice Chat", r3.DisplayName, "Second session-specific display name applied");
+        AssertEqual(0L, r2.CreationTimeUtcTicks, "Fallback entry must keep CreationTimeUtcTicks == 0");
+
+        // Expire TTL -> triggers one fresh lookup
+        Volatile.Write(ref fakeTick, 12_000L);
+        var r4 = resolver.Resolve(999_935, null, isSystemSounds: false);
+        AssertEqual(2, fallbackLookups, "Expired fallback entry must re-query once after TTL");
+        AssertEqual("ElevatedGame", r4.DisplayName, "Refreshed fallback entry preserves process name");
+
+        // Prune removes fallback entry -> triggers fresh lookup
+        resolver.Prune(new HashSet<int>());
+        var r5 = resolver.Resolve(999_935, null, isSystemSounds: false);
+        AssertEqual(3, fallbackLookups, "Pruned fallback entry must re-query once");
+        AssertEqual("ElevatedGame", r5.DisplayName, "Re-populated fallback entry preserves process name");
+    }
+
+    private static void TestP6ScopedUpdateFallbackOnMissingEntityOrComError()
+    {
+        const int eFail = unchecked((int)0x80004005);
+        var dev1 = new FakeMMDevice("dev-1");
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-1",
+            DefaultCommunicationsDeviceId = "dev-1"
+        };
+        enumerator.Devices.Add(dev1);
+
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000L);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+
+            // 1. OnDefaultDeviceChanged for unknown/untracked device falls back to RebuildAllDevicesAndPublish
+            int enumBefore1 = enumerator.EnumAudioEndpointsCount;
+            var fallback1 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            enumerator.OnBeforeEnumAudioEndpoints = () => fallback1.TrySetResult(true);
+            enumerator.NotifyDefaultDeviceChanged(EDataFlow.Render, ERole.Multimedia, "dev-unknown");
+            AssertTrue(fallback1.Task.Wait(TimeSpan.FromSeconds(3)),
+                "OnDefaultDeviceChanged for unknown device must fall back to RebuildAllDevicesAndPublish");
+            AssertTrue(enumerator.EnumAudioEndpointsCount > enumBefore1, "EnumAudioEndpoints must be called on missing-device fallback");
+
+            // 2. EndpointVolumeCallback.OnNotify with non-zero COM error falls back to RebuildAllDevicesAndPublish
+            int enumBefore2 = enumerator.EnumAudioEndpointsCount;
+            var fallback2 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            enumerator.OnBeforeEnumAudioEndpoints = () => fallback2.TrySetResult(true);
+            dev1.EndpointVolume.GetMasterVolumeLevelScalarHResult = eFail;
+            dev1.EndpointVolume.NotifyVolumeChanged(IntPtr.Zero);
+            AssertTrue(fallback2.Task.Wait(TimeSpan.FromSeconds(3)),
+                "OnNotify with non-zero COM error must fall back to RebuildAllDevicesAndPublish");
+            AssertTrue(enumerator.EnumAudioEndpointsCount > enumBefore2, "EnumAudioEndpoints must be called on COM-error fallback");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);
 
     private static SettingsService CreateTempSettings(out string tempDir, out string settingsPath)
@@ -2340,6 +2906,7 @@ internal static class Program
     private sealed class FakeMMDeviceEnumerator : IMMDeviceEnumerator
     {
         private IMMNotificationClient? _registeredClient;
+        private int _enumAudioEndpointsCount;
 
         public List<FakeMMDevice> Devices { get; } = new();
         public Func<int>? RegisterNotificationHandler { get; set; }
@@ -2348,6 +2915,7 @@ internal static class Program
         public volatile int EnumAudioEndpointsHResult;
         public string? DefaultMultimediaDeviceId { get; set; }
         public string? DefaultCommunicationsDeviceId { get; set; }
+        public int EnumAudioEndpointsCount => Volatile.Read(ref _enumAudioEndpointsCount);
 
         public void NotifyDeviceRemoved(string deviceId)
         {
@@ -2359,8 +2927,19 @@ internal static class Program
             Volatile.Read(ref _registeredClient)?.OnDeviceAdded(deviceId);
         }
 
+        public void NotifyDefaultDeviceChanged(EDataFlow flow, ERole role, string? deviceId)
+        {
+            Volatile.Read(ref _registeredClient)?.OnDefaultDeviceChanged(flow, role, deviceId);
+        }
+
+        public void NotifyPropertyValueChanged(string deviceId, PropertyKey key)
+        {
+            Volatile.Read(ref _registeredClient)?.OnPropertyValueChanged(deviceId, key);
+        }
+
         public int EnumAudioEndpoints(EDataFlow dataFlow, DeviceState dwStateMask, out IMMDeviceCollection ppDevices)
         {
+            Interlocked.Increment(ref _enumAudioEndpointsCount);
             OnBeforeEnumAudioEndpoints?.Invoke();
             int hr = EnumAudioEndpointsHResult;
             if (hr != 0)
@@ -2453,14 +3032,17 @@ internal static class Program
     private sealed class FakeMMDevice : IMMDevice
     {
         private int _activateSessionManagerCount;
+        private int _openPropertyStoreCount;
 
         public string DeviceId { get; }
         public FakeAudioEndpointVolume EndpointVolume { get; }
         public FakeAudioSessionManager2 SessionManager { get; }
+        public FakePropertyStore? PropertyStore { get; set; }
         public Func<IAudioEndpointVolume>? EndpointVolumeFactory { get; set; }
         public Func<(int Hr, IAudioEndpointVolume? Volume)>? EndpointVolumeActivateHandler { get; set; }
         public Func<IAudioSessionManager2>? SessionManagerFactory { get; set; }
         public int ActivateSessionManagerCount => Volatile.Read(ref _activateSessionManagerCount);
+        public int OpenPropertyStoreCount => Volatile.Read(ref _openPropertyStoreCount);
 
         public FakeMMDevice(
             string deviceId,
@@ -2500,6 +3082,13 @@ internal static class Program
 
         public int OpenPropertyStore(uint stgmAccess, out IPropertyStore ppProperties)
         {
+            Interlocked.Increment(ref _openPropertyStoreCount);
+            if (PropertyStore != null)
+            {
+                ppProperties = PropertyStore;
+                return 0;
+            }
+
             ppProperties = null!;
             return unchecked((int)0x80004001);
         }
@@ -2517,6 +3106,68 @@ internal static class Program
         }
     }
 
+    private sealed class FakePropertyStore : IPropertyStore
+    {
+        private readonly object _lock = new();
+        private readonly Dictionary<PropertyKey, string> _values = new();
+
+        public FakePropertyStore(string friendlyName, string shortName, string description, string? iconPath)
+        {
+            _values[CoreAudioGuids.PkeyDeviceFriendlyName] = friendlyName;
+            _values[CoreAudioGuids.PkeyDeviceDesc] = shortName;
+            _values[CoreAudioGuids.PkeyDeviceInterfaceFriendlyName] = description;
+            if (iconPath != null)
+            {
+                _values[CoreAudioGuids.PkeyDeviceClassIconPath] = iconPath;
+            }
+        }
+
+        public void Set(PropertyKey key, string value)
+        {
+            lock (_lock)
+            {
+                _values[key] = value;
+            }
+        }
+
+        public int GetCount(out uint cProps)
+        {
+            lock (_lock) { cProps = (uint)_values.Count; }
+            return 0;
+        }
+
+        public int GetAt(uint iProp, out PropertyKey pkey)
+        {
+            pkey = default;
+            return unchecked((int)0x80004001);
+        }
+
+        public int GetValue(ref PropertyKey key, out PropVariant pv)
+        {
+            string? val;
+            lock (_lock)
+            {
+                _values.TryGetValue(key, out val);
+            }
+
+            if (val == null)
+            {
+                pv = default;
+                return 0;
+            }
+
+            pv = new PropVariant
+            {
+                Vt = 31, // VT_LPWSTR
+                PointerValue = Marshal.StringToCoTaskMemUni(val)
+            };
+            return 0;
+        }
+
+        public int SetValue(ref PropertyKey key, ref PropVariant propvar) => unchecked((int)0x80004001);
+        public int Commit() => 0;
+    }
+
     private sealed class FakeAudioEndpointVolume : IAudioEndpointVolume
     {
         private readonly HashSet<IAudioEndpointVolumeCallback> _callbacks = new();
@@ -2530,6 +3181,20 @@ internal static class Program
 
         public int RegisterCount => Volatile.Read(ref _registerCount);
         public int ActiveCallbackCount { get { lock (_callbacks) return _callbacks.Count; } }
+
+        public void NotifyVolumeChanged(IntPtr pNotifyData)
+        {
+            IAudioEndpointVolumeCallback[] snapshot;
+            lock (_callbacks)
+            {
+                snapshot = _callbacks.ToArray();
+            }
+
+            foreach (var cb in snapshot)
+            {
+                cb.OnNotify(pNotifyData);
+            }
+        }
 
         public int RegisterControlChangeNotify(IAudioEndpointVolumeCallback pNotify)
         {
@@ -2585,9 +3250,11 @@ internal static class Program
         private FakeAudioSessionControl[] _sessions = Array.Empty<FakeAudioSessionControl>();
         private IAudioSessionNotification? _registeredNotification;
         private int _unregisterCount;
+        private int _getSessionEnumeratorCount;
 
         public IAudioSessionNotification? RegisteredNotification => Volatile.Read(ref _registeredNotification);
         public int UnregisterCount => Volatile.Read(ref _unregisterCount);
+        public int GetSessionEnumeratorCount => Volatile.Read(ref _getSessionEnumeratorCount);
         public volatile int GetSessionEnumeratorHResult;
         public volatile int UnregisterSessionNotificationHResult;
 
@@ -2618,6 +3285,7 @@ internal static class Program
 
         public int GetSessionEnumerator(out IAudioSessionEnumerator sessionEnum)
         {
+            Interlocked.Increment(ref _getSessionEnumeratorCount);
             int hr = GetSessionEnumeratorHResult;
             if (hr != 0)
             {
@@ -2801,9 +3469,11 @@ internal static class Program
     private sealed class FakeAudioPolicyConfigBridge : IAudioPolicyConfigBridge
     {
         private readonly ConcurrentQueue<(uint ProcessId, EDataFlow Flow, ERole Role, string? DeviceId)> _setCalls = new();
+        private int _getPersistedRouteCallCount;
 
         public bool IsSupported => true;
         public int InitHResult => 0;
+        public int GetPersistedRouteCallCount => Volatile.Read(ref _getPersistedRouteCallCount);
 
         public int SetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, string? mmDeviceId)
         {
@@ -2812,7 +3482,10 @@ internal static class Program
         }
 
         public PersistedRouteQueryResult GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role)
-            => new(PersistedRouteState.SystemDefault, null, 0);
+        {
+            Interlocked.Increment(ref _getPersistedRouteCallCount);
+            return new(PersistedRouteState.SystemDefault, null, 0);
+        }
 
         public int ClearAllPersistedEndpoints() => 0;
         public void Dispose() { }

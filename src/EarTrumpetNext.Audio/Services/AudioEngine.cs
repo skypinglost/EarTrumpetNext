@@ -27,6 +27,12 @@ public sealed class AudioEngine : IAudioEngine
 
     private readonly record struct WorkItem(Action Execute, Action? Cancel);
 
+    private sealed class RefreshPassContext
+    {
+        public Dictionary<int, ResolvedProcessInfo> ProcessInfoCache { get; } = new();
+        public Dictionary<uint, PersistedRouteQueryResult> PersistedRouteCache { get; } = new();
+    }
+
     private readonly Channel<WorkItem> _workQueue = Channel.CreateUnbounded<WorkItem>(new UnboundedChannelOptions
     {
         SingleReader = true,
@@ -107,6 +113,8 @@ public sealed class AudioEngine : IAudioEngine
         get => Volatile.Read(ref _onReleaseComObject);
         set => Volatile.Write(ref _onReleaseComObject, value);
     }
+
+    internal int ProcessResolveCallCount => _processResolver.ResolveCallCount;
 
     public AudioStateSnapshot CurrentState => Volatile.Read(ref _currentState);
 
@@ -382,6 +390,7 @@ public sealed class AudioEngine : IAudioEngine
             if (failed == 0 && missing == 0 && succeeded == idSet.Count &&
                 CanFastUpdateSessionGroup(Volatile.Read(ref _currentState), deviceId, idSet))
             {
+                tracked.UpdateLastKnownRawSessionsVolume(idSet, clamped);
                 UpdateSnapshotFast(state =>
                 {
                     var updatedDevices = state.Devices.Select(d =>
@@ -480,6 +489,7 @@ public sealed class AudioEngine : IAudioEngine
             if (failed == 0 && missing == 0 && succeeded == idSet.Count &&
                 CanFastUpdateSessionGroup(Volatile.Read(ref _currentState), deviceId, idSet))
             {
+                tracked.UpdateLastKnownRawSessionsMute(idSet, isMuted);
                 UpdateSnapshotFast(state =>
                 {
                     var updatedDevices = state.Devices.Select(d =>
@@ -1098,6 +1108,7 @@ public sealed class AudioEngine : IAudioEngine
         var seenDeviceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var activePids = new HashSet<int>();
         var deviceSnapshots = new List<AudioDeviceSnapshot>();
+        var passContext = new RefreshPassContext();
         bool completeEnumeration = true;
 
         try
@@ -1169,7 +1180,8 @@ public sealed class AudioEngine : IAudioEngine
                                 string.Equals(deviceId, defaultCommsId, StringComparison.OrdinalIgnoreCase),
                             _processResolver,
                             _policyConfigBridge,
-                            activePids);
+                            activePids,
+                            passContext);
 
                         if (snapshot != null)
                         {
@@ -1410,33 +1422,54 @@ public sealed class AudioEngine : IAudioEngine
             Execute: () =>
             {
                 bool consumed = false;
+                TrackedDevice? targetDevice = null;
+                TrackedSession? targetSession = null;
+                string? targetInstanceId = null;
+                bool staleGeneration = false;
                 try
                 {
-                    if (_trackedDevices.TryGetValue(deviceId, out var tracked) &&
-                        tracked.Generation == deviceGeneration &&
-                        newSession is IAudioSessionControl2 control2)
+                    if (_trackedDevices.TryGetValue(deviceId, out var tracked))
                     {
-                        if (control2.GetSessionInstanceIdentifier(out string instanceId) == 0 &&
-                            !string.IsNullOrWhiteSpace(instanceId))
+                        if (tracked.Generation != deviceGeneration)
                         {
-                            if (tracked.Sessions.TryGetValue(instanceId, out var existing))
+                            staleGeneration = true;
+                        }
+                        else if (newSession is IAudioSessionControl2 control2)
+                        {
+                            if (control2.GetSessionInstanceIdentifier(out string instanceId) == 0 &&
+                                !string.IsNullOrWhiteSpace(instanceId))
                             {
-                                existing.IsNotificationCreated = true;
-                            }
-                            else
-                            {
-                                tracked.Sessions[instanceId] = new TrackedSession(
-                                    control2,
-                                    this,
-                                    isNotificationCreated: true);
-                                consumed = true;
+                                targetDevice = tracked;
+                                targetInstanceId = instanceId;
+                                if (tracked.Sessions.TryGetValue(instanceId, out var existing))
+                                {
+                                    existing.IsNotificationCreated = true;
+                                    targetSession = existing;
+                                }
+                                else
+                                {
+                                    targetSession = new TrackedSession(
+                                        deviceId,
+                                        deviceGeneration,
+                                        instanceId,
+                                        control2,
+                                        this,
+                                        isNotificationCreated: true);
+                                    tracked.Sessions[instanceId] = targetSession;
+                                    consumed = true;
+                                }
                             }
                         }
                     }
                 }
+                catch (COMException comEx) when (IsFatalAudioError(comEx.HResult))
+                {
+                    TriggerRecovery($"新音频会话初始化失败 (0x{comEx.HResult:X8})");
+                    return;
+                }
                 catch
                 {
-                    // Ignore malformed session
+                    // Fall through to full refresh fallback
                 }
                 finally
                 {
@@ -1446,13 +1479,502 @@ public sealed class AudioEngine : IAudioEngine
                     }
                 }
 
-                ScheduleDebouncedRefresh(60);
+                if (staleGeneration)
+                {
+                    return;
+                }
+
+                if (targetDevice != null && targetSession != null && !string.IsNullOrWhiteSpace(targetInstanceId))
+                {
+                    ApplyScopedSessionCreated(targetDevice, targetInstanceId, targetSession);
+                }
+                else
+                {
+                    ScheduleDebouncedRefresh(60);
+                }
             },
             Cancel: () => ReleaseComObjectRaw(newSession)));
 
         if (!written)
         {
             ReleaseComObjectRaw(newSession);
+        }
+    }
+
+    private void EnqueueWorkerAction(Action action)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _workQueue.Writer.TryWrite(new WorkItem(action, null));
+    }
+
+    internal void EnqueueScopedDefaultDeviceChanged(ERole role, string? newDefaultDeviceId)
+    {
+        EnqueueWorkerAction(() => ApplyScopedDefaultDeviceChanged(role, newDefaultDeviceId));
+    }
+
+    internal void EnqueueScopedDevicePropertyRefresh(string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            return;
+        }
+
+        EnqueueWorkerAction(() => ApplyScopedDevicePropertyRefresh(deviceId));
+    }
+
+    internal void EnqueueScopedDeviceVolumeUpdate(string deviceId, long deviceGeneration)
+    {
+        EnqueueWorkerAction(() => ApplyScopedDeviceVolumeUpdate(deviceId, deviceGeneration));
+    }
+
+    internal void EnqueueScopedSessionVolumeUpdate(string deviceId, long deviceGeneration, string instanceId, float newVolume, bool newMute)
+    {
+        EnqueueWorkerAction(() => ApplyScopedSessionVolumeUpdate(deviceId, deviceGeneration, instanceId, newVolume, newMute));
+    }
+
+    internal void EnqueueScopedSessionDisplayNameUpdate(string deviceId, long deviceGeneration, string instanceId, string? newDisplayName)
+    {
+        EnqueueWorkerAction(() => ApplyScopedSessionDisplayNameUpdate(deviceId, deviceGeneration, instanceId, newDisplayName));
+    }
+
+    internal void EnqueueScopedSessionIconPathUpdate(string deviceId, long deviceGeneration, string instanceId, string? newIconPath)
+    {
+        EnqueueWorkerAction(() => ApplyScopedSessionIconPathUpdate(deviceId, deviceGeneration, instanceId, newIconPath));
+    }
+
+    internal void EnqueueScopedSessionGroupingParamUpdate(string deviceId, long deviceGeneration, string instanceId, Guid newGroupingParam)
+    {
+        EnqueueWorkerAction(() => ApplyScopedSessionGroupingParamUpdate(deviceId, deviceGeneration, instanceId, newGroupingParam));
+    }
+
+    internal void EnqueueScopedSessionStateUpdate(string deviceId, long deviceGeneration, string instanceId, AudioSessionState newState)
+    {
+        EnqueueWorkerAction(() => ApplyScopedSessionStateUpdate(deviceId, deviceGeneration, instanceId, newState));
+    }
+
+    internal void EnqueueScopedSessionRemoved(string deviceId, long deviceGeneration, string instanceId)
+    {
+        EnqueueWorkerAction(() => ApplyScopedSessionRemoved(deviceId, deviceGeneration, instanceId));
+    }
+
+    private void ApplyScopedDefaultDeviceChanged(ERole role, string? newDefaultDeviceId)
+    {
+        if (_disposed || _enumerator == null)
+        {
+            return;
+        }
+
+        string? normalizedId = string.IsNullOrWhiteSpace(newDefaultDeviceId) ? null : newDefaultDeviceId;
+        var current = Volatile.Read(ref _currentState);
+        if (!current.IsConnected)
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        if (normalizedId != null &&
+            (!_trackedDevices.ContainsKey(normalizedId) ||
+             !current.Devices.Any(d => string.Equals(d.DeviceId, normalizedId, StringComparison.OrdinalIgnoreCase))))
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        string? nextMultimediaId = role == ERole.Multimedia ? normalizedId : current.DefaultMultimediaDeviceId;
+        string? nextCommsId = role == ERole.Communications ? normalizedId : current.DefaultCommunicationsDeviceId;
+
+        var updatedDevices = new List<AudioDeviceSnapshot>(current.Devices.Count);
+        foreach (var d in current.Devices)
+        {
+            updatedDevices.Add(d with
+            {
+                IsDefaultMultimedia = !string.IsNullOrWhiteSpace(nextMultimediaId) &&
+                    string.Equals(d.DeviceId, nextMultimediaId, StringComparison.OrdinalIgnoreCase),
+                IsDefaultCommunications = !string.IsNullOrWhiteSpace(nextCommsId) &&
+                    string.Equals(d.DeviceId, nextCommsId, StringComparison.OrdinalIgnoreCase)
+            });
+        }
+
+        SortDeviceSnapshots(updatedDevices);
+
+        UpdateSnapshotFast(state => state with
+        {
+            DefaultMultimediaDeviceId = nextMultimediaId,
+            DefaultCommunicationsDeviceId = nextCommsId,
+            Devices = updatedDevices
+        });
+    }
+
+    private void ApplyScopedDevicePropertyRefresh(string deviceId)
+    {
+        if (_disposed || _enumerator == null)
+        {
+            return;
+        }
+
+        if (!_trackedDevices.TryGetValue(deviceId, out var tracked))
+        {
+            if (!_confirmedRemovedDeviceIds.ContainsKey(deviceId))
+            {
+                RebuildAllDevicesAndPublish();
+            }
+            return;
+        }
+
+        tracked.MarkPropertiesDirty();
+        int propHr = tracked.RefreshPropertiesIfNeeded();
+        if (IsFatalAudioError(propHr))
+        {
+            TriggerRecovery($"读取音频设备属性失败 (0x{propHr:X8})");
+            return;
+        }
+
+        if (propHr != 0)
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        var current = Volatile.Read(ref _currentState);
+        if (!current.IsConnected)
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        var updatedDevices = new List<AudioDeviceSnapshot>(current.Devices.Count);
+        bool found = false;
+        foreach (var d in current.Devices)
+        {
+            if (string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                found = true;
+                updatedDevices.Add(d with
+                {
+                    FriendlyName = tracked.FriendlyName,
+                    ShortName = tracked.ShortName,
+                    Description = tracked.Description,
+                    IconPath = tracked.IconPath
+                });
+            }
+            else
+            {
+                updatedDevices.Add(d);
+            }
+        }
+
+        if (!found)
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        SortDeviceSnapshots(updatedDevices);
+        UpdateSnapshotFast(state => state with { Devices = updatedDevices });
+    }
+
+    private void ApplyScopedDeviceVolumeUpdate(string deviceId, long deviceGeneration)
+    {
+        if (_disposed || _enumerator == null)
+        {
+            return;
+        }
+
+        if (!_trackedDevices.TryGetValue(deviceId, out var tracked))
+        {
+            if (!_confirmedRemovedDeviceIds.ContainsKey(deviceId))
+            {
+                RebuildAllDevicesAndPublish();
+            }
+            return;
+        }
+
+        if (tracked.Generation != deviceGeneration)
+        {
+            return;
+        }
+
+        if (tracked.EndpointVolume == null)
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        int volHr = tracked.EndpointVolume.GetMasterVolumeLevelScalar(out float readVol);
+        int muteHr = tracked.EndpointVolume.GetMute(out bool readMute);
+        if (IsFatalAudioError(volHr))
+        {
+            TriggerRecovery($"读取设备音量失败 (0x{volHr:X8})");
+            return;
+        }
+
+        if (IsFatalAudioError(muteHr))
+        {
+            TriggerRecovery($"读取设备静音失败 (0x{muteHr:X8})");
+            return;
+        }
+
+        if (volHr != 0 || muteHr != 0)
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        float sanitizedVol = SanitizeScalar(readVol);
+        var current = Volatile.Read(ref _currentState);
+        if (!current.IsConnected ||
+            !current.Devices.Any(d => string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)))
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        UpdateSnapshotFast(state =>
+        {
+            var updated = state.Devices.Select(d =>
+                string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)
+                    ? d with
+                    {
+                        Volume = sanitizedVol,
+                        IsMuted = readMute,
+                        IsVolumeAvailable = true,
+                        IsMuteAvailable = true
+                    }
+                    : d).ToList();
+            return state with { Devices = updated };
+        });
+    }
+
+    private bool TryResolveTrackedDeviceForScopedSession(
+        string deviceId,
+        long deviceGeneration,
+        out TrackedDevice? tracked)
+    {
+        if (_disposed || _enumerator == null)
+        {
+            tracked = null;
+            return false;
+        }
+
+        if (!_trackedDevices.TryGetValue(deviceId, out tracked))
+        {
+            if (!_confirmedRemovedDeviceIds.ContainsKey(deviceId))
+            {
+                RebuildAllDevicesAndPublish();
+            }
+            return false;
+        }
+
+        if (tracked.Generation != deviceGeneration)
+        {
+            tracked = null;
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool TryPublishDeviceSessionsScoped(TrackedDevice tracked)
+    {
+        var current = Volatile.Read(ref _currentState);
+        if (!current.IsConnected || tracked.HasUntrustedSessions)
+        {
+            return false;
+        }
+
+        if (!current.Devices.Any(d => string.Equals(d.DeviceId, tracked.DeviceId, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        var groupedSessions = SessionGroupingHelper.GroupAndSort(tracked.GetLastKnownRawSessions());
+        UpdateSnapshotFast(state =>
+        {
+            var updatedDevices = state.Devices.Select(d =>
+                string.Equals(d.DeviceId, tracked.DeviceId, StringComparison.OrdinalIgnoreCase)
+                    ? d with { Sessions = groupedSessions }
+                    : d).ToList();
+            return state with { Devices = updatedDevices };
+        });
+
+        return true;
+    }
+
+    private void ApplyScopedSessionVolumeUpdate(string deviceId, long deviceGeneration, string instanceId, float newVolume, bool newMute)
+    {
+        if (!TryResolveTrackedDeviceForScopedSession(deviceId, deviceGeneration, out var tracked) || tracked == null)
+        {
+            return;
+        }
+
+        if (!tracked.Sessions.ContainsKey(instanceId) ||
+            !tracked.TryGetLastKnownRawSession(instanceId, out var rawSnap))
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        tracked.SetLastKnownRawSession(instanceId, rawSnap with
+        {
+            Volume = SanitizeScalar(newVolume),
+            IsMuted = newMute,
+            IsVolumeAvailable = true,
+            IsMuteAvailable = true
+        });
+
+        if (!TryPublishDeviceSessionsScoped(tracked))
+        {
+            RebuildAllDevicesAndPublish();
+        }
+    }
+
+    private void ApplyScopedSessionDisplayNameUpdate(string deviceId, long deviceGeneration, string instanceId, string? newDisplayName)
+    {
+        if (!TryResolveTrackedDeviceForScopedSession(deviceId, deviceGeneration, out var tracked) || tracked == null)
+        {
+            return;
+        }
+
+        if (!tracked.Sessions.ContainsKey(instanceId) ||
+            !tracked.TryGetLastKnownRawSession(instanceId, out var rawSnap))
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        var procInfo = _processResolver.Resolve(rawSnap.ProcessId, newDisplayName, rawSnap.IsSystemSounds);
+        tracked.SetLastKnownRawSession(instanceId, rawSnap with { DisplayName = procInfo.DisplayName });
+
+        if (!TryPublishDeviceSessionsScoped(tracked))
+        {
+            RebuildAllDevicesAndPublish();
+        }
+    }
+
+    private void ApplyScopedSessionIconPathUpdate(string deviceId, long deviceGeneration, string instanceId, string? newIconPath)
+    {
+        if (!TryResolveTrackedDeviceForScopedSession(deviceId, deviceGeneration, out var tracked) || tracked == null)
+        {
+            return;
+        }
+
+        if (!tracked.Sessions.ContainsKey(instanceId) ||
+            !tracked.TryGetLastKnownRawSession(instanceId, out var rawSnap))
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        string? normalizedIcon = string.IsNullOrWhiteSpace(newIconPath) ? null : newIconPath;
+        tracked.SetLastKnownRawSession(instanceId, rawSnap with { IconPath = normalizedIcon });
+
+        if (!TryPublishDeviceSessionsScoped(tracked))
+        {
+            RebuildAllDevicesAndPublish();
+        }
+    }
+
+    private void ApplyScopedSessionGroupingParamUpdate(string deviceId, long deviceGeneration, string instanceId, Guid newGroupingParam)
+    {
+        if (!TryResolveTrackedDeviceForScopedSession(deviceId, deviceGeneration, out var tracked) || tracked == null)
+        {
+            return;
+        }
+
+        if (!tracked.Sessions.ContainsKey(instanceId) ||
+            !tracked.TryGetLastKnownRawSession(instanceId, out var rawSnap))
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        tracked.SetLastKnownRawSession(instanceId, rawSnap with { GroupingParam = newGroupingParam });
+
+        if (!TryPublishDeviceSessionsScoped(tracked))
+        {
+            RebuildAllDevicesAndPublish();
+        }
+    }
+
+    private void ApplyScopedSessionStateUpdate(string deviceId, long deviceGeneration, string instanceId, AudioSessionState newState)
+    {
+        if (!TryResolveTrackedDeviceForScopedSession(deviceId, deviceGeneration, out var tracked) || tracked == null)
+        {
+            return;
+        }
+
+        if (!tracked.Sessions.TryGetValue(instanceId, out var session) ||
+            !tracked.TryGetLastKnownRawSession(instanceId, out var rawSnap))
+        {
+            RebuildAllDevicesAndPublish();
+            return;
+        }
+
+        session.ConsecutiveStateReadFailures = 0;
+        tracked.SetLastKnownRawSession(instanceId, rawSnap with { State = (AudioSessionVisualState)newState });
+
+        if (!TryPublishDeviceSessionsScoped(tracked))
+        {
+            RebuildAllDevicesAndPublish();
+        }
+    }
+
+    private void ApplyScopedSessionRemoved(string deviceId, long deviceGeneration, string instanceId)
+    {
+        if (!TryResolveTrackedDeviceForScopedSession(deviceId, deviceGeneration, out var tracked) || tracked == null)
+        {
+            return;
+        }
+
+        bool removed = tracked.RemoveSessionAndRawSnapshot(instanceId);
+        if (!removed)
+        {
+            return;
+        }
+
+        if (!TryPublishDeviceSessionsScoped(tracked))
+        {
+            RebuildAllDevicesAndPublish();
+        }
+    }
+
+    private void ApplyScopedSessionCreated(TrackedDevice tracked, string instanceId, TrackedSession trackedSession)
+    {
+        var passContext = new RefreshPassContext();
+        bool built = tracked.TryBuildCreatedSessionScoped(
+            instanceId,
+            trackedSession,
+            _processResolver,
+            _policyConfigBridge,
+            passContext,
+            out bool removedAsExpired,
+            out bool isFatalError,
+            out int fatalHr);
+
+        if (isFatalError)
+        {
+            TriggerRecovery($"读取新音频会话状态中断 (0x{fatalHr:X8})");
+            return;
+        }
+
+        if (!built)
+        {
+            ScheduleDebouncedRefresh(60);
+            return;
+        }
+
+        if (removedAsExpired)
+        {
+            tracked.RemoveSessionAndRawSnapshot(instanceId);
+        }
+
+        if (!TryPublishDeviceSessionsScoped(tracked))
+        {
+            RebuildAllDevicesAndPublish();
         }
     }
 
@@ -1953,9 +2475,9 @@ public sealed class AudioEngine : IAudioEngine
 
         public int OnDefaultDeviceChanged(EDataFlow flow, ERole role, string? pwstrDefaultDeviceId)
         {
-            if (flow == EDataFlow.Render)
+            if (flow == EDataFlow.Render && (role == ERole.Multimedia || role == ERole.Communications))
             {
-                engine.ScheduleDebouncedRefresh(30);
+                engine.EnqueueScopedDefaultDeviceChanged(role, pwstrDefaultDeviceId);
             }
             return 0;
         }
@@ -1965,18 +2487,18 @@ public sealed class AudioEngine : IAudioEngine
             // L03: Match exact PROPERTYKEY (FmtId + Pid) for tracked device metadata
             if (CoreAudioGuids.IsTrackedDeviceProperty(key))
             {
-                engine.ScheduleDebouncedRefresh(120);
+                engine.EnqueueScopedDevicePropertyRefresh(pwstrDeviceId);
             }
             return 0;
         }
     }
 
-    private sealed class EndpointVolumeCallback(AudioEngine engine) : IAudioEndpointVolumeCallback
+    private sealed class EndpointVolumeCallback(AudioEngine engine, string deviceId, long deviceGeneration) : IAudioEndpointVolumeCallback
     {
         public int OnNotify(IntPtr pNotifyData)
         {
             // M01: First 16 bytes of AUDIO_VOLUME_NOTIFICATION_DATA is guidEventContext.
-            // Ignore self-originated volume/mute writes so slider dragging doesn't trigger full re-enumeration.
+            // Ignore self-originated volume/mute writes so slider dragging doesn't trigger redundant updates.
             if (pNotifyData != IntPtr.Zero)
             {
                 try
@@ -1989,11 +2511,11 @@ public sealed class AudioEngine : IAudioEngine
                 }
                 catch
                 {
-                    // Fall through to refresh
+                    // Fall through to scoped update
                 }
             }
 
-            engine.ScheduleDebouncedRefresh(25);
+            engine.EnqueueScopedDeviceVolumeUpdate(deviceId, deviceGeneration);
             return 0;
         }
     }
@@ -2016,18 +2538,21 @@ public sealed class AudioEngine : IAudioEngine
 
     private sealed class SessionEventsCallback(
         AudioEngine engine,
+        string deviceId,
+        long deviceGeneration,
+        string instanceId,
         Action? onDisconnected = null,
         Action? onExpired = null) : IAudioSessionEvents
     {
         public int OnDisplayNameChanged(string newDisplayName, IntPtr eventContext)
         {
-            engine.ScheduleDebouncedRefresh();
+            engine.EnqueueScopedSessionDisplayNameUpdate(deviceId, deviceGeneration, instanceId, newDisplayName);
             return 0;
         }
 
         public int OnIconPathChanged(string newIconPath, IntPtr eventContext)
         {
-            engine.ScheduleDebouncedRefresh();
+            engine.EnqueueScopedSessionIconPathUpdate(deviceId, deviceGeneration, instanceId, newIconPath);
             return 0;
         }
 
@@ -2037,7 +2562,7 @@ public sealed class AudioEngine : IAudioEngine
                 Marshal.PtrToStructure<Guid>(eventContext) == CoreAudioGuids.EventContext;
             if (!isSelfContext)
             {
-                engine.ScheduleDebouncedRefresh(30);
+                engine.EnqueueScopedSessionVolumeUpdate(deviceId, deviceGeneration, instanceId, newVolume, newMute);
             }
             return 0;
         }
@@ -2046,7 +2571,8 @@ public sealed class AudioEngine : IAudioEngine
 
         public int OnGroupingParamChanged(ref Guid newGroupingParam, IntPtr eventContext)
         {
-            engine.ScheduleDebouncedRefresh();
+            Guid updatedParam = newGroupingParam;
+            engine.EnqueueScopedSessionGroupingParamUpdate(deviceId, deviceGeneration, instanceId, updatedParam);
             return 0;
         }
 
@@ -2055,16 +2581,20 @@ public sealed class AudioEngine : IAudioEngine
             if (newState == AudioSessionState.Expired)
             {
                 onExpired?.Invoke();
+                engine.EnqueueScopedSessionRemoved(deviceId, deviceGeneration, instanceId);
+            }
+            else
+            {
+                engine.EnqueueScopedSessionStateUpdate(deviceId, deviceGeneration, instanceId, newState);
             }
 
-            engine.ScheduleDebouncedRefresh(60);
             return 0;
         }
 
         public int OnSessionDisconnected(AudioSessionDisconnectReason disconnectReason)
         {
             onDisconnected?.Invoke();
-            engine.ScheduleDebouncedRefresh(60);
+            engine.EnqueueScopedSessionRemoved(deviceId, deviceGeneration, instanceId);
             return 0;
         }
     }
@@ -2089,7 +2619,13 @@ public sealed class AudioEngine : IAudioEngine
 
         private SessionEventsCallback? _events;
 
-        public TrackedSession(IAudioSessionControl2 control, AudioEngine engine, bool isNotificationCreated = false)
+        public TrackedSession(
+            string deviceId,
+            long deviceGeneration,
+            string instanceId,
+            IAudioSessionControl2 control,
+            AudioEngine engine,
+            bool isNotificationCreated = false)
         {
             _engine = engine;
             Control = control;
@@ -2098,6 +2634,9 @@ public sealed class AudioEngine : IAudioEngine
             IsNotificationCreated = isNotificationCreated;
             _events = new SessionEventsCallback(
                 engine,
+                deviceId,
+                deviceGeneration,
+                instanceId,
                 onDisconnected: () => IsDisconnected = true,
                 onExpired: () => IsExpired = true);
             try
@@ -2173,6 +2712,18 @@ public sealed class AudioEngine : IAudioEngine
         private bool _sessionNotificationRegistered;
         private bool _endpointVolumeFaulted;
         private bool _sessionManagerFaulted;
+        private bool _propertiesLoaded;
+        private bool _propertiesDirty = true;
+        private string _cachedFriendlyName;
+        private string _cachedShortName;
+        private string _cachedDescription = string.Empty;
+        private string? _cachedIconPath;
+
+        public string FriendlyName => _cachedFriendlyName;
+        public string ShortName => _cachedShortName;
+        public string Description => _cachedDescription;
+        public string? IconPath => _cachedIconPath;
+        public bool HasUntrustedSessions => Sessions.Count != _lastKnownRawSessions.Count;
 
         public bool IsHealthy =>
             !_endpointVolumeFaulted &&
@@ -2190,6 +2741,189 @@ public sealed class AudioEngine : IAudioEngine
             Generation = generation;
             Device = device;
             _engine = engine;
+            _cachedFriendlyName = deviceId;
+            _cachedShortName = deviceId;
+        }
+
+        public void MarkPropertiesDirty() => _propertiesDirty = true;
+
+        public int RefreshPropertiesIfNeeded()
+        {
+            if (_propertiesLoaded && !_propertiesDirty)
+            {
+                return 0;
+            }
+
+            string friendlyName = DeviceId;
+            string shortName = DeviceId;
+            string description = string.Empty;
+            string? iconPath = null;
+
+            int hr = Device.OpenPropertyStore(ClsCtx.StgmRead, out var propStore);
+            if (hr == 0 && propStore != null)
+            {
+                try
+                {
+                    friendlyName = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceFriendlyName) ?? friendlyName;
+                    shortName = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceDesc) ?? friendlyName;
+                    description = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceInterfaceFriendlyName) ?? string.Empty;
+                    iconPath = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceClassIconPath);
+                }
+                finally
+                {
+                    _engine.ReleaseComObjectRaw(propStore);
+                }
+
+                _cachedFriendlyName = friendlyName;
+                _cachedShortName = shortName;
+                _cachedDescription = description;
+                _cachedIconPath = iconPath;
+                _propertiesLoaded = true;
+                _propertiesDirty = false;
+                return 0;
+            }
+
+            if (propStore != null)
+            {
+                _engine.ReleaseComObjectRaw(propStore);
+            }
+
+            if (!IsFatalAudioError(hr))
+            {
+                _propertiesLoaded = true;
+                _propertiesDirty = false;
+            }
+
+            return hr != 0 ? hr : EFail;
+        }
+
+        public bool TryGetLastKnownRawSession(string instanceId, out AudioSessionSnapshot snapshot) =>
+            _lastKnownRawSessions.TryGetValue(instanceId, out snapshot!);
+
+        public void SetLastKnownRawSession(string instanceId, AudioSessionSnapshot snapshot)
+        {
+            _lastKnownRawSessions[instanceId] = snapshot;
+        }
+
+        public bool RemoveSessionAndRawSnapshot(string instanceId)
+        {
+            bool removedRaw = _lastKnownRawSessions.Remove(instanceId);
+            bool removedSession = Sessions.Remove(instanceId, out var deadSession);
+            if (removedSession)
+            {
+                deadSession!.Dispose();
+            }
+
+            return removedRaw || removedSession;
+        }
+
+        public void UpdateLastKnownRawSessionsVolume(HashSet<string> idSet, float volume)
+        {
+            foreach (var instanceId in idSet)
+            {
+                if (_lastKnownRawSessions.TryGetValue(instanceId, out var raw))
+                {
+                    _lastKnownRawSessions[instanceId] = raw with { Volume = volume, IsVolumeAvailable = true };
+                }
+            }
+        }
+
+        public void UpdateLastKnownRawSessionsMute(HashSet<string> idSet, bool isMuted)
+        {
+            foreach (var instanceId in idSet)
+            {
+                if (_lastKnownRawSessions.TryGetValue(instanceId, out var raw))
+                {
+                    _lastKnownRawSessions[instanceId] = raw with { IsMuted = isMuted, IsMuteAvailable = true };
+                }
+            }
+        }
+
+        public IEnumerable<AudioSessionSnapshot> GetLastKnownRawSessions() => _lastKnownRawSessions.Values;
+
+        public bool TryBuildCreatedSessionScoped(
+            string instanceId,
+            TrackedSession trackedSession,
+            ProcessInfoResolver processResolver,
+            IAudioPolicyConfigBridge? policyBridge,
+            RefreshPassContext passContext,
+            out bool removedAsExpired,
+            out bool isFatalError,
+            out int fatalHr)
+        {
+            removedAsExpired = false;
+            isFatalError = false;
+            fatalHr = 0;
+
+            try
+            {
+                int stateHr = trackedSession.Control.GetState(out var state);
+                if (stateHr != 0)
+                {
+                    if (IsFatalAudioError(stateHr))
+                    {
+                        isFatalError = true;
+                        fatalHr = stateHr;
+                        return false;
+                    }
+
+                    if (IsDefiniteSessionTerminationError(stateHr))
+                    {
+                        removedAsExpired = true;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                if (state == AudioSessionState.Expired)
+                {
+                    removedAsExpired = true;
+                    return true;
+                }
+
+                trackedSession.ConsecutiveStateReadFailures = 0;
+                var activePids = new HashSet<int>();
+                var buildResult = BuildSingleSessionSnapshot(
+                    instanceId,
+                    trackedSession,
+                    state,
+                    processResolver,
+                    policyBridge,
+                    activePids,
+                    passContext);
+
+                if (buildResult.Status == SessionBuildStatus.ConfirmedTerminated)
+                {
+                    removedAsExpired = true;
+                    return true;
+                }
+
+                if (buildResult.Status == SessionBuildStatus.Success &&
+                    buildResult.Snapshot != null &&
+                    buildResult.CanStoreAsTrustedBaseline)
+                {
+                    _lastKnownRawSessions[instanceId] = buildResult.Snapshot;
+                    return true;
+                }
+
+                return false;
+            }
+            catch (COMException comEx) when (IsFatalAudioError(comEx.HResult))
+            {
+                isFatalError = true;
+                fatalHr = comEx.HResult;
+                return false;
+            }
+            catch (COMException comEx) when (IsDefiniteSessionTerminationError(comEx.HResult))
+            {
+                removedAsExpired = true;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static TrackedDevice Create(string deviceId, long generation, IMMDevice device, AudioEngine engine)
@@ -2215,7 +2949,7 @@ public sealed class AudioEngine : IAudioEngine
                 if (volObj is IAudioEndpointVolume vol)
                 {
                     EndpointVolume = vol;
-                    _volumeCallback = new EndpointVolumeCallback(_engine);
+                    _volumeCallback = new EndpointVolumeCallback(_engine, DeviceId, Generation);
                     try
                     {
                         if (EndpointVolume.RegisterControlChangeNotify(_volumeCallback) == 0)
@@ -2385,7 +3119,7 @@ public sealed class AudioEngine : IAudioEngine
                 bool callbackOnlyRepaired = false;
                 if (!_endpointVolumeFaulted && EndpointVolume != null && !_volumeCallbackRegistered)
                 {
-                    var cb = new EndpointVolumeCallback(_engine);
+                    var cb = new EndpointVolumeCallback(_engine, DeviceId, Generation);
                     try
                     {
                         if (EndpointVolume.RegisterControlChangeNotify(cb) == 0)
@@ -2460,7 +3194,7 @@ public sealed class AudioEngine : IAudioEngine
                                         retainOldVolOwnership = true;
                                     }
 
-                                    var candidateCb = new EndpointVolumeCallback(_engine);
+                                    var candidateCb = new EndpointVolumeCallback(_engine, DeviceId, Generation);
                                     nextCbRegistered = false;
                                     try
                                     {
@@ -2648,27 +3382,10 @@ public sealed class AudioEngine : IAudioEngine
             bool isDefaultCommunications,
             ProcessInfoResolver processResolver,
             IAudioPolicyConfigBridge? policyBridge,
-            HashSet<int> activePids)
+            HashSet<int> activePids,
+            RefreshPassContext passContext)
         {
-            string friendlyName = DeviceId;
-            string shortName = DeviceId;
-            string description = string.Empty;
-            string? iconPath = null;
-
-            if (Device.OpenPropertyStore(ClsCtx.StgmRead, out var propStore) == 0 && propStore != null)
-            {
-                try
-                {
-                    friendlyName = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceFriendlyName) ?? friendlyName;
-                    shortName = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceDesc) ?? friendlyName;
-                    description = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceInterfaceFriendlyName) ?? string.Empty;
-                    iconPath = ReadStringProp(propStore, CoreAudioGuids.PkeyDeviceClassIconPath);
-                }
-                finally
-                {
-                    _engine.ReleaseComObjectRaw(propStore);
-                }
-            }
+            RefreshPropertiesIfNeeded();
 
             // F8: Track volume and mute availability independently
             float volume = 0f;
@@ -2704,14 +3421,14 @@ public sealed class AudioEngine : IAudioEngine
                 }
             }
 
-            var sessionSnapshots = RefreshSessions(processResolver, policyBridge, activePids);
+            var sessionSnapshots = RefreshSessions(processResolver, policyBridge, activePids, passContext);
 
             return new AudioDeviceSnapshot(
                 DeviceId: DeviceId,
-                FriendlyName: friendlyName,
-                ShortName: shortName,
-                Description: description,
-                IconPath: iconPath,
+                FriendlyName: _cachedFriendlyName,
+                ShortName: _cachedShortName,
+                Description: _cachedDescription,
+                IconPath: _cachedIconPath,
                 Volume: volume,
                 IsMuted: isMuted,
                 IsDefaultMultimedia: isDefaultMultimedia,
@@ -2737,7 +3454,8 @@ public sealed class AudioEngine : IAudioEngine
         private List<AudioSessionSnapshot> RefreshSessions(
             ProcessInfoResolver processResolver,
             IAudioPolicyConfigBridge? policyBridge,
-            HashSet<int> activePids)
+            HashSet<int> activePids,
+            RefreshPassContext passContext)
         {
             var currentPassRawSnapshots = new Dictionary<string, AudioSessionSnapshot>(StringComparer.Ordinal);
             var seenInstanceIds = new HashSet<string>(StringComparer.Ordinal);
@@ -2832,7 +3550,7 @@ public sealed class AudioEngine : IAudioEngine
                                     }
                                     else
                                     {
-                                        trackedSession = new TrackedSession(control2, _engine);
+                                        trackedSession = new TrackedSession(DeviceId, Generation, instanceId, control2, _engine);
                                         ownsControl = false;
                                         Sessions[instanceId] = trackedSession;
                                     }
@@ -2843,7 +3561,8 @@ public sealed class AudioEngine : IAudioEngine
                                         state,
                                         processResolver,
                                         policyBridge,
-                                        activePids);
+                                        activePids,
+                                        passContext);
 
                                     if (buildResult.Status == SessionBuildStatus.ConfirmedTerminated)
                                     {
@@ -2944,7 +3663,8 @@ public sealed class AudioEngine : IAudioEngine
                                     state,
                                     processResolver,
                                     policyBridge,
-                                    activePids);
+                                    activePids,
+                                    passContext);
 
                                 if (buildResult.Status == SessionBuildStatus.ConfirmedTerminated)
                                 {
@@ -3188,7 +3908,8 @@ public sealed class AudioEngine : IAudioEngine
             AudioSessionState state,
             ProcessInfoResolver processResolver,
             IAudioPolicyConfigBridge? policyBridge,
-            HashSet<int> activePids)
+            HashSet<int> activePids,
+            RefreshPassContext passContext)
         {
             var ctrl = trackedSession.Control;
             int pidHr = ctrl.GetProcessId(out uint pid);
@@ -3290,7 +4011,22 @@ public sealed class AudioEngine : IAudioEngine
                 activePids.Add(processId);
             }
 
-            var procInfo = processResolver.Resolve(processId, rawDisplayName, isSystemSounds);
+            ResolvedProcessInfo procInfo;
+            if (isSystemSounds || processId <= 0)
+            {
+                procInfo = processResolver.Resolve(processId, rawDisplayName, isSystemSounds);
+            }
+            else
+            {
+                if (!passContext.ProcessInfoCache.TryGetValue(processId, out var baseProcInfo))
+                {
+                    baseProcInfo = processResolver.Resolve(processId, null, isSystemSounds: false);
+                    passContext.ProcessInfoCache[processId] = baseProcInfo;
+                }
+
+                procInfo = ProcessInfoResolver.ApplySessionDisplayName(baseProcInfo, rawDisplayName);
+            }
+
             // F3: Pin first reliably observed creation time; never overwrite on later refresh
             trackedSession.RecordObservedProcessCreationTime(procInfo.CreationTimeUtcTicks);
 
@@ -3306,7 +4042,12 @@ public sealed class AudioEngine : IAudioEngine
             string? persistedDeviceId = null;
             if (!isSystemSounds && !isMultiProcess && processId > 0 && policyBridge != null)
             {
-                var query = policyBridge.GetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, ERole.Multimedia);
+                if (!passContext.PersistedRouteCache.TryGetValue(pid, out var query))
+                {
+                    query = policyBridge.GetPersistedDefaultAudioEndpoint(pid, EDataFlow.Render, ERole.Multimedia);
+                    passContext.PersistedRouteCache[pid] = query;
+                }
+
                 routeState = query.State;
                 persistedDeviceId = query.DeviceId;
             }
