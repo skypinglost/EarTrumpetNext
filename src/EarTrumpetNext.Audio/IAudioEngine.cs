@@ -24,6 +24,8 @@ public interface IAudioEngine : IAsyncDisposable
         bool includeCommunications = true,
         IReadOnlyList<string>? expectedInstanceIds = null);
 
-    void SetPeakMeteringEnabled(bool enabled);
     void SetFlyoutVisible(bool visible);
+    // null samples all tracked meters. Empty explicitly requests silence.
+    void SetPeakMeterTargets(AudioPeakMeterTargets? targets);
+    void SetPeakMeteringEnabled(bool enabled);
 }
