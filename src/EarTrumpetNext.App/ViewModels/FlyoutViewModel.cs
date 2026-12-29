@@ -345,67 +345,20 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         }
 
         bool isRoutingSupported = snapshot.IsPerAppRoutingSupported;
-        var existingById = new Dictionary<string, AudioDeviceViewModel>(StringComparer.OrdinalIgnoreCase);
-        foreach (var dev in AllDevices)
-        {
-            existingById.TryAdd(dev.DeviceId, dev);
-        }
-        var incomingIds = new HashSet<string>(snapshot.Devices.Select(d => d.DeviceId), StringComparer.OrdinalIgnoreCase);
-
-        for (int i = AllDevices.Count - 1; i >= 0; i--)
-        {
-            if (!incomingIds.Contains(AllDevices[i].DeviceId))
-            {
-                AllDevices.RemoveAt(i);
-            }
-        }
-
-        int targetIndex = 0;
-        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < snapshot.Devices.Count; i++)
-        {
-            var snap = snapshot.Devices[i];
-            if (!seenIds.Add(snap.DeviceId))
-            {
-                if (existingById.TryGetValue(snap.DeviceId, out var dupExisting))
-                {
-                    dupExisting.UpdateFrom(snap, isRoutingSupported);
-                }
-                continue;
-            }
-
-            if (existingById.TryGetValue(snap.DeviceId, out var existing))
-            {
-                existing.UpdateFrom(snap, isRoutingSupported);
-                int currentIdx = AllDevices.IndexOf(existing);
-                if (currentIdx >= 0 && currentIdx != targetIndex && targetIndex < AllDevices.Count)
-                {
-                    AllDevices.Move(currentIdx, targetIndex);
-                }
-            }
-            else
-            {
-                var created = new AudioDeviceViewModel(
-                    snap,
-                    isRoutingSupported,
-                    _engine,
-                    _settings,
-                    _iconCache,
-                    ReportTransientError);
-
-                existingById[snap.DeviceId] = created;
-                if (targetIndex <= AllDevices.Count)
-                {
-                    AllDevices.Insert(targetIndex, created);
-                }
-                else
-                {
-                    AllDevices.Add(created);
-                }
-            }
-
-            targetIndex++;
-        }
+        KeyedCollectionReconciler.Reconcile(
+            AllDevices,
+            snapshot.Devices,
+            static dev => dev.DeviceId,
+            static snap => snap.DeviceId,
+            StringComparer.OrdinalIgnoreCase,
+            snap => new AudioDeviceViewModel(
+                snap,
+                isRoutingSupported,
+                _engine,
+                _settings,
+                _iconCache,
+                ReportTransientError),
+            (existing, snap) => existing.UpdateFrom(snap, isRoutingSupported));
 
         int hiddenCount = 0;
         var desiredVisible = new List<AudioDeviceViewModel>();
