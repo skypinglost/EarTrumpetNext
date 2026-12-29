@@ -24,5 +24,6 @@ public interface IAudioEngine : IAsyncDisposable
         bool includeCommunications = true,
         IReadOnlyList<string>? expectedInstanceIds = null);
 
+    void SetFlyoutVisible(bool visible);
     void SetPeakMeteringEnabled(bool enabled);
 }

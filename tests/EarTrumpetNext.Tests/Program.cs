@@ -73,6 +73,9 @@ internal static class Program
         Run("ThemeService: Coalesces preference dispatches, allows mid-reload follow-up, and guards Dispose", TestThemeServiceCoalescing);
         Run("ThemeService: ShouldReloadTheme forces initial apply, suppresses no-ops, and detects single-field changes", TestThemeServiceChangeDetection);
         Run("FlyoutWindow: Defers hidden backdrop updates until ShowFlyout and clears dirty flag on SourceInitialized", TestFlyoutWindowDeferredBackdropStateTransitions);
+        Run("AudioEngine: Retry delay doubles and caps without integer overflow", TestRetryDelayBackoff);
+        Run("AudioEngine: Hidden session callbacks release on the worker and wake on open", TestHiddenSessionCallbackGate);
+        Run("FlyoutViewModel: Hidden state changes apply only when opened", TestHiddenFlyoutDeferredRefresh);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -564,6 +567,100 @@ internal static class Program
         finally
         {
             engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestRetryDelayBackoff()
+    {
+        AssertEqual(250, AudioEngine.ComputeRetryDelayMs(1, 250));
+        AssertEqual(500, AudioEngine.ComputeRetryDelayMs(2, 250));
+        AssertEqual(1_000, AudioEngine.ComputeRetryDelayMs(3, 250));
+        AssertEqual(30_000, AudioEngine.ComputeRetryDelayMs(20, 250));
+        AssertEqual(30_000, AudioEngine.ComputeRetryDelayMs(2, int.MaxValue));
+        AssertEqual(0, AudioEngine.ComputeRetryDelayMs(1, 0));
+    }
+
+    private static void TestHiddenSessionCallbackGate()
+    {
+        var session = new FakeAudioSessionControl("hidden-inst", 7001, "Hidden player", Guid.NewGuid());
+        var manager = new FakeAudioSessionManager2();
+        manager.SetSessions(session);
+        var device = new FakeMMDevice("dev-hidden", sessionManager: manager);
+        var defaultDevice = new FakeMMDevice("dev-default");
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = "dev-default",
+            DefaultCommunicationsDeviceId = "dev-default"
+        };
+        enumerator.Devices.Add(device);
+        enumerator.Devices.Add(defaultDevice);
+
+        int releaseThreadId = 0;
+        int stateChanges = 0;
+        var released = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000,
+            onReleaseComObject: _ =>
+            {
+                releaseThreadId = Environment.CurrentManagedThreadId;
+                released.TrySetResult(true);
+            });
+        engine.StateChanged += (_, _) => Interlocked.Increment(ref stateChanges);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            int baselineStateChanges = Volatile.Read(ref stateChanges);
+            engine.SetFlyoutVisible(false);
+            manager.NotifySessionCreated(session);
+            device.EndpointVolume.NotifyExternalChange();
+            AssertTrue(released.Task.Wait(TimeSpan.FromSeconds(2)),
+                "Hidden OnSessionCreated must release the COM reference");
+            AssertTrue(releaseThreadId != Environment.CurrentManagedThreadId,
+                "Hidden OnSessionCreated release must run on the audio worker");
+            Thread.Sleep(100);
+            AssertEqual(baselineStateChanges, Volatile.Read(ref stateChanges),
+                "Hidden non-default callbacks must not rebuild immediately");
+
+            engine.SetFlyoutVisible(true);
+            AssertTrue(SpinWait.SpinUntil(
+                () => engine.CurrentState.Devices.Count == 2 &&
+                    engine.CurrentState.Devices.Any(d =>
+                        d.DeviceId == "dev-hidden" && d.Sessions.Count == 1),
+                TimeSpan.FromSeconds(2)),
+                "Opening the flyout must consume hidden dirty state");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestHiddenFlyoutDeferredRefresh()
+    {
+        var first = MakeState(false);
+        var secondSession = MakeSession("inst-2", 102, "Second", @"C:\second.exe", Guid.NewGuid());
+        var second = MakeState(false, secondSession);
+        var engine = new FakeAudioEngine(first);
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            vm.OnFlyoutClosed();
+            engine.RaiseStateChanged(second);
+            AssertEqual(0, vm.AllDevices[0].Sessions.Count,
+                "Hidden state changes must not rebuild device rows");
+
+            vm.OnFlyoutOpened();
+            AssertEqual(1, vm.AllDevices[0].Sessions.Count,
+                "Opening must apply the latest pending snapshot");
+            vm.Dispose();
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
         }
     }
 
@@ -2501,6 +2598,7 @@ internal static class Program
             => OnSetSessionMute != null ? OnSetSessionMute(isMuted) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> RouteProcessesToDeviceAsync(IReadOnlyList<int> processIds, string? targetDeviceId, bool includeCommunications = true, IReadOnlyList<string>? expectedInstanceIds = null) => Task.FromResult(NextCommandResult);
         public void SetPeakMeteringEnabled(bool enabled) { }
+        public void SetFlyoutVisible(bool visible) { }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
@@ -2697,6 +2795,20 @@ internal static class Program
 
         public int RegisterCount => Volatile.Read(ref _registerCount);
         public int ActiveCallbackCount { get { lock (_callbacks) return _callbacks.Count; } }
+
+        public void NotifyExternalChange()
+        {
+            IAudioEndpointVolumeCallback[] callbacks;
+            lock (_callbacks)
+            {
+                callbacks = _callbacks.ToArray();
+            }
+
+            foreach (var callback in callbacks)
+            {
+                callback.OnNotify(IntPtr.Zero);
+            }
+        }
 
         public int RegisterControlChangeNotify(IAudioEndpointVolumeCallback pNotify)
         {
