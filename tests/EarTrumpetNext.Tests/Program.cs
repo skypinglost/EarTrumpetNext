@@ -69,6 +69,10 @@ internal static class Program
         Run("R19: Device/Session mute failure rolls back UI IsMuted to snapshot and reports error", TestR19MuteFailureRollsBackUiAndReportsError);
         Run("R20: FlyoutViewModel/AudioDeviceViewModel tolerate duplicate keys and guard post-Dispose callbacks", TestR20DuplicateKeysAndDisposeCallbackGuards);
         Run("R21: SettingsService disk write failure rolls back Current and suppresses SettingsChanged", TestR21SettingsSaveFailureRollsBackAndSuppressesEvent);
+        Run("R22: FlyoutViewModel guards empty-state PropertyChanged notifications on snapshot reconciliation", TestGuardedFlyoutEmptyStateNotifications);
+        Run("R23: AudioDeviceViewModel guards HasSessions PropertyChanged notifications", TestGuardedDeviceHasSessionsNotifications);
+        Run("R24: AudioSessionViewModel guards CanRoute PropertyChanged notifications without duplicates", TestGuardedSessionCanRouteNotifications);
+        Run("R25: SessionGroupingHelper single-session fast path and single-pass multi-session/route aggregation", TestOptimizedSessionGroupingAndRouteAggregation);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -2216,6 +2220,285 @@ internal static class Program
         {
             TryDeleteDir(tempDir);
         }
+    }
+
+    private static void TestGuardedFlyoutEmptyStateNotifications()
+    {
+        var nonDefaultDev = new AudioDeviceSnapshot(
+            DeviceId: "dev-1",
+            FriendlyName: "Headphones",
+            ShortName: "Headphones",
+            Description: "Test Device",
+            IconPath: null,
+            Volume: 0.5f,
+            IsMuted: false,
+            IsDefaultMultimedia: false,
+            IsDefaultCommunications: false,
+            IsActive: true,
+            Sessions: Array.Empty<AudioSessionSnapshot>(),
+            IsVolumeAvailable: true);
+
+        var stateWithDevice = new AudioStateSnapshot(
+            Version: 1,
+            Timestamp: DateTimeOffset.UtcNow,
+            IsConnected: true,
+            ErrorMessage: null,
+            DefaultMultimediaDeviceId: null,
+            DefaultCommunicationsDeviceId: null,
+            Devices: new[] { nonDefaultDev },
+            IsPerAppRoutingSupported: true);
+
+        var engine = new FakeAudioEngine(stateWithDevice);
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            var changed = new List<string>();
+            vm.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName != null)
+                {
+                    changed.Add(e.PropertyName);
+                }
+            };
+
+            // 1. Unchanged snapshot emits zero empty-state notifications
+            vm.ApplySnapshot(stateWithDevice);
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.HasVisibleDevices)), "Unchanged snapshot must not notify HasVisibleDevices");
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.IsEmptyStateVisible)), "Unchanged snapshot must not notify IsEmptyStateVisible");
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.IsEmptyDueToHiddenDevices)), "Unchanged snapshot must not notify IsEmptyDueToHiddenDevices");
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.EmptyStateTitle)), "Unchanged snapshot must not notify EmptyStateTitle");
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.EmptyStateDescription)), "Unchanged snapshot must not notify EmptyStateDescription");
+
+            // 2. Hiding the sole device transitions visible -> empty due to hidden devices
+            settings.Current.HiddenDeviceIds.Add("dev-1");
+            changed.Clear();
+            vm.ApplySnapshot(stateWithDevice);
+            AssertTrue(!vm.HasVisibleDevices, "HasVisibleDevices should become false");
+            AssertTrue(vm.IsEmptyStateVisible, "IsEmptyStateVisible should become true");
+            AssertTrue(vm.IsEmptyDueToHiddenDevices, "IsEmptyDueToHiddenDevices should become true");
+            AssertEqual(1, changed.Count(p => p == nameof(FlyoutViewModel.HasVisibleDevices)), "HasVisibleDevices should notify once");
+            AssertEqual(1, changed.Count(p => p == nameof(FlyoutViewModel.IsEmptyStateVisible)), "IsEmptyStateVisible should notify once");
+            AssertTrue(changed.Contains(nameof(FlyoutViewModel.IsEmptyDueToHiddenDevices)), "IsEmptyDueToHiddenDevices should notify");
+            AssertTrue(changed.Contains(nameof(FlyoutViewModel.EmptyStateTitle)), "EmptyStateTitle should notify");
+            AssertTrue(changed.Contains(nameof(FlyoutViewModel.EmptyStateDescription)), "EmptyStateDescription should notify");
+
+            // 3. Repeated unchanged empty snapshot emits zero empty-state notifications
+            changed.Clear();
+            vm.ApplySnapshot(stateWithDevice);
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.HasVisibleDevices)), "Unchanged empty snapshot must not notify HasVisibleDevices");
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.IsEmptyStateVisible)), "Unchanged empty snapshot must not notify IsEmptyStateVisible");
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.IsEmptyDueToHiddenDevices)), "Unchanged empty snapshot must not notify IsEmptyDueToHiddenDevices");
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.EmptyStateTitle)), "Unchanged empty snapshot must not notify EmptyStateTitle");
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.EmptyStateDescription)), "Unchanged empty snapshot must not notify EmptyStateDescription");
+
+            // 4. IsConnected change while VisibleDevices stays empty still notifies EmptyStateTitle and EmptyStateDescription
+            var emptyDisconnected = stateWithDevice with { IsConnected = false, Devices = Array.Empty<AudioDeviceSnapshot>() };
+            vm.ApplySnapshot(emptyDisconnected);
+            changed.Clear();
+            var emptyConnected = emptyDisconnected with { IsConnected = true };
+            vm.ApplySnapshot(emptyConnected);
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.HasVisibleDevices)), "VisibleDevices remained empty");
+            AssertEqual(0, changed.Count(p => p == nameof(FlyoutViewModel.IsEmptyStateVisible)), "IsEmptyStateVisible remained true");
+            AssertEqual(1, changed.Count(p => p == nameof(FlyoutViewModel.EmptyStateTitle)), "EmptyStateTitle should notify once when IsConnected changes");
+            AssertEqual(1, changed.Count(p => p == nameof(FlyoutViewModel.EmptyStateDescription)), "EmptyStateDescription should notify once when IsConnected changes");
+            AssertEqual("未检测到可用播放设备", vm.EmptyStateTitle, "EmptyStateTitle should reflect connected empty state");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestGuardedDeviceHasSessionsNotifications()
+    {
+        var s1 = MakeSession("inst-1", 101, "App1", @"C:\app1.exe", Guid.Empty);
+        var s2 = MakeSession("inst-2", 102, "App2", @"C:\app2.exe", Guid.Empty);
+        var stateOne = MakeState(isRoutingSupported: true, s1);
+        var stateTwo = MakeState(isRoutingSupported: true, s1, s2);
+        var stateZero = MakeState(isRoutingSupported: true);
+
+        var engine = new FakeAudioEngine(stateOne);
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            var dev = vm.AllDevices[0];
+            int hasSessionsCount = 0;
+            dev.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(AudioDeviceViewModel.HasSessions))
+                {
+                    hasSessionsCount++;
+                }
+            };
+
+            // 1 -> 1 unchanged
+            dev.UpdateFrom(stateOne.Devices[0], true);
+            AssertEqual(0, hasSessionsCount, "1 -> 1 must not notify HasSessions");
+
+            // 1 -> 2 still has sessions
+            dev.UpdateFrom(stateTwo.Devices[0], true);
+            AssertEqual(0, hasSessionsCount, "1 -> 2 must not notify HasSessions");
+
+            // 2 -> 0 transitions true -> false
+            dev.UpdateFrom(stateZero.Devices[0], true);
+            AssertEqual(1, hasSessionsCount, "2 -> 0 must notify HasSessions once");
+            AssertTrue(!dev.HasSessions, "HasSessions should be false");
+
+            // 0 -> 0 unchanged
+            dev.UpdateFrom(stateZero.Devices[0], true);
+            AssertEqual(1, hasSessionsCount, "0 -> 0 must not notify HasSessions");
+
+            // 0 -> 1 transitions false -> true
+            dev.UpdateFrom(stateOne.Devices[0], true);
+            AssertEqual(2, hasSessionsCount, "0 -> 1 must notify HasSessions once");
+            AssertTrue(dev.HasSessions, "HasSessions should be true");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestGuardedSessionCanRouteNotifications()
+    {
+        var snap = MakeSession("inst-1", 200, "Player", @"C:\player.exe", Guid.Empty);
+        var engine = new FakeAudioEngine(MakeState(isRoutingSupported: true, snap));
+        var settings = CreateTempSettings(out var tempDir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            var session = vm.AllDevices[0].Sessions[0];
+            AssertTrue(session.CanRoute, "Initial CanRoute should be true");
+
+            int canRouteCount = 0;
+            session.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(AudioSessionViewModel.CanRoute))
+                {
+                    canRouteCount++;
+                }
+            };
+
+            // 1. Unchanged snapshot emits 0 CanRoute notifications
+            session.UpdateFrom(snap, isRoutingSupported: true);
+            AssertEqual(0, canRouteCount, "Unchanged snapshot must not notify CanRoute");
+
+            // 2. GroupedProcessIds.Count transitions positive -> 0 while routing support and IsSystemSounds stay constant
+            var noPidsSnap = snap with { GroupedProcessIds = Array.Empty<int>() };
+            session.UpdateFrom(noPidsSnap, isRoutingSupported: true);
+            AssertEqual(1, canRouteCount, "GroupedProcessIds empty transition must notify CanRoute once");
+            AssertTrue(!session.CanRoute, "CanRoute must be false when GroupedProcessIds is empty");
+
+            // Repeated empty PIDs emits 0 notifications
+            session.UpdateFrom(noPidsSnap, isRoutingSupported: true);
+            AssertEqual(1, canRouteCount, "Repeated empty GroupedProcessIds must not notify CanRoute");
+
+            // 3. GroupedProcessIds.Count transitions 0 -> positive
+            session.UpdateFrom(snap, isRoutingSupported: true);
+            AssertEqual(2, canRouteCount, "GroupedProcessIds positive transition must notify CanRoute once");
+            AssertTrue(session.CanRoute, "CanRoute must be true again");
+
+            // 4. IsSystemSounds flip notifies CanRoute exactly once (no duplicate from setter)
+            var sysSoundsSnap = snap with { IsSystemSounds = true };
+            session.UpdateFrom(sysSoundsSnap, isRoutingSupported: true);
+            AssertEqual(3, canRouteCount, "IsSystemSounds=true must notify CanRoute exactly once");
+            AssertTrue(!session.CanRoute, "CanRoute must be false for system sounds");
+
+            session.UpdateFrom(snap, isRoutingSupported: true);
+            AssertEqual(4, canRouteCount, "IsSystemSounds=false must notify CanRoute exactly once");
+            AssertTrue(session.CanRoute, "CanRoute must be true again");
+
+            // 5. Routing support flag flip notifies once; subsequent IsSystemSounds change while unsupported notifies 0 times
+            session.UpdateFrom(snap, isRoutingSupported: false);
+            AssertEqual(5, canRouteCount, "Disabling routing support must notify CanRoute once");
+            AssertTrue(!session.CanRoute, "CanRoute must be false when routing unsupported");
+
+            session.UpdateFrom(sysSoundsSnap, isRoutingSupported: false);
+            AssertEqual(5, canRouteCount, "IsSystemSounds change while routing unsupported must not notify CanRoute");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    private static void TestOptimizedSessionGroupingAndRouteAggregation()
+    {
+        // 1. Single-session fast path reuses single positive PID list and sanitizes edge cases
+        var single = MakeSession("inst-single", 500, "Solo", @"C:\solo.exe", Guid.Empty, volume: 1.5f, isMuted: true)
+            with { IsMuteAvailable = false };
+        var singleGrouped = SessionGroupingHelper.GroupAndSort(new[] { single });
+        AssertEqual(1, singleGrouped.Count, "Single session should produce 1 row");
+        AssertTrue(ReferenceEquals(single.GroupedProcessIds, singleGrouped[0].GroupedProcessIds),
+            "Single-session fast path should reuse single-positive-PID GroupedProcessIds without allocating a new list");
+        AssertEqual(1.0f, singleGrouped[0].Volume, "Single session volume should be sanitized");
+        AssertTrue(!singleGrouped[0].IsMuted, "Single session with IsMuteAvailable=false must not report muted");
+
+        var singleZeroPid = MakeSession("inst-zero", 0, "ZeroPid", @"C:\zero.exe", Guid.Empty)
+            with { GroupedProcessIds = new[] { 0, -5 } };
+        var singleZeroGrouped = SessionGroupingHelper.GroupAndSort(new[] { singleZeroPid });
+        AssertEqual(0, singleZeroGrouped[0].GroupedProcessIds.Count, "Non-positive PIDs should yield empty GroupedProcessIds");
+
+        var singleDupPids = MakeSession("inst-dup", 42, "DupPid", @"C:\dup.exe", Guid.Empty)
+            with { GroupedProcessIds = new[] { 0, 42, 42, -1 } };
+        var singleDupGrouped = SessionGroupingHelper.GroupAndSort(new[] { singleDupPids });
+        AssertEqual(1, singleDupGrouped[0].GroupedProcessIds.Count, "Duplicate/non-positive PIDs should deduplicate to 1 positive PID");
+        AssertEqual(42, singleDupGrouped[0].GroupedProcessIds[0], "Deduplicated PID should be 42");
+
+        // 2. Multi-session aggregation: ordering, volume precedence, mute availability, PID filtering
+        var m2 = MakeSession("inst-b", 202, "Browser", @"C:\browser.exe", Guid.Empty,
+            volume: 0.9f, isMuted: true, state: AudioSessionVisualState.Active,
+            routeState: PersistedRouteState.CustomDevice, persistedDeviceId: "dev-2");
+        var m1 = MakeSession("inst-a", 201, "Browser", @"C:\browser.exe", Guid.Empty,
+            volume: 0.4f, isMuted: false, state: AudioSessionVisualState.Active,
+            routeState: PersistedRouteState.CustomDevice, persistedDeviceId: "DEV-2")
+            with { IsMuteAvailable = false };
+        var m3 = MakeSession("inst-c", 203, "Browser", @"C:\browser.exe", Guid.Empty,
+            volume: 0.7f, isMuted: false, state: AudioSessionVisualState.Inactive,
+            routeState: PersistedRouteState.CustomDevice, persistedDeviceId: "dev-2")
+            with { IsMultiProcessSession = true, IsVolumeAvailable = false };
+
+        var multiGrouped = SessionGroupingHelper.GroupAndSort(new[] { m2, m3, m1 });
+        AssertEqual(1, multiGrouped.Count, "Same-EXE sessions should merge into 1 row");
+        var row = multiGrouped[0];
+        AssertEqual("inst-a", row.InstanceId, "Representative should be first active session by ordinal InstanceId");
+        AssertEqual(3, row.GroupedInstanceIds.Count, "All 3 instance IDs should be preserved");
+        AssertEqual("inst-a", row.GroupedInstanceIds[0], "GroupedInstanceIds should be sorted ordinally");
+        AssertEqual("inst-b", row.GroupedInstanceIds[1], "GroupedInstanceIds[1] should be inst-b");
+        AssertEqual("inst-c", row.GroupedInstanceIds[2], "GroupedInstanceIds[2] should be inst-c");
+        AssertEqual(2, row.GroupedProcessIds.Count, "Multi-process session PID must be excluded");
+        AssertEqual(201, row.GroupedProcessIds[0], "First PID should come from inst-a");
+        AssertEqual(202, row.GroupedProcessIds[1], "Second PID should come from inst-b");
+        AssertTrue(row.HasMixedVolume, "0.9 - 0.4 > 0.015 should set HasMixedVolume");
+        AssertEqual(0.4f, row.Volume, "Active mute-unknown member (0.4) should be preferred over active muted member (0.9)");
+        AssertTrue(!row.IsMuted, "Unreadable mute member must prevent group from reporting muted");
+        AssertTrue(row.HasMixedMute, "Readable muted + unreadable member should set HasMixedMute");
+        AssertTrue(!row.IsMultiProcessSession, "Group with normal members must not be marked IsMultiProcessSession");
+        AssertEqual(PersistedRouteState.CustomDevice, row.RouteState, "Case-insensitive matching custom devices should stay CustomDevice");
+        AssertEqual("DEV-2", row.PersistedDeviceId, "First custom device ID (in ordinal InstanceId order) should be preserved");
+
+        // 3. AggregateRouteState edge cases
+        var emptyRoute = SessionGroupingHelper.AggregateRouteState(Array.Empty<AudioSessionSnapshot>());
+        AssertEqual(PersistedRouteState.Unknown, emptyRoute.State, "Empty input must return Unknown");
+        AssertEqual((string?)null, emptyRoute.DeviceId, "Empty input must return null DeviceId");
+
+        var rUnknown = MakeSession("r1", 1, "A", @"C:\a.exe", Guid.Empty, routeState: PersistedRouteState.Unknown);
+        var rDefault = MakeSession("r2", 2, "A", @"C:\a.exe", Guid.Empty, routeState: PersistedRouteState.SystemDefault);
+        var rCustom1 = MakeSession("r3", 3, "A", @"C:\a.exe", Guid.Empty, routeState: PersistedRouteState.CustomDevice, persistedDeviceId: "dev-A");
+        var rCustom2 = MakeSession("r4", 4, "A", @"C:\a.exe", Guid.Empty, routeState: PersistedRouteState.CustomDevice, persistedDeviceId: "dev-B");
+
+        AssertEqual((PersistedRouteState.Unknown, (string?)null),
+            SessionGroupingHelper.AggregateRouteState(new[] { rUnknown }), "All unknown -> Unknown");
+        AssertEqual((PersistedRouteState.SystemDefault, (string?)null),
+            SessionGroupingHelper.AggregateRouteState(new[] { rDefault }), "All default -> SystemDefault");
+        AssertEqual((PersistedRouteState.Mixed, "dev-A"),
+            SessionGroupingHelper.AggregateRouteState(new[] { rCustom1, rCustom2 }), "Distinct custom devices -> Mixed with first device");
+        AssertEqual((PersistedRouteState.Mixed, "dev-A"),
+            SessionGroupingHelper.AggregateRouteState(new[] { rUnknown, rCustom1 }), "Partial unknown + custom -> Mixed with first device");
+        AssertEqual((PersistedRouteState.Mixed, (string?)null),
+            SessionGroupingHelper.AggregateRouteState(new[] { rUnknown, rDefault }), "Partial unknown + default -> Mixed with null device");
     }
 
     private static SettingsService CreateTempSettings(out string tempDir) => CreateTempSettings(out tempDir, out _);

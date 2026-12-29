@@ -425,6 +425,12 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
         HiddenDeviceCount = hiddenCount;
 
+        bool prevHasVisibleDevices = HasVisibleDevices;
+        bool prevIsEmptyStateVisible = IsEmptyStateVisible;
+        bool prevIsEmptyDueToHiddenDevices = IsEmptyDueToHiddenDevices;
+        string prevEmptyStateTitle = EmptyStateTitle;
+        string prevEmptyStateDescription = EmptyStateDescription;
+
         // Reconcile VisibleDevices in-place
         for (int i = VisibleDevices.Count - 1; i >= 0; i--)
         {
@@ -448,11 +454,26 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
             }
         }
 
-        OnPropertyChanged(nameof(HasVisibleDevices));
-        OnPropertyChanged(nameof(IsEmptyStateVisible));
-        OnPropertyChanged(nameof(IsEmptyDueToHiddenDevices));
-        OnPropertyChanged(nameof(EmptyStateTitle));
-        OnPropertyChanged(nameof(EmptyStateDescription));
+        if (HasVisibleDevices != prevHasVisibleDevices)
+        {
+            OnPropertyChanged(nameof(HasVisibleDevices));
+        }
+        if (IsEmptyStateVisible != prevIsEmptyStateVisible)
+        {
+            OnPropertyChanged(nameof(IsEmptyStateVisible));
+        }
+        if (IsEmptyDueToHiddenDevices != prevIsEmptyDueToHiddenDevices)
+        {
+            OnPropertyChanged(nameof(IsEmptyDueToHiddenDevices));
+        }
+        if (!string.Equals(EmptyStateTitle, prevEmptyStateTitle, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(EmptyStateTitle));
+        }
+        if (!string.Equals(EmptyStateDescription, prevEmptyStateDescription, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(EmptyStateDescription));
+        }
     }
 
     private static void OpenWindowsSoundSettings()

@@ -307,6 +307,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
 
     private void ReconcileSessions(IReadOnlyList<AudioSessionSnapshot> incoming, bool isRoutingSupported)
     {
+        bool hadSessions = HasSessions;
         bool showInactive = _settings.Current.ShowInactiveSessions;
         var filtered = showInactive
             ? incoming
@@ -380,7 +381,10 @@ public sealed class AudioDeviceViewModel : ObservableObject
             targetIndex++;
         }
 
-        OnPropertyChanged(nameof(HasSessions));
+        if (HasSessions != hadSessions)
+        {
+            OnPropertyChanged(nameof(HasSessions));
+        }
     }
 
     public void ApplyPeaks(AudioPeakSnapshot peaks)

@@ -97,13 +97,7 @@ public sealed class AudioSessionViewModel : ObservableObject
     public bool IsSystemSounds
     {
         get => _isSystemSounds;
-        private set
-        {
-            if (SetProperty(ref _isSystemSounds, value))
-            {
-                OnPropertyChanged(nameof(CanRoute));
-            }
-        }
+        private set => SetProperty(ref _isSystemSounds, value);
     }
 
     public bool CanRoute => _isRoutingSupported && !IsSystemSounds && GroupedProcessIds.Count > 0;
@@ -309,6 +303,8 @@ public sealed class AudioSessionViewModel : ObservableObject
 
     public void UpdateFrom(AudioSessionSnapshot snapshot, bool isRoutingSupported)
     {
+        bool prevCanRoute = CanRoute;
+
         InstanceId = snapshot.InstanceId;
         DeviceId = snapshot.DeviceId;
         ProcessId = snapshot.ProcessId;
@@ -329,7 +325,10 @@ public sealed class AudioSessionViewModel : ObservableObject
         {
             _isRoutingSupported = isRoutingSupported;
         }
-        OnPropertyChanged(nameof(CanRoute));
+        if (CanRoute != prevCanRoute)
+        {
+            OnPropertyChanged(nameof(CanRoute));
+        }
 
         if (!string.Equals(_executablePath, snapshot.ExecutablePath, StringComparison.OrdinalIgnoreCase))
         {
