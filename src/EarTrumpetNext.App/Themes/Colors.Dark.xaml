@@ -1,53 +1,56 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:po="http://schemas.microsoft.com/winfx/2006/xaml/presentation/options"
+                    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                    mc:Ignorable="po">
     <!-- Subtle tint overlay on top of native Win11 Acrylic -->
-    <SolidColorBrush x:Key="SurfaceTintBrush" Color="#40202020"/>
-    <SolidColorBrush x:Key="WindowFallbackBackgroundBrush" Color="#202020"/>
+    <SolidColorBrush x:Key="SurfaceTintBrush" Color="#40202020" po:Freeze="True"/>
+    <SolidColorBrush x:Key="WindowFallbackBackgroundBrush" Color="#202020" po:Freeze="True"/>
 
-    <SolidColorBrush x:Key="CardBackgroundBrush" Color="#14FFFFFF"/>
-    <SolidColorBrush x:Key="CardBorderBrush" Color="#1EFFFFFF"/>
-    <SolidColorBrush x:Key="SubtleButtonHoverBrush" Color="#18FFFFFF"/>
-    <SolidColorBrush x:Key="SubtleButtonPressedBrush" Color="#10FFFFFF"/>
-    <SolidColorBrush x:Key="DividerBrush" Color="#1AFFFFFF"/>
+    <SolidColorBrush x:Key="CardBackgroundBrush" Color="#14FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="CardBorderBrush" Color="#1EFFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SubtleButtonHoverBrush" Color="#18FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SubtleButtonPressedBrush" Color="#10FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="DividerBrush" Color="#1AFFFFFF" po:Freeze="True"/>
 
-    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#FFFFFF"/>
-    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#C8FFFFFF"/>
-    <SolidColorBrush x:Key="TextTertiaryBrush" Color="#9EFFFFFF"/>
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#C8FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="TextTertiaryBrush" Color="#9EFFFFFF" po:Freeze="True"/>
 
     <!-- Non-text UI controls >= 3:1 against dark card surface (#313131) -->
-    <SolidColorBrush x:Key="SliderTrackBrush" Color="#66FFFFFF"/>
-    <SolidColorBrush x:Key="SliderMutedFillBrush" Color="#75FFFFFF"/>
-    <SolidColorBrush x:Key="PeakMeterBrush" Color="#8860CDFF"/>
-    <SolidColorBrush x:Key="ThumbOuterBrush" Color="#454545"/>
-    <SolidColorBrush x:Key="ThumbBorderBrush" Color="#42FFFFFF"/>
+    <SolidColorBrush x:Key="SliderTrackBrush" Color="#66FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SliderMutedFillBrush" Color="#75FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="PeakMeterBrush" Color="#8860CDFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ThumbOuterBrush" Color="#454545" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ThumbBorderBrush" Color="#42FFFFFF" po:Freeze="True"/>
 
-    <SolidColorBrush x:Key="AccentBrush" Color="#60CDFF"/>
-    <SolidColorBrush x:Key="AccentHoverBrush" Color="#7DD8FF"/>
-    <SolidColorBrush x:Key="AccentSubtleBrush" Color="#2E60CDFF"/>
+    <SolidColorBrush x:Key="AccentBrush" Color="#60CDFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#7DD8FF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="AccentSubtleBrush" Color="#2E60CDFF" po:Freeze="True"/>
 
     <!-- ToggleSwitch tokens -->
-    <SolidColorBrush x:Key="SwitchOffBorderBrush" Color="#9EFFFFFF"/>
-    <SolidColorBrush x:Key="SwitchOffKnobBrush" Color="#D6FFFFFF"/>
-    <SolidColorBrush x:Key="SwitchOnKnobBrush" Color="#1A1A1A"/>
+    <SolidColorBrush x:Key="SwitchOffBorderBrush" Color="#9EFFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SwitchOffKnobBrush" Color="#D6FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SwitchOnKnobBrush" Color="#1A1A1A" po:Freeze="True"/>
 
     <!-- Keyboard focus ring (high contrast inner stroke) -->
-    <SolidColorBrush x:Key="FocusRingBrush" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="FocusRingBrush" Color="#FFFFFF" po:Freeze="True"/>
 
     <!-- Semantic badges & status banners -->
-    <SolidColorBrush x:Key="MutedBadgeBrush" Color="#D9383A"/>
-    <SolidColorBrush x:Key="MutedBadgeBorderBrush" Color="#2D2D2D"/>
-    <SolidColorBrush x:Key="NeutralBadgeBackgroundBrush" Color="#24FFFFFF"/>
-    <SolidColorBrush x:Key="WarningBadgeBackgroundBrush" Color="#38F5A623"/>
-    <SolidColorBrush x:Key="WarningBadgeForegroundBrush" Color="#FFD166"/>
+    <SolidColorBrush x:Key="MutedBadgeBrush" Color="#D9383A" po:Freeze="True"/>
+    <SolidColorBrush x:Key="MutedBadgeBorderBrush" Color="#2D2D2D" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NeutralBadgeBackgroundBrush" Color="#24FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="WarningBadgeBackgroundBrush" Color="#38F5A623" po:Freeze="True"/>
+    <SolidColorBrush x:Key="WarningBadgeForegroundBrush" Color="#FFD166" po:Freeze="True"/>
 
-    <SolidColorBrush x:Key="ErrorBannerBackgroundBrush" Color="#30D9383A"/>
-    <SolidColorBrush x:Key="ErrorBannerBorderBrush" Color="#80FF787A"/>
-    <SolidColorBrush x:Key="ErrorBannerIconBrush" Color="#FF8A8C"/>
-    <SolidColorBrush x:Key="InfoBannerBackgroundBrush" Color="#2860CDFF"/>
-    <SolidColorBrush x:Key="InfoBannerBorderBrush" Color="#6660CDFF"/>
+    <SolidColorBrush x:Key="ErrorBannerBackgroundBrush" Color="#30D9383A" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ErrorBannerBorderBrush" Color="#80FF787A" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ErrorBannerIconBrush" Color="#FF8A8C" po:Freeze="True"/>
+    <SolidColorBrush x:Key="InfoBannerBackgroundBrush" Color="#2860CDFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="InfoBannerBorderBrush" Color="#6660CDFF" po:Freeze="True"/>
 
     <!-- Elevated menu surface (lighter than #313131 card surface) -->
-    <SolidColorBrush x:Key="MenuBackgroundBrush" Color="#383838"/>
-    <SolidColorBrush x:Key="MenuBorderBrush" Color="#33FFFFFF"/>
-    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#70FFFFFF"/>
+    <SolidColorBrush x:Key="MenuBackgroundBrush" Color="#383838" po:Freeze="True"/>
+    <SolidColorBrush x:Key="MenuBorderBrush" Color="#33FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#70FFFFFF" po:Freeze="True"/>
 </ResourceDictionary>
