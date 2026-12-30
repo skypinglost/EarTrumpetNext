@@ -70,6 +70,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
         {
             if (SetProperty(ref _isExpanded, value))
             {
+                OnPropertyChanged(nameof(ExpandedSessions));
                 OnPropertyChanged(nameof(ExpandGlyph));
                 OnPropertyChanged(nameof(ExpandToolTip));
                 OnPropertyChanged(nameof(ExpandAutomationName));
@@ -200,6 +201,8 @@ public sealed class AudioDeviceViewModel : ObservableObject
         _lastCompletedVolumePushSequence < _volumePushSequence;
 
     public ObservableCollection<AudioSessionViewModel> Sessions { get; } = new();
+
+    public ObservableCollection<AudioSessionViewModel>? ExpandedSessions => IsExpanded ? Sessions : null;
 
     public bool HasSessions => Sessions.Count > 0;
 

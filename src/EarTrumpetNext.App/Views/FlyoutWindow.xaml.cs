@@ -19,9 +19,12 @@ public partial class FlyoutWindow : Window
     private int _openContextMenuCount;
     private bool _allowClose;
     private bool _isPreWarming;
+    private bool _isOpening;
     private bool _isPositioning;
     private bool _backdropDirty;
     private IntPtr _anchorMonitor;
+    private double _lastPositionedWidth = double.NaN;
+    private double _lastPositionedHeight = double.NaN;
 
     public FlyoutWindow(FlyoutViewModel viewModel, ThemeService themeService)
     {
@@ -39,7 +42,7 @@ public partial class FlyoutWindow : Window
         };
         SizeChanged += (_, _) =>
         {
-            if (IsVisible && !_isPreWarming)
+            if (ShouldRepositionOnSizeChanged(IsVisible, _isPreWarming, _isOpening))
             {
                 PositionNearTrayGuarded();
             }
@@ -101,6 +104,34 @@ public partial class FlyoutWindow : Window
     internal static void MarkBackdropAppliedOnSourceInitialized(ref bool backdropDirty)
     {
         backdropDirty = false;
+    }
+
+    internal static bool ShouldRepositionOnSizeChanged(bool isVisible, bool isPreWarming, bool isOpening)
+    {
+        return isVisible && !isPreWarming && !isOpening;
+    }
+
+    internal static bool ShouldRepositionAfterShow(
+        bool isVisible,
+        double actualWidth,
+        double actualHeight,
+        double lastPositionedWidth,
+        double lastPositionedHeight)
+    {
+        if (!isVisible)
+        {
+            return false;
+        }
+
+        if (!double.IsFinite(lastPositionedWidth) || !double.IsFinite(lastPositionedHeight) ||
+            !double.IsFinite(actualWidth) || !double.IsFinite(actualHeight) ||
+            actualWidth <= 0 || actualHeight <= 0)
+        {
+            return true;
+        }
+
+        return Math.Abs(actualWidth - lastPositionedWidth) > 0.5 ||
+               Math.Abs(actualHeight - lastPositionedHeight) > 0.5;
     }
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
@@ -171,33 +202,48 @@ public partial class FlyoutWindow : Window
 
     public void ShowFlyout()
     {
-        _anchorMonitor = FlyoutPositioner.CaptureAnchorMonitor();
-        _viewModel.OnFlyoutOpened();
-        UpdateLayout();
-        PositionNearTrayGuarded();
-        if (ConsumePendingBackdropUpdate(ref _backdropDirty))
+        _isOpening = true;
+        try
         {
-            _themeService.ApplyWindowBackdrop(this);
+            _anchorMonitor = FlyoutPositioner.CaptureAnchorMonitor();
+            _viewModel.OnFlyoutOpened();
+            FlyoutPositioner.ApplyMonitorLayoutBounds(this, _anchorMonitor);
+            UpdateLayout();
+            PositionNearTrayGuarded(applyLayoutBounds: false);
+            if (ConsumePendingBackdropUpdate(ref _backdropDirty))
+            {
+                _themeService.ApplyWindowBackdrop(this);
+            }
+            Show();
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                SetForegroundWindow(hwnd);
+            }
+            Activate();
+            Focus();
         }
-        Show();
-        IntPtr hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd != IntPtr.Zero)
+        finally
         {
-            SetForegroundWindow(hwnd);
+            _isOpening = false;
         }
-        Activate();
-        Focus();
-        // Reposition once layout pass finishes so dynamic height aligns cleanly with taskbar
+
+        // Reposition only if rendered dimensions diverged from the pre-Show positioned bounds
         Dispatcher.BeginInvoke(() =>
         {
-            if (IsVisible)
+            if (ShouldRepositionAfterShow(
+                IsVisible,
+                ActualWidth,
+                ActualHeight,
+                _lastPositionedWidth,
+                _lastPositionedHeight))
             {
                 PositionNearTrayGuarded();
             }
         });
     }
 
-    private void PositionNearTrayGuarded()
+    private void PositionNearTrayGuarded(bool applyLayoutBounds = true)
     {
         if (_isPositioning)
         {
@@ -207,7 +253,11 @@ public partial class FlyoutWindow : Window
         _isPositioning = true;
         try
         {
-            FlyoutPositioner.PositionNearTray(this, _anchorMonitor);
+            if (FlyoutPositioner.PositionNearTray(this, _anchorMonitor, applyLayoutBounds))
+            {
+                _lastPositionedWidth = ActualWidth > 0 ? ActualWidth : double.NaN;
+                _lastPositionedHeight = ActualHeight > 0 ? ActualHeight : double.NaN;
+            }
         }
         finally
         {
@@ -222,6 +272,8 @@ public partial class FlyoutWindow : Window
             return;
         }
 
+        _lastPositionedWidth = double.NaN;
+        _lastPositionedHeight = double.NaN;
         Hide();
         _viewModel.OnFlyoutClosed();
     }
