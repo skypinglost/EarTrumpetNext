@@ -87,6 +87,7 @@ internal static class Program
         Run("AudioEngine: Empty targets, unrestricted sampling and silent frames", TestPeakFrames);
         Run("PeakLevel: Quantized changes and exact zero", TestPeakQuantization);
         Run("FlyoutViewModel: Meter targets follow visible, active rows", TestFlyoutPeakTargets);
+        Run("TrayIconService: IconHandleCache reuses 8 state handles, retries zero handles, and disposes idempotently", TestTrayIconHandleCache);
 
         Console.WriteLine();
         Console.WriteLine($"Tests finished: {_passed} passed, {_failed} failed.");
@@ -138,6 +139,92 @@ internal static class Program
         int endpointsOffset = Marshal.OffsetOf<TrayIconService.BitmapV5Header>(nameof(TrayIconService.BitmapV5Header.BEndpoints)).ToInt32();
         AssertEqual(124, size, "BITMAPV5HEADER struct size");
         AssertEqual(60, endpointsOffset, "BITMAPV5HEADER.bV5Endpoints offset");
+    }
+
+    private static void TestTrayIconHandleCache()
+    {
+        var createdKeys = new List<(int Bucket, bool IsLight)>();
+        var destroyedHandles = new List<IntPtr>();
+        var expectedHandles = new Dictionary<(int Bucket, bool IsLight), IntPtr>();
+        int nextHandle = 100;
+        bool failNextBucket2Light = true;
+
+        var cache = new TrayIconService.IconHandleCache(
+            createIcon: (bucket, isLight) =>
+            {
+                createdKeys.Add((bucket, isLight));
+                if (bucket == 2 && isLight && failNextBucket2Light)
+                {
+                    failNextBucket2Light = false;
+                    return IntPtr.Zero;
+                }
+
+                return new IntPtr(nextHandle++);
+            },
+            destroyIcon: handle => destroyedHandles.Add(handle));
+
+        // Failed creation must return IntPtr.Zero and not be cached
+        AssertEqual(IntPtr.Zero, cache.GetOrCreate(2, isLightTaskbar: true), "Initial failed creation should return IntPtr.Zero");
+        AssertEqual(1, createdKeys.Count, "Failed creation should invoke creator once");
+
+        // All 8 (bucket, isLightTaskbar) combinations should map to unique slots and handles
+        var seenIndices = new HashSet<int>();
+        foreach (bool isLight in new[] { false, true })
+        {
+            for (int bucket = 0; bucket < 4; bucket++)
+            {
+                int slot = TrayIconService.IconHandleCache.GetSlotIndex(bucket, isLight);
+                AssertTrue(seenIndices.Add(slot), $"Slot index {slot} should be unique");
+
+                IntPtr handle = cache.GetOrCreate(bucket, isLight);
+                AssertTrue(handle != IntPtr.Zero, $"Handle for bucket {bucket} (light={isLight}) should be non-zero");
+                expectedHandles[(bucket, isLight)] = handle;
+            }
+        }
+
+        AssertEqual(8, seenIndices.Count, "All 8 slots should be covered");
+        AssertEqual(8, expectedHandles.Values.Distinct().Count(), "All 8 keys should produce distinct handles");
+        AssertEqual(9, createdKeys.Count, "1 initial failure + 8 successful creations");
+
+        // Cache hits should reuse existing handles without invoking creator again
+        foreach (var ((bucket, isLight), expectedHandle) in expectedHandles)
+        {
+            AssertEqual(expectedHandle, cache.GetOrCreate(bucket, isLight), $"Cache hit for bucket {bucket} (light={isLight})");
+        }
+        AssertEqual(9, createdKeys.Count, "Cache hits must not invoke creator");
+        AssertEqual(0, destroyedHandles.Count, "Switching handles must not destroy cached icons before Dispose");
+
+        // Out-of-range buckets should throw ArgumentOutOfRangeException
+        foreach (int invalidBucket in new[] { -1, 4 })
+        {
+            bool threw = false;
+            try
+            {
+                cache.GetOrCreate(invalidBucket, isLightTaskbar: false);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                threw = true;
+            }
+            AssertTrue(threw, $"Bucket {invalidBucket} should throw ArgumentOutOfRangeException");
+        }
+
+        // First Dispose destroys each cached handle once; second Dispose is idempotent
+        cache.Dispose();
+        AssertEqual(8, destroyedHandles.Count, "Dispose should destroy all 8 cached handles");
+        AssertTrue(destroyedHandles.All(h => h != IntPtr.Zero), "Dispose must never destroy IntPtr.Zero");
+        AssertEqual(8, destroyedHandles.Distinct().Count(), "Each cached handle should be destroyed once");
+        foreach (IntPtr expected in expectedHandles.Values)
+        {
+            AssertTrue(destroyedHandles.Contains(expected), $"Expected handle {expected} to be destroyed");
+        }
+
+        cache.Dispose();
+        AssertEqual(8, destroyedHandles.Count, "Repeated Dispose must not double-destroy handles");
+
+        // Post-dispose lookups return IntPtr.Zero without creating new handles
+        AssertEqual(IntPtr.Zero, cache.GetOrCreate(0, isLightTaskbar: false), "GetOrCreate after Dispose should return IntPtr.Zero");
+        AssertEqual(9, createdKeys.Count, "GetOrCreate after Dispose must not invoke creator");
     }
 
     private static void TestPropertyKeyMatching()
