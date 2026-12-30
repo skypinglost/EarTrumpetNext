@@ -17,6 +17,7 @@ public sealed class AudioEngine : IAudioEngine
 {
     private const int DebounceMs = 75;
     private const int PeakIntervalMs = 33; // ~30 fps when flyout is open
+    private const float PeakChangeEpsilon = 0.002f;
     private const int UnregisteredSessionPollMs = 1500;
     private const int BaseReconnectDelayMs = 400;
     private const int MaxReconnectDelayMs = 30_000;
@@ -55,6 +56,7 @@ public sealed class AudioEngine : IAudioEngine
     private Timer? _debounceTimer;
     private long _debounceDueTick;
     private Timer? _peakTimer;
+    private bool _peakTimerRunning;
     private Timer? _reconnectTimer;
 
     private volatile bool _peakMeteringEnabled;
@@ -66,6 +68,7 @@ public sealed class AudioEngine : IAudioEngine
     private long _deviceEventSeq;
     private int _reconnectAttempt;
     private int _peakSampleQueued;
+    private long _peakSampleTicks;
     private int _refreshQueued;
     private int _flyoutVisible = 1;
     private int _hiddenDirty;
@@ -855,7 +858,40 @@ public sealed class AudioEngine : IAudioEngine
             : ProcessInfoResolver.TryGetProcessCreationTime(processId);
     }
 
-    public void SetPeakMeterTargets(AudioPeakMeterTargets? targets) => _peakMeterTargets = targets;
+    internal bool IsPeakTimerRunning
+    {
+        get
+        {
+            lock (_timerLock)
+            {
+                return _peakTimerRunning;
+            }
+        }
+    }
+
+    internal long PeakSampleTickCount => Interlocked.Read(ref _peakSampleTicks);
+
+    public void SetPeakMeterTargets(AudioPeakMeterTargets? targets)
+    {
+        bool shouldPostClear;
+        lock (_timerLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            bool wasRunning = _peakTimerRunning;
+            _peakMeterTargets = targets;
+            UpdatePeakTimerStateLocked();
+            shouldPostClear = wasRunning && !_peakTimerRunning && _peakMeteringEnabled;
+        }
+
+        if (shouldPostClear)
+        {
+            PostSamplePeaks();
+        }
+    }
 
     public void SetPeakMeteringEnabled(bool enabled)
     {
@@ -867,17 +903,32 @@ public sealed class AudioEngine : IAudioEngine
             }
 
             _peakMeteringEnabled = enabled;
-            if (enabled)
+            if (!enabled)
             {
-                _peakTimer ??= new Timer(_ => PostSamplePeaks(), null, Timeout.Infinite, Timeout.Infinite);
-                _peakTimer.Change(0, PeakIntervalMs);
-            }
-            else
-            {
-                _peakTimer?.Change(Timeout.Infinite, Timeout.Infinite);
                 // The flyout clears its bars on close, even if the next sample is identical.
                 Interlocked.Exchange(ref _resetPeakHistory, 1);
             }
+
+            UpdatePeakTimerStateLocked();
+        }
+    }
+
+    private void UpdatePeakTimerStateLocked()
+    {
+        bool shouldRun = _peakMeteringEnabled && !(_peakMeterTargets is { IsEmpty: true });
+        if (shouldRun)
+        {
+            if (!_peakTimerRunning)
+            {
+                _peakTimer ??= new Timer(_ => PostSamplePeaks(), null, Timeout.Infinite, Timeout.Infinite);
+                _peakTimer.Change(0, PeakIntervalMs);
+                _peakTimerRunning = true;
+            }
+        }
+        else if (_peakTimerRunning)
+        {
+            _peakTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            _peakTimerRunning = false;
         }
     }
 
@@ -1630,6 +1681,7 @@ public sealed class AudioEngine : IAudioEngine
     private void SamplePeaksOnWorker()
     {
         Interlocked.Exchange(ref _peakSampleQueued, 0);
+        Interlocked.Increment(ref _peakSampleTicks);
 
         if (_disposed || !_peakMeteringEnabled)
         {
@@ -1736,7 +1788,7 @@ public sealed class AudioEngine : IAudioEngine
         }
         foreach (var (id, peak) in current)
         {
-            if (!previous.TryGetValue(id, out float value) || value != peak)
+            if (!previous.TryGetValue(id, out float value) || MathF.Abs(value - peak) >= PeakChangeEpsilon)
             {
                 return false;
             }
@@ -1752,7 +1804,7 @@ public sealed class AudioEngine : IAudioEngine
             return previous;
         }
         return peaks.Count == 0 ? FrozenDictionary<string, float>.Empty
-            : peaks.ToFrozenDictionary(peaks.Comparer);
+            : new Dictionary<string, float>(peaks, peaks.Comparer);
     }
 
     internal void ScheduleDebouncedRefresh(int delayMs = DebounceMs, bool preserveEarlier = false)
@@ -2103,6 +2155,7 @@ public sealed class AudioEngine : IAudioEngine
             _reconnectTimer?.Dispose();
             _debounceTimer = null;
             _peakTimer = null;
+            _peakTimerRunning = false;
             _reconnectTimer = null;
         }
 

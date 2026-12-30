@@ -85,6 +85,8 @@ internal static class Program
         Run("FlyoutViewModel: Hidden state changes apply only when opened", TestHiddenFlyoutDeferredRefresh);
         Run("AudioEngine: Peak reads are scoped by device and instance", TestPeakScopes);
         Run("AudioEngine: Empty targets, unrestricted sampling and silent frames", TestPeakFrames);
+        Run("AudioEngine: Peak deadband suppresses jitter and emits immutable plain Dictionary snapshots", TestPeakDeadbandAndPlainSnapshots);
+        Run("AudioEngine: Peak timer pauses on empty targets and resumes without redundant clear work", TestPeakTimerPauseAndResumeOnEmptyTargets);
         Run("PeakLevel: Quantized changes and exact zero", TestPeakQuantization);
         Run("FlyoutViewModel: Meter targets follow visible, active rows", TestFlyoutPeakTargets);
         Run("TrayIconService: IconHandleCache reuses 8 state handles, retries zero handles, and disposes idempotently", TestTrayIconHandleCache);
@@ -807,6 +809,101 @@ internal static class Program
             AssertEqual(0, NextFrame(frames).SessionPeaks.Count);
             AssertTrue(!frames.TryTake(out _, 120), "Silence should suppress events");
             AssertEqual(0.001f, first.DevicePeaks["dev"], "Published snapshots must stay immutable");
+        });
+    }
+
+    private static void TestPeakDeadbandAndPlainSnapshots()
+    {
+        var meter = new FakeMeter { Peak = 0.500f };
+        var device = new FakeMMDevice("dev") { Meter = meter };
+        var session = new FakeAudioSessionControl("s", 900005, "Player", Guid.Empty) { Peak = 0.250f };
+        device.SessionManager.SetSessions(session);
+        WithPeakEngine([device], (engine, frames) =>
+        {
+            engine.SetPeakMeteringEnabled(true);
+            var first = NextFrame(frames);
+            AssertTrue(first.DevicePeaks is Dictionary<string, float>, "Non-empty device peaks should use plain Dictionary");
+            AssertTrue(first.SessionPeaks is Dictionary<string, float>, "Non-empty session peaks should use plain Dictionary");
+            AssertEqual(0.500f, first.DevicePeaks["DEV"], "Device peaks must preserve OrdinalIgnoreCase comparer");
+            AssertTrue(!first.SessionPeaks.ContainsKey("S"), "Session peaks must preserve Ordinal comparer");
+
+            // Sub-epsilon jitter (< 0.002f) must not emit new snapshots even across multiple ticks.
+            long ticksBeforeJitter = engine.PeakSampleTickCount;
+            meter.Peak = 0.5015f;
+            session.Peak = 0.2485f;
+            AssertTrue(SpinWait.SpinUntil(() => engine.PeakSampleTickCount >= ticksBeforeJitter + 4, 2000),
+                "Expected worker ticks during sub-epsilon jitter");
+            AssertTrue(!frames.TryTake(out _, 80), "Sub-epsilon peak fluctuations must not emit snapshots");
+
+            // Monotonic ramp exceeding epsilon from the last published value (0.500f) must publish.
+            meter.Peak = 0.5021f;
+            var second = NextFrame(frames);
+            AssertTrue(second.DevicePeaks is Dictionary<string, float>, "Updated device peaks should use plain Dictionary");
+            AssertEqual(0.5021f, second.DevicePeaks["dev"]);
+            AssertTrue(ReferenceEquals(first.SessionPeaks, second.SessionPeaks),
+                "Unchanged session peak map should be reused");
+            AssertEqual(0.500f, first.DevicePeaks["dev"], "Previous plain-dictionary snapshot must remain immutable");
+        });
+    }
+
+    private static void TestPeakTimerPauseAndResumeOnEmptyTargets()
+    {
+        var meter = new FakeMeter { Peak = 0.4f };
+        var device = new FakeMMDevice("dev") { Meter = meter };
+        var session = new FakeAudioSessionControl("s", 900006, "Player", Guid.Empty) { Peak = 0.3f };
+        device.SessionManager.SetSessions(session);
+        WithPeakEngine([device], (engine, frames) =>
+        {
+            // Empty targets set before enabling must keep the timer stopped with zero worker ticks.
+            engine.SetPeakMeterTargets(AudioPeakMeterTargets.Empty);
+            engine.SetPeakMeteringEnabled(true);
+            AssertTrue(!engine.IsPeakTimerRunning, "Timer must stay stopped when enabled with empty targets");
+            Thread.Sleep(120);
+            AssertEqual(0L, engine.PeakSampleTickCount, "No worker ticks should occur while targets are empty");
+            AssertTrue(!frames.TryTake(out _, 0), "No peak frames should emit while starting with empty targets");
+
+            // Transition to non-empty targets resumes sampling immediately.
+            engine.SetPeakMeterTargets(new AudioPeakMeterTargets(["dev"], []));
+            AssertTrue(engine.IsPeakTimerRunning, "Timer must start when non-empty targets arrive");
+            var deviceOnly = NextFrame(frames);
+            AssertEqual(0.4f, deviceOnly.DevicePeaks["dev"]);
+            AssertEqual(0, deviceOnly.SessionPeaks.Count);
+
+            // Switching between two non-empty target sets keeps the timer running.
+            engine.SetPeakMeterTargets(new AudioPeakMeterTargets(["dev"], [("dev", "s")]));
+            AssertTrue(engine.IsPeakTimerRunning, "Timer must remain running across non-empty target updates");
+            var both = NextFrame(frames);
+            AssertEqual(0.4f, both.DevicePeaks["dev"]);
+            AssertEqual(0.3f, both.SessionPeaks["s"]);
+
+            // Transitioning to empty targets while enabled stops the timer and emits one clearing frame.
+            engine.SetPeakMeterTargets(AudioPeakMeterTargets.Empty);
+            AssertTrue(!engine.IsPeakTimerRunning, "Timer must pause when targets become empty");
+            var empty = NextFrame(frames);
+            AssertEqual(0, empty.DevicePeaks.Count + empty.SessionPeaks.Count);
+            Thread.Sleep(40);
+            long ticksAfterClear = engine.PeakSampleTickCount;
+            Thread.Sleep(150);
+            AssertEqual(ticksAfterClear, engine.PeakSampleTickCount,
+                "Empty targets must stop 33ms worker wakeups after the single clear frame");
+            AssertTrue(!frames.TryTake(out _, 0), "Empty targets must not emit additional frames");
+
+            // Null targets resume unrestricted sampling immediately.
+            engine.SetPeakMeterTargets(null);
+            AssertTrue(engine.IsPeakTimerRunning, "Timer must resume when targets become null");
+            var resumed = NextFrame(frames);
+            AssertEqual(0.4f, resumed.DevicePeaks["dev"]);
+            AssertEqual(0.3f, resumed.SessionPeaks["s"]);
+
+            // Disabling before setting empty targets (OnFlyoutClosed order) must not enqueue a clear work item.
+            engine.SetPeakMeteringEnabled(false);
+            AssertTrue(!engine.IsPeakTimerRunning, "Timer must stop when peak metering is disabled");
+            Thread.Sleep(50);
+            long ticksAfterDisable = engine.PeakSampleTickCount;
+            engine.SetPeakMeterTargets(AudioPeakMeterTargets.Empty);
+            Thread.Sleep(100);
+            AssertEqual(ticksAfterDisable, engine.PeakSampleTickCount,
+                "Setting empty targets while disabled must not enqueue a redundant clear work item");
         });
     }
 
