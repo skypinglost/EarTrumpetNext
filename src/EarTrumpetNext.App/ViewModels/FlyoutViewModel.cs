@@ -30,6 +30,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     private AudioPeakSnapshot? _lastPeaks;
     private readonly Action _applyPendingPeaksAction;
     private int _peaksDispatchScheduled;
+    private AudioPeakMeterTargets? _lastPublishedPeakTargets;
 
     public ObservableCollection<AudioDeviceViewModel> VisibleDevices { get; } = new();
     public ObservableCollection<AudioDeviceViewModel> AllDevices { get; } = new();
@@ -160,6 +161,7 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
     {
         _isFlyoutOpen = false;
         _lastPeaks = null;
+        _lastPublishedPeakTargets = null;
         Interlocked.Exchange(ref _pendingPeaks, null);
         _engine.SetPeakMeteringEnabled(false);
         _engine.SetPeakMeterTargets(AudioPeakMeterTargets.Empty);
@@ -355,7 +357,11 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
         {
             _lastPeaks = null;
             Interlocked.Exchange(ref _pendingPeaks, null);
-            _engine.SetPeakMeterTargets(AudioPeakMeterTargets.Empty);
+            if (_lastPublishedPeakTargets == null || !_lastPublishedPeakTargets.IsEmpty)
+            {
+                _engine.SetPeakMeterTargets(AudioPeakMeterTargets.Empty);
+                _lastPublishedPeakTargets = AudioPeakMeterTargets.Empty;
+            }
             foreach (var device in VisibleDevices)
             {
                 device.ClearPeaks();
@@ -397,9 +403,63 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
                 }
             }
         }
-        _engine.SetPeakMeterTargets(deviceIds.Count == 0
-            ? AudioPeakMeterTargets.Empty
-            : new AudioPeakMeterTargets(deviceIds, sessions));
+
+        if (_lastPublishedPeakTargets == null ||
+            !PeakTargetsMatch(_lastPublishedPeakTargets, deviceIds, sessions))
+        {
+            var nextTargets = deviceIds.Count == 0
+                ? AudioPeakMeterTargets.Empty
+                : new AudioPeakMeterTargets(deviceIds, sessions);
+            _lastPublishedPeakTargets = nextTargets;
+            _engine.SetPeakMeterTargets(nextTargets);
+        }
+    }
+
+    private static bool PeakTargetsMatch(
+        AudioPeakMeterTargets cached,
+        List<string> deviceIds,
+        List<(string DeviceId, string InstanceId)> sessions)
+    {
+        if (deviceIds.Count == 0)
+        {
+            return cached.IsEmpty;
+        }
+
+        if (cached.DeviceIds.Count != deviceIds.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < deviceIds.Count; i++)
+        {
+            if (!cached.DeviceIds.Contains(deviceIds[i]))
+            {
+                return false;
+            }
+        }
+
+        int cachedSessionCount = 0;
+        foreach (var kvp in cached.SessionIdsByDevice)
+        {
+            cachedSessionCount += kvp.Value.Count;
+        }
+
+        if (cachedSessionCount != sessions.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < sessions.Count; i++)
+        {
+            var (deviceId, instanceId) = sessions[i];
+            if (!cached.SessionIdsByDevice.TryGetValue(deviceId, out var instanceIds) ||
+                !instanceIds.Contains(instanceId))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     internal void ApplySnapshot(AudioStateSnapshot snapshot)
@@ -500,6 +560,12 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
 
         HiddenDeviceCount = hiddenCount;
 
+        bool prevHasVisibleDevices = HasVisibleDevices;
+        bool prevIsEmptyStateVisible = IsEmptyStateVisible;
+        bool prevIsEmptyDueToHidden = IsEmptyDueToHiddenDevices;
+        string prevEmptyStateTitle = EmptyStateTitle;
+        string prevEmptyStateDescription = EmptyStateDescription;
+
         // Reconcile VisibleDevices in-place
         for (int i = VisibleDevices.Count - 1; i >= 0; i--)
         {
@@ -524,11 +590,27 @@ public sealed class FlyoutViewModel : ObservableObject, IDisposable
             }
         }
 
-        OnPropertyChanged(nameof(HasVisibleDevices));
-        OnPropertyChanged(nameof(IsEmptyStateVisible));
-        OnPropertyChanged(nameof(IsEmptyDueToHiddenDevices));
-        OnPropertyChanged(nameof(EmptyStateTitle));
-        OnPropertyChanged(nameof(EmptyStateDescription));
+        if (HasVisibleDevices != prevHasVisibleDevices)
+        {
+            OnPropertyChanged(nameof(HasVisibleDevices));
+        }
+        if (IsEmptyStateVisible != prevIsEmptyStateVisible)
+        {
+            OnPropertyChanged(nameof(IsEmptyStateVisible));
+        }
+        if (IsEmptyDueToHiddenDevices != prevIsEmptyDueToHidden)
+        {
+            OnPropertyChanged(nameof(IsEmptyDueToHiddenDevices));
+        }
+        if (!string.Equals(EmptyStateTitle, prevEmptyStateTitle, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(EmptyStateTitle));
+        }
+        if (!string.Equals(EmptyStateDescription, prevEmptyStateDescription, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(EmptyStateDescription));
+        }
+
         UpdatePeakMeterTargets();
     }
 

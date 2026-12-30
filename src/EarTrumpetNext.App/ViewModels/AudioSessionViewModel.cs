@@ -53,6 +53,7 @@ public sealed class AudioSessionViewModel : ObservableObject
     private long _lastCompletedVolumePushSequence;
     private double? _lastSnapshotVolumePercent;
     private bool? _lastSnapshotMuted;
+    private AudioSessionSnapshot? _lastSnapshot;
     private readonly bool _hasWpfApplication = Application.Current != null;
 
     public string GroupKey { get; }
@@ -93,16 +94,22 @@ public sealed class AudioSessionViewModel : ObservableObject
     public bool IsSystemSounds
     {
         get => _isSystemSounds;
-        private set
-        {
-            if (SetProperty(ref _isSystemSounds, value))
-            {
-                OnPropertyChanged(nameof(CanRoute));
-            }
-        }
+        private set => SetProperty(ref _isSystemSounds, value);
     }
 
     internal bool CanSamplePeak => _isActive && !ShowMutedIndicator;
+
+    private bool HasPendingIconAction =>
+        Icon == null &&
+        !string.IsNullOrWhiteSpace(_executablePath) &&
+        (_iconCache.TryGetCachedIcon(_executablePath) != null ||
+         (!string.Equals(_inFlightIconPath, _executablePath, StringComparison.OrdinalIgnoreCase) &&
+          _iconCache.ShouldRetryLoad(_executablePath)));
+
+    internal bool NeedsRefresh =>
+        HasActiveVolumePush ||
+        _lastSnapshot == null ||
+        HasPendingIconAction;
 
     public bool CanRoute => _isRoutingSupported && !IsSystemSounds && GroupedProcessIds.Count > 0;
 
@@ -217,6 +224,7 @@ public sealed class AudioSessionViewModel : ObservableObject
                 OnPropertyChanged(nameof(MuteAutomationName));
                 if (!_suppressAudioPush)
                 {
+                    _lastSnapshot = null;
                     _updatePeakMeterTargets?.Invoke();
                     _ = PushMuteAsync(value);
                 }
@@ -287,6 +295,19 @@ public sealed class AudioSessionViewModel : ObservableObject
 
     public void UpdateFrom(AudioSessionSnapshot snapshot, bool isRoutingSupported)
     {
+        if (ReferenceEquals(_lastSnapshot, snapshot) &&
+            _isRoutingSupported == isRoutingSupported &&
+            !HasActiveVolumePush)
+        {
+            if (Icon == null && !string.IsNullOrWhiteSpace(_executablePath))
+            {
+                TryAdoptOrRetryIcon();
+            }
+            return;
+        }
+
+        bool previousCanRoute = CanRoute;
+
         InstanceId = snapshot.InstanceId;
         DeviceId = snapshot.DeviceId;
         ProcessId = snapshot.ProcessId;
@@ -302,11 +323,11 @@ public sealed class AudioSessionViewModel : ObservableObject
         IsVolumeAvailable = snapshot.IsVolumeAvailable;
         IsMuteAvailable = snapshot.IsMuteAvailable;
 
-        if (_isRoutingSupported != isRoutingSupported)
+        _isRoutingSupported = isRoutingSupported;
+        if (CanRoute != previousCanRoute)
         {
-            _isRoutingSupported = isRoutingSupported;
+            OnPropertyChanged(nameof(CanRoute));
         }
-        OnPropertyChanged(nameof(CanRoute));
 
         if (!string.Equals(_executablePath, snapshot.ExecutablePath, StringComparison.OrdinalIgnoreCase))
         {
@@ -316,17 +337,7 @@ public sealed class AudioSessionViewModel : ObservableObject
         }
         else if (Icon == null && !string.IsNullOrWhiteSpace(_executablePath))
         {
-            var cached = _iconCache.TryGetCachedIcon(_executablePath);
-            if (cached != null)
-            {
-                Icon = cached;
-            }
-            else if (!string.Equals(_inFlightIconPath, _executablePath, StringComparison.OrdinalIgnoreCase) &&
-                     _iconCache.ShouldRetryLoad(_executablePath))
-            {
-                // R10 / F12: Retry previously failed loads without attaching duplicate waiters while in-flight
-                _ = LoadIconAsync(_executablePath);
-            }
+            TryAdoptOrRetryIcon();
         }
 
         double newVol = Math.Round(snapshot.Volume * 100.0);
@@ -356,6 +367,23 @@ public sealed class AudioSessionViewModel : ObservableObject
         finally
         {
             _suppressAudioPush = false;
+        }
+
+        _lastSnapshot = HasActiveVolumePush ? null : snapshot;
+    }
+
+    private void TryAdoptOrRetryIcon()
+    {
+        var cached = _iconCache.TryGetCachedIcon(_executablePath);
+        if (cached != null)
+        {
+            Icon = cached;
+        }
+        else if (!string.Equals(_inFlightIconPath, _executablePath, StringComparison.OrdinalIgnoreCase) &&
+                 _iconCache.ShouldRetryLoad(_executablePath))
+        {
+            // R10 / F12: Retry previously failed loads without attaching duplicate waiters while in-flight
+            _ = LoadIconAsync(_executablePath);
         }
     }
 
@@ -428,6 +456,7 @@ public sealed class AudioSessionViewModel : ObservableObject
 
     private void QueueVolumePush(float volume)
     {
+        _lastSnapshot = null;
         long sequence = ++_volumePushSequence;
         var capturedInstanceIds = GroupedInstanceIds.Count == 0
             ? Array.Empty<string>()

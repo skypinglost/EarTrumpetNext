@@ -89,6 +89,9 @@ internal static class Program
         Run("AudioEngine: Peak timer pauses on empty targets and resumes without redundant clear work", TestPeakTimerPauseAndResumeOnEmptyTargets);
         Run("PeakLevel: Quantized changes and exact zero", TestPeakQuantization);
         Run("FlyoutViewModel: Meter targets follow visible, active rows", TestFlyoutPeakTargets);
+        Run("FlyoutViewModel: Steady-state volume ticks suppress redundant notifications and target rebuilds", TestSteadyStateVolumeSnapshotsSuppressRedundantNotificationsAndPeakTargetRebuilds);
+        Run("FlyoutViewModel: Membership, visibility, and lifecycle changes update targets and empty state", TestMembershipVisibilityAndFlyoutLifecycleUpdateTargetsAndEmptyState);
+        Run("AudioDeviceViewModel: ReferenceEquals short-circuit preserves pending icon retry and volume push resync", TestReferenceEqualsShortCircuitPreservesPendingIconRetryAndVolumeSync);
         Run("AudioDeviceViewModel: Collapsed devices defer ExpandedSessions and release ItemsControl items on collapse", TestDeferredExpandedSessionsAndItemsControlBinding);
         Run("FlyoutPositioner: ApplyLayoutBounds skips no-op updates and clamps Window bounds safely", TestFlyoutPositionerApplyLayoutBounds);
         Run("FlyoutWindow: ShowFlyout suppresses in-flight SizeChanged and skips no-op deferred reposition", TestFlyoutWindowOpenLayoutCoalescing);
@@ -977,6 +980,283 @@ internal static class Program
             AssertTrue(!engine.Targets.IsEmpty && engine.Metering, "Re-enable meters");
             vm.OnFlyoutClosed();
             AssertTrue(engine.Targets.IsEmpty && !engine.Metering, "Close clears targets and stops sampling");
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    private static void TestSteadyStateVolumeSnapshotsSuppressRedundantNotificationsAndPeakTargetRebuilds()
+    {
+        var sess1 = MakeSession("inst-1", 101, "Player", null, Guid.Empty, volume: 0.4f);
+        var sess2 = MakeSession("inst-2", 102, "Browser", null, Guid.Empty, volume: 0.6f);
+        var sess3 = MakeSession("inst-3", 103, "Chat", null, Guid.Empty, volume: 0.5f) with { DeviceId = "dev-2" };
+
+        var dev1 = new AudioDeviceSnapshot(
+            "dev-1", "Speakers", "Speakers", "Primary", null, 0.7f, false, true, true, true,
+            new[] { sess1, sess2 }, true);
+        var dev2 = new AudioDeviceSnapshot(
+            "dev-2", "Headset", "Headset", "Secondary", null, 0.5f, false, false, false, true,
+            new[] { sess3 }, true);
+
+        var initial = new AudioStateSnapshot(
+            1, DateTimeOffset.UtcNow, true, null, "dev-1", "dev-1",
+            new[] { dev1, dev2 }, IsPerAppRoutingSupported: true);
+
+        var engine = new FakeAudioEngine(initial);
+        var settings = CreateTempSettings(out var dir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            vm.OnFlyoutOpened();
+
+            int emptyStateNotifications = 0;
+            int hasSessionsNotifications = 0;
+            int canRouteNotifications = 0;
+
+            vm.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName is nameof(FlyoutViewModel.HasVisibleDevices)
+                    or nameof(FlyoutViewModel.IsEmptyStateVisible)
+                    or nameof(FlyoutViewModel.IsEmptyDueToHiddenDevices)
+                    or nameof(FlyoutViewModel.EmptyStateTitle)
+                    or nameof(FlyoutViewModel.EmptyStateDescription))
+                {
+                    emptyStateNotifications++;
+                }
+            };
+
+            foreach (var device in vm.AllDevices)
+            {
+                device.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName == nameof(AudioDeviceViewModel.HasSessions))
+                    {
+                        hasSessionsNotifications++;
+                    }
+                };
+                foreach (var session in device.Sessions)
+                {
+                    session.PropertyChanged += (_, e) =>
+                    {
+                        if (e.PropertyName == nameof(AudioSessionViewModel.CanRoute))
+                        {
+                            canRouteNotifications++;
+                        }
+                    };
+                }
+            }
+
+            int targetCallsBefore = engine.SetPeakMeterTargetsCallCount;
+
+            for (int step = 1; step <= 20; step++)
+            {
+                float vol = (40 + step) / 100f;
+                var updatedDev1 = dev1 with { Volume = vol };
+                vm.ApplySnapshot(initial with { Version = step + 1, Devices = new[] { updatedDev1, dev2 } });
+                AssertEqual((double)(40 + step), vm.AllDevices[0].VolumePercent, "Device volume should track snapshot step");
+            }
+
+            for (int step = 1; step <= 20; step++)
+            {
+                float vol = (20 + step) / 100f;
+                var updatedSess1 = sess1 with { Volume = vol };
+                var updatedDev1 = dev1 with { Sessions = new[] { updatedSess1, sess2 } };
+                vm.ApplySnapshot(initial with { Version = step + 30, Devices = new[] { updatedDev1, dev2 } });
+                AssertEqual((double)(20 + step), vm.AllDevices[0].Sessions[0].VolumePercent, "Session volume should track snapshot step");
+            }
+
+            AssertEqual(0, emptyStateNotifications, "Steady-state volume ticks must emit zero empty-state notifications");
+            AssertEqual(0, hasSessionsNotifications, "Steady-state volume ticks must emit zero HasSessions notifications");
+            AssertEqual(0, canRouteNotifications, "Steady-state volume ticks must emit zero CanRoute notifications");
+            AssertEqual(targetCallsBefore, engine.SetPeakMeterTargetsCallCount,
+                "Steady-state volume ticks must not call SetPeakMeterTargets when metered sets are unchanged");
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    private static void TestMembershipVisibilityAndFlyoutLifecycleUpdateTargetsAndEmptyState()
+    {
+        var sess1 = MakeSession("inst-1", 101, "Player", null, Guid.Empty);
+        var sess2 = MakeSession("inst-2", 102, "Chat", null, Guid.Empty) with { DeviceId = "dev-2" };
+
+        var dev1 = new AudioDeviceSnapshot(
+            "dev-1", "Speakers", "Speakers", "Primary", null, 0.7f, false, false, false, true,
+            new[] { sess1 }, true);
+        var dev2 = new AudioDeviceSnapshot(
+            "dev-2", "Headset", "Headset", "Secondary", null, 0.5f, false, false, false, true,
+            new[] { sess2 }, true);
+
+        var initial = new AudioStateSnapshot(
+            1, DateTimeOffset.UtcNow, true, null, null, null,
+            new[] { dev1, dev2 }, IsPerAppRoutingSupported: true);
+
+        var engine = new FakeAudioEngine(initial);
+        var settings = CreateTempSettings(out var dir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, new AppIconCache());
+            vm.OnFlyoutOpened();
+
+            var vmDev1 = vm.AllDevices[0];
+            var vmDev2 = vm.AllDevices[1];
+
+            int hasSessionsEvents = 0;
+            int canRouteEvents = 0;
+            int emptyDueToHiddenEvents = 0;
+            int hasVisibleEvents = 0;
+
+            vmDev1.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(AudioDeviceViewModel.HasSessions)) hasSessionsEvents++;
+            };
+            vmDev1.Sessions[0].PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(AudioSessionViewModel.CanRoute)) canRouteEvents++;
+            };
+            vm.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(FlyoutViewModel.IsEmptyDueToHiddenDevices)) emptyDueToHiddenEvents++;
+                if (e.PropertyName == nameof(FlyoutViewModel.HasVisibleDevices)) hasVisibleEvents++;
+            };
+
+            // 1. Expand dev2 -> adds its active session to peak targets
+            int callsBeforeExpand = engine.SetPeakMeterTargetsCallCount;
+            vmDev2.IsExpanded = true;
+            AssertTrue(engine.SetPeakMeterTargetsCallCount > callsBeforeExpand, "Expanding device should publish new peak targets");
+            AssertTrue(engine.Targets.SessionIdsByDevice.TryGetValue("dev-2", out var dev2Sessions) && dev2Sessions.Contains("inst-2"),
+                "Expanded device session must be in peak targets");
+
+            // 2. Mute dev2 -> removes dev2 and its session from peak targets
+            int callsBeforeMute = engine.SetPeakMeterTargetsCallCount;
+            vmDev2.IsMuted = true;
+            AssertTrue(engine.SetPeakMeterTargetsCallCount > callsBeforeMute, "Muting device should publish updated peak targets");
+            AssertTrue(!engine.Targets.DeviceIds.Contains("dev-2"), "Muted device must be removed from peak targets");
+            vmDev2.IsMuted = false;
+
+            // 3. Routing support change -> CanRoute updates and notifies
+            vm.ApplySnapshot(initial with { Version = 2, IsPerAppRoutingSupported = false });
+            AssertTrue(!vmDev1.Sessions[0].CanRoute, "CanRoute must become false when routing is unsupported");
+            AssertEqual(1, canRouteEvents, "CanRoute should fire once when routing capability changes");
+
+            // 4. Reorder devices and remove all sessions from dev1 -> HasSessions fires and order updates
+            var dev1NoSessions = dev1 with { Sessions = Array.Empty<AudioSessionSnapshot>() };
+            vm.ApplySnapshot(initial with { Version = 3, Devices = new[] { dev2, dev1NoSessions }, IsPerAppRoutingSupported = false });
+            AssertEqual("dev-2", vm.AllDevices[0].DeviceId, "Reordered devices should update AllDevices order");
+            AssertEqual("dev-1", vm.AllDevices[1].DeviceId, "Reordered devices should preserve second device");
+            AssertEqual("dev-2", vm.VisibleDevices[0].DeviceId, "Reordered devices should update VisibleDevices order");
+            AssertTrue(!vmDev1.HasSessions, "HasSessions must become false when last session is removed");
+            AssertEqual(1, hasSessionsEvents, "HasSessions should fire once when transitioning true -> false");
+
+            // 5. Hide all devices -> empty-due-to-hidden state activates, then ShowHiddenDevices restores visibility
+            settings.Current.HiddenDeviceIds.Add("dev-1");
+            settings.Current.HiddenDeviceIds.Add("dev-2");
+            settings.Save();
+            AssertTrue(!vm.HasVisibleDevices && vm.IsEmptyStateVisible && vm.IsEmptyDueToHiddenDevices,
+                "Hiding all non-default devices must activate empty-due-to-hidden state");
+            AssertTrue(engine.Targets.IsEmpty, "Hiding all devices must clear peak targets");
+            AssertTrue(hasVisibleEvents >= 1 && emptyDueToHiddenEvents >= 1,
+                "Visibility and empty-due-to-hidden notifications must fire on hide transition");
+
+            vm.ShowHiddenDevices = true;
+            AssertTrue(vm.HasVisibleDevices && !vm.IsEmptyStateVisible && !vm.IsEmptyDueToHiddenDevices,
+                "Enabling ShowHiddenDevices must restore visible devices and clear empty state");
+            AssertTrue(engine.Targets.DeviceIds.Contains("dev-1") && engine.Targets.DeviceIds.Contains("dev-2"),
+                "Enabling ShowHiddenDevices must restore peak targets");
+
+            // 6. Close and reopen flyout -> clears cached targets and republishes on reopen
+            int callsBeforeClose = engine.SetPeakMeterTargetsCallCount;
+            vm.OnFlyoutClosed();
+            AssertTrue(engine.Targets.IsEmpty && engine.SetPeakMeterTargetsCallCount > callsBeforeClose,
+                "OnFlyoutClosed must clear engine peak targets");
+            int callsAfterClose = engine.SetPeakMeterTargetsCallCount;
+            vm.OnFlyoutOpened();
+            AssertTrue(engine.SetPeakMeterTargetsCallCount > callsAfterClose && engine.Targets.DeviceIds.Contains("dev-1"),
+                "OnFlyoutOpened must republish peak targets after cache clear");
+        }
+        finally
+        {
+            TryDeleteDir(dir);
+        }
+    }
+
+    private static void TestReferenceEqualsShortCircuitPreservesPendingIconRetryAndVolumeSync()
+    {
+        var fakeIcon = CreateFrozenIcon();
+        const string retryExe = @"C:\Apps\RetryIconApp.exe";
+        var now = new DateTime(2026, 12, 30, 0, 0, 0, DateTimeKind.Utc);
+        bool succeedIconLoad = false;
+        using var firstAttemptDone = new ManualResetEventSlim(false);
+
+        var iconCache = new AppIconCache(
+            _ =>
+            {
+                if (!succeedIconLoad)
+                {
+                    firstAttemptDone.Set();
+                    return null;
+                }
+
+                return fakeIcon;
+            },
+            () => now);
+
+        var sess = MakeSession("inst-retry-1", 301, "RetryApp", retryExe, Guid.Empty, volume: 0.4f);
+        var dev = new AudioDeviceSnapshot(
+            "dev-1", "Speakers", "Speakers", "Primary", null, 0.7f, false, true, true, true,
+            new[] { sess }, true);
+        var initial = new AudioStateSnapshot(
+            1, DateTimeOffset.UtcNow, true, null, "dev-1", "dev-1",
+            new[] { dev }, IsPerAppRoutingSupported: true);
+
+        var engine = new FakeAudioEngine(initial);
+        var settings = CreateTempSettings(out var dir);
+        try
+        {
+            using var vm = new FlyoutViewModel(engine, settings, iconCache);
+            var devVm = vm.AllDevices[0];
+            var sessVm = devVm.Sessions[0];
+
+            // Wait for the initial failed icon attempt to record its backoff entry
+            AssertTrue(firstAttemptDone.Wait(TimeSpan.FromSeconds(5)), "Initial icon load attempt should run");
+            AssertTrue(SpinWait.SpinUntil(() => iconCache.GetEntry(retryExe) != null, TimeSpan.FromSeconds(5)),
+                "Failed icon attempt should record negative cache entry");
+            AssertTrue(sessVm.Icon == null, "Session icon should remain null after failed attempt");
+
+            // Advance past backoff window and replay the EXACT SAME snapshot references
+            now = now.AddMinutes(1);
+            succeedIconLoad = true;
+            var adopted = WaitForIconAdoption(sessVm);
+            vm.ApplySnapshot(initial);
+            AssertTrue(adopted.Wait(TimeSpan.FromSeconds(5)),
+                "Replaying identical snapshot references must still retry pending null icon");
+            AssertTrue(ReferenceEquals(fakeIcon, sessVm.Icon), "Session should adopt retried icon");
+
+            // Pending session volume push must keep dragged value while in flight, then resync on identical snapshot
+            var sessionPushTcs = new TaskCompletionSource<AudioCommandResult>();
+            engine.OnSetSessionVolume = _ => sessionPushTcs.Task;
+            sessVm.VolumePercent = 85;
+            vm.ApplySnapshot(initial);
+            AssertEqual(85.0, sessVm.VolumePercent, "In-flight session push must resist stale snapshot overwrite");
+            sessionPushTcs.TrySetResult(AudioCommandResult.Ok());
+            vm.ApplySnapshot(initial);
+            AssertEqual(40.0, sessVm.VolumePercent,
+                "Post-push identical snapshot must resync session volume instead of skipping via ReferenceEquals");
+
+            // Pending device volume push must keep dragged value while in flight, then resync on identical snapshot
+            var devicePushTcs = new TaskCompletionSource<AudioCommandResult>();
+            engine.OnSetDeviceVolume = _ => devicePushTcs.Task;
+            devVm.VolumePercent = 90;
+            vm.ApplySnapshot(initial);
+            AssertEqual(90.0, devVm.VolumePercent, "In-flight device push must resist stale snapshot overwrite");
+            devicePushTcs.TrySetResult(AudioCommandResult.Ok());
+            vm.ApplySnapshot(initial);
+            AssertEqual(70.0, devVm.VolumePercent,
+                "Post-push identical snapshot must resync device volume instead of skipping via ReferenceEquals");
         }
         finally
         {
@@ -3349,6 +3629,7 @@ internal static class Program
     {
         public AudioStateSnapshot CurrentState { get; private set; } = initial;
         public AudioCommandResult NextCommandResult { get; set; } = AudioCommandResult.Ok();
+        public Func<float, Task<AudioCommandResult>>? OnSetDeviceVolume { get; set; }
         public Func<float, Task<AudioCommandResult>>? OnSetSessionVolume { get; set; }
         public Func<IReadOnlyList<string>, float, Task<AudioCommandResult>>? OnSetSessionVolumeDetailed { get; set; }
         public Func<bool, Task<AudioCommandResult>>? OnSetDeviceMute { get; set; }
@@ -3365,7 +3646,8 @@ internal static class Program
 
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task RefreshAsync() => Task.CompletedTask;
-        public Task<AudioCommandResult> SetDeviceVolumeAsync(string deviceId, float volume) => Task.FromResult(NextCommandResult);
+        public Task<AudioCommandResult> SetDeviceVolumeAsync(string deviceId, float volume)
+            => OnSetDeviceVolume != null ? OnSetDeviceVolume(volume) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> SetDeviceMuteAsync(string deviceId, bool isMuted)
             => OnSetDeviceMute != null ? OnSetDeviceMute(isMuted) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> SetDefaultDeviceAsync(string deviceId, bool includeCommunications = true) => Task.FromResult(NextCommandResult);
@@ -3379,9 +3661,13 @@ internal static class Program
             => OnSetSessionMute != null ? OnSetSessionMute(isMuted) : Task.FromResult(NextCommandResult);
         public Task<AudioCommandResult> RouteProcessesToDeviceAsync(IReadOnlyList<int> processIds, string? targetDeviceId, bool includeCommunications = true, IReadOnlyList<string>? expectedInstanceIds = null) => Task.FromResult(NextCommandResult);
         public AudioPeakMeterTargets Targets { get; private set; } = AudioPeakMeterTargets.Empty;
+        public int SetPeakMeterTargetsCallCount { get; private set; }
         public bool Metering { get; private set; }
-        public void SetPeakMeterTargets(AudioPeakMeterTargets? targets) =>
+        public void SetPeakMeterTargets(AudioPeakMeterTargets? targets)
+        {
+            SetPeakMeterTargetsCallCount++;
             Targets = targets ?? throw new ArgumentNullException(nameof(targets));
+        }
         public void SetPeakMeteringEnabled(bool enabled) => Metering = enabled;
         public void SetFlyoutVisible(bool visible) { }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

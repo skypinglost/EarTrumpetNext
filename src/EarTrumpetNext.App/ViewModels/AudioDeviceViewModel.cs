@@ -33,6 +33,10 @@ public sealed class AudioDeviceViewModel : ObservableObject
     private long _lastCompletedVolumePushSequence;
     private double? _lastSnapshotVolumePercent;
     private bool? _lastSnapshotMuted;
+    private AudioDeviceSnapshot? _lastSnapshot;
+    private IReadOnlyList<AudioSessionSnapshot>? _lastSessions;
+    private bool _lastIsRoutingSupported;
+    private bool _lastShowInactiveSessions;
 
     public string DeviceId { get; }
 
@@ -167,6 +171,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
                 OnPropertyChanged(nameof(ToggleMuteMenuHeader));
                 if (!_suppressAudioPush)
                 {
+                    _lastSnapshot = null;
                     _updatePeakMeterTargets?.Invoke();
                     _ = PushMuteAsync(value);
                 }
@@ -252,9 +257,22 @@ public sealed class AudioDeviceViewModel : ObservableObject
 
     public void UpdateFrom(AudioDeviceSnapshot snapshot, bool isRoutingSupported)
     {
+        bool isHidden = _settings.IsDeviceHidden(DeviceId);
+        bool showInactive = _settings.Current.ShowInactiveSessions;
+
+        if (ReferenceEquals(_lastSnapshot, snapshot) &&
+            _lastIsRoutingSupported == isRoutingSupported &&
+            _isHidden == isHidden &&
+            _lastShowInactiveSessions == showInactive &&
+            !HasActiveVolumePush &&
+            !AnySessionNeedsRefresh())
+        {
+            return;
+        }
+
         FriendlyName = snapshot.FriendlyName;
         IsDefaultMultimedia = snapshot.IsDefaultMultimedia;
-        IsHidden = _settings.IsDeviceHidden(DeviceId);
+        IsHidden = isHidden;
         IsVolumeAvailable = snapshot.IsVolumeAvailable;
         IsMuteAvailable = snapshot.IsMuteAvailable;
 
@@ -289,12 +307,36 @@ public sealed class AudioDeviceViewModel : ObservableObject
             _suppressAudioPush = false;
         }
 
-        ReconcileSessions(snapshot.Sessions, isRoutingSupported);
+        if (!ReferenceEquals(_lastSessions, snapshot.Sessions) ||
+            _lastIsRoutingSupported != isRoutingSupported ||
+            _lastShowInactiveSessions != showInactive ||
+            AnySessionNeedsRefresh())
+        {
+            ReconcileSessions(snapshot.Sessions, isRoutingSupported, showInactive);
+            _lastSessions = snapshot.Sessions;
+        }
+
+        _lastIsRoutingSupported = isRoutingSupported;
+        _lastShowInactiveSessions = showInactive;
+        _lastSnapshot = HasActiveVolumePush ? null : snapshot;
     }
 
-    private void ReconcileSessions(IReadOnlyList<AudioSessionSnapshot> incoming, bool isRoutingSupported)
+    private bool AnySessionNeedsRefresh()
     {
-        bool showInactive = _settings.Current.ShowInactiveSessions;
+        for (int i = 0; i < Sessions.Count; i++)
+        {
+            if (Sessions[i].NeedsRefresh)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void ReconcileSessions(IReadOnlyList<AudioSessionSnapshot> incoming, bool isRoutingSupported, bool showInactive)
+    {
+        bool hadSessions = Sessions.Count > 0;
         var filtered = showInactive
             ? incoming
             : incoming.Where(s => s.State == AudioSessionVisualState.Active || s.IsSystemSounds).ToList();
@@ -368,7 +410,10 @@ public sealed class AudioDeviceViewModel : ObservableObject
             targetIndex++;
         }
 
-        OnPropertyChanged(nameof(HasSessions));
+        if ((Sessions.Count > 0) != hadSessions)
+        {
+            OnPropertyChanged(nameof(HasSessions));
+        }
     }
 
     public void ApplyPeaks(AudioPeakSnapshot peaks)
@@ -423,6 +468,7 @@ public sealed class AudioDeviceViewModel : ObservableObject
 
     private void QueueVolumePush(float volume)
     {
+        _lastSnapshot = null;
         long sequence = ++_volumePushSequence;
         _pendingVolumeToPush = new PendingDeviceVolumePush(volume, sequence);
         if (_volumePushInFlight)
