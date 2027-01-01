@@ -71,6 +71,7 @@ public sealed class AudioEngine : IAudioEngine
     private long _peakSampleTicks;
     private int _refreshQueued;
     private int _flyoutVisible = 1;
+    private int _mutedGroupCount;
     private int _hiddenDirty;
     private int _hasPendingRetry;
     private int _enumerationRetryCount;
@@ -226,6 +227,17 @@ public sealed class AudioEngine : IAudioEngine
     }
 
     private bool IsFlyoutVisible => Volatile.Read(ref _flyoutVisible) != 0;
+
+    private void RecalculateMutedGroupCount()
+    {
+        int total = 0;
+        foreach (var device in _trackedDevices.Values)
+        {
+            total += device.MutedGroupCount;
+        }
+
+        Volatile.Write(ref _mutedGroupCount, total);
+    }
 
     private bool IsDefaultMultimediaDevice(string deviceId)
     {
@@ -548,6 +560,58 @@ public sealed class AudioEngine : IAudioEngine
                 return AudioCommandResult.Fail(ErrorNotFoundHr, "音频设备不存在或已断开");
             }
 
+            var targetGroupKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var instanceId in idSet)
+            {
+                if (tracked.TryGetSessionGroupKey(instanceId, out string knownGroupKey))
+                {
+                    targetGroupKeys.Add(knownGroupKey);
+                    continue;
+                }
+
+                if (tracked.Sessions.TryGetValue(instanceId, out var session) &&
+                    TryResolveSessionGroupKey(session.Control, instanceId, out string groupKey))
+                {
+                    tracked.SetSessionGroupKey(instanceId, groupKey);
+                    targetGroupKeys.Add(groupKey);
+                }
+            }
+
+            if (!isMuted)
+            {
+                foreach (var groupKey in targetGroupKeys)
+                {
+                    tracked.ClearGroupMuted(groupKey);
+                }
+
+                RecalculateMutedGroupCount();
+            }
+
+            foreach (var (instanceId, session) in tracked.Sessions)
+            {
+                if (!tracked.TryGetSessionGroupKey(instanceId, out _) &&
+                    TryResolveSessionGroupKey(session.Control, instanceId, out string groupKey))
+                {
+                    tracked.SetSessionGroupKey(instanceId, groupKey);
+                }
+            }
+
+            var effectiveIdSet = new HashSet<string>(idSet, StringComparer.Ordinal);
+            if (targetGroupKeys.Count > 0)
+            {
+                foreach (var (instanceId, session) in tracked.Sessions)
+                {
+                    if (session.IsDisconnected || session.IsExpired ||
+                        !tracked.TryGetSessionGroupKey(instanceId, out string groupKey) ||
+                        !targetGroupKeys.Contains(groupKey))
+                    {
+                        continue;
+                    }
+
+                    effectiveIdSet.Add(instanceId);
+                }
+            }
+
             Guid ctx = CoreAudioGuids.EventContext;
             int succeeded = 0;
             int failed = 0;
@@ -555,12 +619,22 @@ public sealed class AudioEngine : IAudioEngine
             int lastErrorHr = 0;
             bool fatal = false;
 
-            foreach (var instanceId in idSet)
+            foreach (var instanceId in effectiveIdSet)
             {
-                if (!tracked.Sessions.TryGetValue(instanceId, out var session) || session.SimpleVolume == null)
+                if (!tracked.Sessions.TryGetValue(instanceId, out var session))
                 {
-                    missing++;
-                    lastErrorHr = ErrorNotFoundHr;
+                    if (idSet.Contains(instanceId))
+                    {
+                        missing++;
+                        lastErrorHr = ErrorNotFoundHr;
+                    }
+                    continue;
+                }
+
+                if (session.SimpleVolume == null)
+                {
+                    failed++;
+                    lastErrorHr = ENotImpl;
                     continue;
                 }
 
@@ -587,9 +661,20 @@ public sealed class AudioEngine : IAudioEngine
                 return AudioCommandResult.Fail(lastErrorHr, $"设置应用静音失败 (0x{lastErrorHr:X8})");
             }
 
+            if (isMuted && failed == 0 && succeeded > 0)
+            {
+                foreach (var groupKey in targetGroupKeys)
+                {
+                    tracked.MarkGroupMuted(groupKey);
+                }
+
+                RecalculateMutedGroupCount();
+            }
+
             // R1: Require exact group membership match before fast-updating mute state
-            if (failed == 0 && missing == 0 && succeeded == idSet.Count &&
-                CanFastUpdateSessionGroup(Volatile.Read(ref _currentState), deviceId, idSet))
+            if (failed == 0 && missing == 0 && effectiveIdSet.Count == idSet.Count &&
+                succeeded == idSet.Count &&
+                CanFastUpdateSessionGroup(Volatile.Read(ref _currentState), deviceId, effectiveIdSet))
             {
                 UpdateSnapshotFast(state =>
                 {
@@ -601,7 +686,7 @@ public sealed class AudioEngine : IAudioEngine
                         }
 
                         var updatedSessions = d.Sessions.Select(s =>
-                            IsExactGroupMatch(s, idSet)
+                            IsExactGroupMatch(s, effectiveIdSet)
                                 ? s with { IsMuted = isMuted, HasMixedMute = false, IsMuteAvailable = true }
                                 : s).ToList();
 
@@ -617,6 +702,12 @@ public sealed class AudioEngine : IAudioEngine
             // Partial failure or group membership changed: re-read real state so a still-playing stream is never shown as muted
             RebuildAllDevicesAndPublish();
 
+            if (failed == 0 && missing == 0 && succeeded == effectiveIdSet.Count &&
+                effectiveIdSet.Count > idSet.Count)
+            {
+                return AudioCommandResult.Ok();
+            }
+
             if (failed == 0 && missing == 0 && succeeded == idSet.Count)
             {
                 return AudioCommandResult.Partial(0, "应用组成员已变化，已同步各流真实静音状态");
@@ -624,7 +715,7 @@ public sealed class AudioEngine : IAudioEngine
 
             if (succeeded > 0)
             {
-                return AudioCommandResult.Partial(lastErrorHr, $"应用组内仅 {succeeded}/{idSet.Count} 个音频流静音生效");
+                return AudioCommandResult.Partial(lastErrorHr, $"应用组内仅 {succeeded}/{effectiveIdSet.Count} 个音频流静音生效");
             }
 
             return AudioCommandResult.Fail(lastErrorHr, $"设置应用静音失败 (0x{lastErrorHr:X8})");
@@ -1180,6 +1271,7 @@ public sealed class AudioEngine : IAudioEngine
             device.Dispose();
         }
         _trackedDevices.Clear();
+        RecalculateMutedGroupCount();
         _confirmedRemovedDeviceIds.Clear();
 
         if (_enumerator != null && _notificationClient != null)
@@ -1393,6 +1485,8 @@ public sealed class AudioEngine : IAudioEngine
             }
         }
 
+        RecalculateMutedGroupCount();
+
         // N5: Clear stale pre-enumeration removal markers for devices observed Active now ONLY if seq matches snapshotSeq
         foreach (var kv in removedSnapshot)
         {
@@ -1420,6 +1514,8 @@ public sealed class AudioEngine : IAudioEngine
                     old.Dispose();
                 }
             }
+
+            RecalculateMutedGroupCount();
 
             _processResolver.Prune(activePids);
         }
@@ -1500,6 +1596,8 @@ public sealed class AudioEngine : IAudioEngine
             }
         }
 
+        RecalculateMutedGroupCount();
+
         if (evictedIds.Count == 0)
         {
             return;
@@ -1577,6 +1675,89 @@ public sealed class AudioEngine : IAudioEngine
         });
     }
 
+    private bool TryResolveSessionGroupKey(
+        IAudioSessionControl2 control2,
+        string? knownInstanceId,
+        out string groupKey)
+    {
+        groupKey = string.Empty;
+
+        bool isSystemSounds = control2.IsSystemSoundsSession() == 0;
+        int pidHr = control2.GetProcessId(out uint pid);
+        if (!isSystemSounds && pidHr < 0)
+        {
+            return false;
+        }
+
+        int processId = pidHr < 0 ? 0 : unchecked((int)pid);
+        if (string.IsNullOrWhiteSpace(knownInstanceId) &&
+            control2.GetSessionInstanceIdentifier(out string resolvedInstanceId) == 0)
+        {
+            knownInstanceId = resolvedInstanceId;
+        }
+
+        if (string.IsNullOrWhiteSpace(knownInstanceId) || control2.GetGroupingParam(out Guid groupingParam) != 0)
+        {
+            return false;
+        }
+
+        var processInfo = _processResolver.Resolve(processId, null, isSystemSounds);
+        groupKey = SessionGroupingHelper.ComputeGroupKey(
+            isSystemSounds,
+            processInfo.PackageFamilyName,
+            processInfo.ExecutablePath,
+            processId,
+            groupingParam,
+            knownInstanceId);
+        return true;
+    }
+
+    private static void EnsureSessionMutedForGroup(TrackedDevice tracked, TrackedSession session, string groupKey)
+    {
+        if (!tracked.IsGroupMuted(groupKey) || session.SimpleVolume == null)
+        {
+            return;
+        }
+
+        int muteHr = session.SimpleVolume.GetMute(out bool alreadyMuted);
+        if (muteHr == 0 && !alreadyMuted)
+        {
+            Guid ctx = CoreAudioGuids.EventContext;
+            muteHr = session.SimpleVolume.SetMute(true, ref ctx);
+        }
+
+        if (muteHr == 0)
+        {
+            session.IsMuted = true;
+        }
+    }
+
+    internal void HandleExternalSessionUnmute(string deviceId, string instanceId)
+    {
+        if (_disposed || Volatile.Read(ref _mutedGroupCount) == 0)
+        {
+            return;
+        }
+
+        var workItem = new WorkItem(
+            Execute: () =>
+            {
+                if (_disposed || !_trackedDevices.TryGetValue(deviceId, out var tracked))
+                {
+                    return;
+                }
+
+                tracked.ClearMutedGroupForSession(instanceId);
+                RecalculateMutedGroupCount();
+            },
+            Cancel: null);
+
+        if (!_workQueue.Writer.TryWrite(workItem))
+        {
+            return;
+        }
+    }
+
     internal void HandleSessionCreatedCallback(string deviceId, long deviceGeneration, IAudioSessionControl newSession)
     {
         if (_disposed)
@@ -1585,10 +1766,53 @@ public sealed class AudioEngine : IAudioEngine
             return;
         }
 
-        if (!IsFlyoutVisible)
+        if (!IsFlyoutVisible && Volatile.Read(ref _mutedGroupCount) == 0)
         {
             MarkHiddenDirty();
             EnqueueComRelease(newSession);
+            return;
+        }
+
+        if (!IsFlyoutVisible)
+        {
+            bool writtenWhileHidden = _workQueue.Writer.TryWrite(new WorkItem(
+                Execute: () =>
+                {
+                    try
+                    {
+                        MarkHiddenDirty();
+                        if (!_trackedDevices.TryGetValue(deviceId, out var tracked) ||
+                            tracked.Generation != deviceGeneration ||
+                            !tracked.HasMutedGroups ||
+                            newSession is not IAudioSessionControl2 control2 ||
+                            !TryResolveSessionGroupKey(control2, null, out string groupKey) ||
+                            !tracked.IsGroupMuted(groupKey) ||
+                            newSession is not ISimpleAudioVolume simpleVol)
+                        {
+                            return;
+                        }
+
+                        int hr = simpleVol.GetMute(out bool alreadyMuted);
+                        if (hr == 0 && alreadyMuted)
+                        {
+                            return;
+                        }
+
+                        Guid ctx = CoreAudioGuids.EventContext;
+                        simpleVol.SetMute(true, ref ctx);
+                    }
+                    finally
+                    {
+                        ReleaseComObjectRaw(newSession);
+                    }
+                },
+                Cancel: () => ReleaseComObjectRaw(newSession)));
+
+            if (!writtenWhileHidden)
+            {
+                ReleaseComObjectRaw(newSession);
+            }
+
             return;
         }
 
@@ -1609,14 +1833,26 @@ public sealed class AudioEngine : IAudioEngine
                             if (tracked.Sessions.TryGetValue(instanceId, out var existing))
                             {
                                 existing.IsNotificationCreated = true;
+                                if (TryResolveSessionGroupKey(control2, instanceId, out string existingGroupKey))
+                                {
+                                    tracked.SetSessionGroupKey(instanceId, existingGroupKey);
+                                    EnsureSessionMutedForGroup(tracked, existing, existingGroupKey);
+                                }
                             }
                             else
                             {
-                                tracked.Sessions[instanceId] = new TrackedSession(
+                                var created = new TrackedSession(
                                     control2,
                                     this,
                                     deviceId,
+                                    instanceId,
                                     isNotificationCreated: true);
+                                tracked.Sessions[instanceId] = created;
+                                if (TryResolveSessionGroupKey(control2, instanceId, out string groupKey))
+                                {
+                                    tracked.SetSessionGroupKey(instanceId, groupKey);
+                                    EnsureSessionMutedForGroup(tracked, created, groupKey);
+                                }
                                 consumed = true;
                             }
                         }
@@ -2304,7 +2540,8 @@ public sealed class AudioEngine : IAudioEngine
     private sealed class SessionEventsCallback(
         AudioEngine engine,
         Action? onDisconnected = null,
-        Action? onExpired = null) : IAudioSessionEvents
+        Action? onExpired = null,
+        Action? onExternalUnmute = null) : IAudioSessionEvents
     {
         private void MarkOrRefresh(int delayMs)
         {
@@ -2336,6 +2573,11 @@ public sealed class AudioEngine : IAudioEngine
                 Marshal.PtrToStructure<Guid>(eventContext) == CoreAudioGuids.EventContext;
             if (!isSelfContext)
             {
+                if (!newMute)
+                {
+                    onExternalUnmute?.Invoke();
+                }
+
                 MarkOrRefresh(30);
             }
             return 0;
@@ -2376,11 +2618,17 @@ public sealed class AudioEngine : IAudioEngine
         public ISimpleAudioVolume? SimpleVolume { get; }
         public IAudioMeterInformation? MeterInfo { get; }
         public bool IsActive { get; set; }
-        public bool IsMuted { get; set; }
+        private volatile bool _isMuted;
+        public bool IsMuted
+        {
+            get => _isMuted;
+            set => _isMuted = value;
+        }
         public bool IsNotificationCreated { get; set; }
         public bool NeedsStatePolling { get; }
         public volatile bool IsDisconnected;
         public volatile bool IsExpired;
+        public volatile bool ExternalUnmuteObserved;
         public int ConsecutiveStateReadFailures { get; set; }
         public bool IsMultiProcessSession { get; set; }
 
@@ -2394,6 +2642,7 @@ public sealed class AudioEngine : IAudioEngine
             IAudioSessionControl2 control,
             AudioEngine engine,
             string deviceId,
+            string instanceId,
             bool isNotificationCreated = false)
         {
             _engine = engine;
@@ -2404,7 +2653,17 @@ public sealed class AudioEngine : IAudioEngine
             _events = new SessionEventsCallback(
                 engine,
                 onDisconnected: () => IsDisconnected = true,
-                onExpired: () => IsExpired = true);
+                onExpired: () => IsExpired = true,
+                onExternalUnmute: () =>
+                {
+                    if (!IsMuted)
+                    {
+                        return;
+                    }
+
+                    ExternalUnmuteObserved = true;
+                    engine.HandleExternalSessionUnmute(deviceId, instanceId);
+                });
             try
             {
                 if (control.RegisterAudioSessionNotification(_events) != 0)
@@ -2467,6 +2726,47 @@ public sealed class AudioEngine : IAudioEngine
         public IAudioMeterInformation? MeterInfo { get; private set; }
         public IAudioSessionManager2? SessionManager { get; private set; }
         public Dictionary<string, TrackedSession> Sessions { get; } = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _mutedGroupKeys = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _sessionGroupKeys = new(StringComparer.Ordinal);
+
+        public bool HasMutedGroups => _mutedGroupKeys.Count > 0;
+        public int MutedGroupCount => _mutedGroupKeys.Count;
+
+        public bool IsGroupMuted(string groupKey)
+        {
+            return _mutedGroupKeys.Contains(groupKey);
+        }
+
+        public void MarkGroupMuted(string groupKey)
+        {
+            if (SessionGroupingHelper.IsReusableGroupKey(groupKey))
+            {
+                _mutedGroupKeys.Add(groupKey);
+            }
+        }
+
+        public void ClearGroupMuted(string groupKey)
+        {
+            _mutedGroupKeys.Remove(groupKey);
+        }
+
+        public bool TryGetSessionGroupKey(string instanceId, out string groupKey)
+        {
+            return _sessionGroupKeys.TryGetValue(instanceId, out groupKey!);
+        }
+
+        public void SetSessionGroupKey(string instanceId, string groupKey)
+        {
+            _sessionGroupKeys[instanceId] = groupKey;
+        }
+
+        public void ClearMutedGroupForSession(string instanceId)
+        {
+            if (_sessionGroupKeys.TryGetValue(instanceId, out string? groupKey))
+            {
+                ClearGroupMuted(groupKey);
+            }
+        }
 
         private readonly AudioEngine _engine;
         private readonly Dictionary<string, AudioSessionSnapshot> _lastKnownRawSessions = new(StringComparer.Ordinal);
@@ -3044,6 +3344,12 @@ public sealed class AudioEngine : IAudioEngine
             IAudioPolicyConfigBridge? policyBridge,
             HashSet<int> activePids)
         {
+            var previousKnownIds = new HashSet<string>(_lastKnownRawSessions.Keys, StringComparer.Ordinal);
+            var previousMutedIds = new HashSet<string>(
+                _lastKnownRawSessions.Values
+                    .Where(s => s.IsMuteAvailable && s.IsMuted)
+                    .Select(s => s.InstanceId),
+                StringComparer.Ordinal);
             var currentPassRawSnapshots = new Dictionary<string, AudioSessionSnapshot>(StringComparer.Ordinal);
             var seenInstanceIds = new HashSet<string>(StringComparer.Ordinal);
             var confirmedTerminatedIds = new HashSet<string>(StringComparer.Ordinal);
@@ -3137,7 +3443,7 @@ public sealed class AudioEngine : IAudioEngine
                                     }
                                     else
                                     {
-                                        trackedSession = new TrackedSession(control2, _engine, DeviceId);
+                                        trackedSession = new TrackedSession(control2, _engine, DeviceId, instanceId);
                                         ownsControl = false;
                                         Sessions[instanceId] = trackedSession;
                                     }
@@ -3417,6 +3723,68 @@ public sealed class AudioEngine : IAudioEngine
                     _engine.ComputeDeviceRetryDelay(DeviceId, 250));
             }
 
+            var externallyUnmutedGroups = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (instId, snapshot) in currentPassRawSnapshots)
+            {
+                if (!Sessions.TryGetValue(instId, out var trackedSession))
+                {
+                    continue;
+                }
+
+                bool wasPreviouslyMuted = previousMutedIds.Contains(instId);
+                if (wasPreviouslyMuted && snapshot.IsMuteAvailable && !snapshot.IsMuted &&
+                    SessionGroupingHelper.ComputeGroupKey(snapshot) is string groupKey)
+                {
+                    externallyUnmutedGroups.Add(groupKey);
+                    ClearGroupMuted(groupKey);
+                }
+                else if (trackedSession.ExternalUnmuteObserved &&
+                         SessionGroupingHelper.ComputeGroupKey(snapshot) is string observedGroupKey)
+                {
+                    externallyUnmutedGroups.Add(observedGroupKey);
+                    ClearGroupMuted(observedGroupKey);
+                }
+            }
+
+            foreach (var trackedSession in Sessions.Values)
+            {
+                trackedSession.ExternalUnmuteObserved = false;
+            }
+
+            foreach (var (instId, snapshot) in currentPassRawSnapshots.ToList())
+            {
+                if (previousKnownIds.Contains(instId) || snapshot.IsMuted ||
+                    !Sessions.TryGetValue(instId, out var trackedSession) ||
+                    trackedSession.SimpleVolume == null)
+                {
+                    continue;
+                }
+
+                string groupKey = SessionGroupingHelper.ComputeGroupKey(snapshot);
+                if (externallyUnmutedGroups.Contains(groupKey) || !IsGroupMuted(groupKey))
+                {
+                    continue;
+                }
+
+                Guid ctx = CoreAudioGuids.EventContext;
+                int muteHr = trackedSession.SimpleVolume.SetMute(true, ref ctx);
+                if (muteHr == 0)
+                {
+                    var mutedSnapshot = snapshot with
+                    {
+                        IsMuted = true,
+                        IsMuteAvailable = true
+                    };
+                    currentPassRawSnapshots[instId] = mutedSnapshot;
+                    if (_lastKnownRawSessions.ContainsKey(instId))
+                    {
+                        _lastKnownRawSessions[instId] = mutedSnapshot;
+                    }
+
+                    trackedSession.IsMuted = true;
+                }
+            }
+
             if (transientRetryDelayMs.HasValue)
             {
                 _engine.ScheduleRetryOrMarkHidden(DeviceId, transientRetryDelayMs.Value);
@@ -3443,7 +3811,32 @@ public sealed class AudioEngine : IAudioEngine
                     session.IsMuted = snapshot.IsMuteAvailable && snapshot.IsMuted;
                 }
             }
-            return SessionGroupingHelper.GroupAndSort(currentPassRawSnapshots.Values);
+
+            _sessionGroupKeys.Clear();
+            foreach (var (instId, snapshot) in currentPassRawSnapshots)
+            {
+                SetSessionGroupKey(instId, SessionGroupingHelper.ComputeGroupKey(snapshot));
+            }
+
+            var groupedSessions = SessionGroupingHelper.GroupAndSort(currentPassRawSnapshots.Values);
+            foreach (var group in groupedSessions)
+            {
+                if (externallyUnmutedGroups.Contains(group.GroupKey))
+                {
+                    ClearGroupMuted(group.GroupKey);
+                }
+                else if (group.IsMuteAvailable && group.IsMuted && !group.HasMixedMute)
+                {
+                    MarkGroupMuted(group.GroupKey);
+                }
+                else if (group.IsMuteAvailable && !group.IsMuted && !group.HasMixedMute)
+                {
+                    ClearGroupMuted(group.GroupKey);
+                }
+            }
+
+            _engine.RecalculateMutedGroupCount();
+            return groupedSessions;
         }
 
         private void HandleTransientNotificationStateFailure(
@@ -3686,6 +4079,8 @@ public sealed class AudioEngine : IAudioEngine
             }
             Sessions.Clear();
             _lastKnownRawSessions.Clear();
+            _mutedGroupKeys.Clear();
+            _sessionGroupKeys.Clear();
 
             TryDrainStaleVolumeCallbacks(forceReleaseOnFailure: true);
             if (EndpointVolume != null && _volumeCallback != null)

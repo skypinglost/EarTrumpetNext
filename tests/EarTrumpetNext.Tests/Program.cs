@@ -82,6 +82,12 @@ internal static class Program
         Run("FlyoutWindow: Defers hidden backdrop updates until ShowFlyout and clears dirty flag on SourceInitialized", TestFlyoutWindowDeferredBackdropStateTransitions);
         Run("AudioEngine: Retry delay doubles and caps without integer overflow", TestRetryDelayBackoff);
         Run("AudioEngine: Hidden session callbacks release on the worker and wake on open", TestHiddenSessionCallbackGate);
+        Run("AudioEngine: Visible muted groups inherit mute during enumeration", TestMutedGroupInheritanceDuringRefresh);
+        Run("AudioEngine: Hidden muted groups mute notification sessions without rebuilding", TestHiddenMutedGroupSessionCallback);
+        Run("AudioEngine: External unmute clears the group lock in visible and hidden states", TestExternalUnmuteClearsMutedGroup);
+        Run("AudioEngine: Startup muted baseline protects later sessions", TestStartupMutedBaselineInheritance);
+        Run("AudioEngine: Explicit group unmute permits later sessions", TestExplicitGroupUnmuteInheritance);
+        Run("AudioEngine: Muting a stale group subset covers all live members", TestMutedGroupSubsetCoversLiveMembers);
         Run("FlyoutViewModel: Hidden state changes apply only when opened", TestHiddenFlyoutDeferredRefresh);
         Run("AudioEngine: Peak reads are scoped by device and instance", TestPeakScopes);
         Run("AudioEngine: Empty targets, unrestricted sampling and silent frames", TestPeakFrames);
@@ -742,6 +748,295 @@ internal static class Program
         {
             engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
+    }
+
+    private static void TestMutedGroupInheritanceDuringRefresh()
+    {
+        Guid grouping = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var sessionA = new FakeAudioSessionControl("visible-a", 7010, "Visible player", grouping);
+        var sessionB = new FakeAudioSessionControl("visible-b", 7010, "Visible player", grouping);
+        var manager = new FakeAudioSessionManager2();
+        manager.SetSessions(sessionA);
+        var (engine, _) = CreateSessionTestEngine(manager);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            var muteResult = engine.SetSessionMuteAsync("dev-1", new[] { sessionA.InstanceId }, true)
+                .GetAwaiter().GetResult();
+            AssertTrue(muteResult.Succeeded, "Visible group mute must succeed");
+
+            manager.SetSessions(sessionA, sessionB);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            AssertTrue(sessionB.Muted, "A newly enumerated group member must inherit mute");
+            AssertFullyMutedGroup(engine, sessionA.InstanceId, sessionB.InstanceId);
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestHiddenMutedGroupSessionCallback()
+    {
+        Guid grouping = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        var sessionA = new FakeAudioSessionControl("hidden-muted-a", 7011, "Hidden player", grouping);
+        var sessionB = new FakeAudioSessionControl("hidden-muted-b", 7011, "Hidden player", grouping);
+        var manager = new FakeAudioSessionManager2();
+        manager.SetSessions(sessionA);
+        var released = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int releaseThreadId = 0;
+        var (engine, _) = CreateSessionTestEngine(manager, obj =>
+        {
+            if (ReferenceEquals(obj, sessionB))
+            {
+                releaseThreadId = Environment.CurrentManagedThreadId;
+                released.TrySetResult(true);
+            }
+        });
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertTrue(engine.SetSessionMuteAsync("dev-1", new[] { sessionA.InstanceId }, true)
+                .GetAwaiter().GetResult().Succeeded, "Hidden test setup mute must succeed");
+
+            long baselineVersion = engine.CurrentState.Version;
+            engine.SetFlyoutVisible(false);
+            manager.NotifySessionCreated(sessionB);
+
+            AssertTrue(released.Task.Wait(TimeSpan.FromSeconds(2)),
+                "Hidden muted notification session must be released");
+            AssertTrue(releaseThreadId != Environment.CurrentManagedThreadId,
+                "Hidden muted notification session must be released on the worker");
+            Thread.Sleep(100);
+            AssertEqual(baselineVersion, engine.CurrentState.Version,
+                "Hidden muted notification must not rebuild the snapshot");
+            AssertTrue(sessionB.Muted, "Hidden notification session must be muted immediately");
+
+            manager.SetSessions(sessionA, sessionB);
+            engine.SetFlyoutVisible(true);
+            AssertTrue(SpinWait.SpinUntil(
+                () => engine.CurrentState.Devices.Any(d =>
+                    d.Sessions.Any(s => s.GroupedInstanceIds.Contains(sessionB.InstanceId))),
+                TimeSpan.FromSeconds(2)), "Opening the flyout must refresh the hidden session");
+            AssertFullyMutedGroup(engine, sessionA.InstanceId, sessionB.InstanceId);
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestExternalUnmuteClearsMutedGroup()
+    {
+        Guid grouping = Guid.Parse("33333333-3333-3333-3333-333333333333");
+        var sessionA = new FakeAudioSessionControl("external-visible-a", 7012, "External player", grouping);
+        var sessionB = new FakeAudioSessionControl("external-visible-b", 7012, "External player", grouping)
+        {
+            SetMuteHResult = unchecked((int)0x80004005)
+        };
+        var sessionC = new FakeAudioSessionControl("external-visible-c", 7012, "External player", grouping);
+        var sessionD = new FakeAudioSessionControl("external-visible-d", 7012, "External player", grouping);
+        var manager = new FakeAudioSessionManager2();
+        manager.SetSessions(sessionA);
+        var (engine, _) = CreateSessionTestEngine(manager);
+        IntPtr externalContextPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Guid>());
+        Marshal.StructureToPtr(Guid.NewGuid(), externalContextPtr, false);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertTrue(engine.SetSessionMuteAsync("dev-1", new[] { sessionA.InstanceId }, true)
+                .GetAwaiter().GetResult().Succeeded, "External unmute setup mute must succeed");
+
+            // A newly arrived stream whose initial mute write fails stays unmuted (IsMuted == false);
+            // an initial OnSimpleVolumeChanged(newMute: false) on it must NOT clear the group mute lock.
+            manager.SetSessions(sessionA, sessionB);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(!sessionB.Muted, "Session B should remain unmuted while SetMute fails");
+            sessionB.NotifySimpleVolumeChanged(1f, false, externalContextPtr);
+
+            // Subsequent new stream C in the same group must still inherit mute because lock was NOT cleared.
+            sessionB.SetMuteHResult = 0;
+            manager.SetSessions(sessionA, sessionB, sessionC);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(sessionC.Muted,
+                "An initial false volume event on an unmuted stream must not clear the mute lock");
+
+            // Now externally unmute the already-muted stream A -> must clear the group lock.
+            sessionA.Muted = false;
+            sessionA.NotifySimpleVolumeChanged(1f, false, externalContextPtr);
+            manager.SetSessions(sessionA, sessionB, sessionC, sessionD);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+
+            AssertTrue(!sessionD.Muted, "A later stream must remain unmuted after external unmute");
+            var group = GetGroupSnapshot(engine, sessionA.InstanceId);
+            AssertTrue(group.HasMixedMute, "External unmute must clear the group lock and expose the mixed state");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Marshal.FreeHGlobal(externalContextPtr);
+        }
+
+        var hiddenA = new FakeAudioSessionControl("external-hidden-a", 7013, "External hidden player", grouping);
+        var hiddenB = new FakeAudioSessionControl("external-hidden-b", 7013, "External hidden player", grouping);
+        var hiddenManager = new FakeAudioSessionManager2();
+        hiddenManager.SetSessions(hiddenA);
+        var hiddenReleased = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (hiddenEngine, _) = CreateSessionTestEngine(hiddenManager, obj =>
+        {
+            if (ReferenceEquals(obj, hiddenB))
+            {
+                hiddenReleased.TrySetResult(true);
+            }
+        });
+        IntPtr hiddenExternalContextPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Guid>());
+        Marshal.StructureToPtr(Guid.NewGuid(), hiddenExternalContextPtr, false);
+        try
+        {
+            hiddenEngine.StartAsync().GetAwaiter().GetResult();
+            AssertTrue(hiddenEngine.SetSessionMuteAsync("dev-1", new[] { hiddenA.InstanceId }, true)
+                .GetAwaiter().GetResult().Succeeded, "Hidden external unmute setup mute must succeed");
+            hiddenEngine.SetFlyoutVisible(false);
+            hiddenA.Muted = false;
+            hiddenA.NotifySimpleVolumeChanged(1f, false, hiddenExternalContextPtr);
+            hiddenManager.NotifySessionCreated(hiddenB);
+
+            AssertTrue(hiddenReleased.Task.Wait(TimeSpan.FromSeconds(2)),
+                "Hidden external unmute notification must be released");
+            AssertTrue(!hiddenB.Muted, "Hidden external unmute must leave the later stream unmuted");
+            hiddenManager.SetSessions(hiddenA, hiddenB);
+            hiddenEngine.SetFlyoutVisible(true);
+            AssertTrue(SpinWait.SpinUntil(
+                () => hiddenEngine.CurrentState.Devices.Any(d =>
+                    d.Sessions.Any(s => s.GroupedInstanceIds.Contains(hiddenB.InstanceId))),
+                TimeSpan.FromSeconds(2)), "Hidden external unmute must be reflected after reopening");
+            AssertTrue(!hiddenB.Muted, "Hidden external unmute must clear the protection for later sessions");
+        }
+        finally
+        {
+            hiddenEngine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Marshal.FreeHGlobal(hiddenExternalContextPtr);
+        }
+    }
+
+    private static void TestStartupMutedBaselineInheritance()
+    {
+        Guid grouping = Guid.Parse("44444444-4444-4444-4444-444444444444");
+        var sessionA = new FakeAudioSessionControl("baseline-a", 7014, "Baseline player", grouping, muted: true);
+        var sessionB = new FakeAudioSessionControl("baseline-b", 7014, "Baseline player", grouping);
+        var manager = new FakeAudioSessionManager2();
+        manager.SetSessions(sessionA);
+        var (engine, _) = CreateSessionTestEngine(manager);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            manager.SetSessions(sessionA, sessionB);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(sessionB.Muted, "A later session must inherit the startup muted baseline");
+            AssertFullyMutedGroup(engine, sessionA.InstanceId, sessionB.InstanceId);
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestExplicitGroupUnmuteInheritance()
+    {
+        Guid grouping = Guid.Parse("55555555-5555-5555-5555-555555555555");
+        var sessionA = new FakeAudioSessionControl("explicit-unmute-a", 7015, "Unmute player", grouping);
+        var sessionB = new FakeAudioSessionControl("explicit-unmute-b", 7015, "Unmute player", grouping);
+        var manager = new FakeAudioSessionManager2();
+        manager.SetSessions(sessionA);
+        var (engine, _) = CreateSessionTestEngine(manager);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            AssertTrue(engine.SetSessionMuteAsync("dev-1", new[] { sessionA.InstanceId }, true)
+                .GetAwaiter().GetResult().Succeeded, "Explicit unmute setup mute must succeed");
+            AssertTrue(engine.SetSessionMuteAsync("dev-1", new[] { sessionA.InstanceId }, false)
+                .GetAwaiter().GetResult().Succeeded, "Explicit group unmute must succeed");
+
+            manager.SetSessions(sessionA, sessionB);
+            engine.RefreshAsync().GetAwaiter().GetResult();
+            AssertTrue(!sessionB.Muted, "A later session must remain unmuted after explicit group unmute");
+            AssertTrue(!GetGroupSnapshot(engine, sessionA.InstanceId).IsMuted,
+                "Explicit group unmute must leave the aggregate unmuted");
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static void TestMutedGroupSubsetCoversLiveMembers()
+    {
+        Guid grouping = Guid.Parse("66666666-6666-6666-6666-666666666666");
+        var sessionA = new FakeAudioSessionControl("subset-a", 7016, "Subset player", grouping);
+        var sessionB = new FakeAudioSessionControl("subset-b", 7016, "Subset player", grouping);
+        var manager = new FakeAudioSessionManager2();
+        manager.SetSessions(sessionA, sessionB);
+        var (engine, _) = CreateSessionTestEngine(manager);
+
+        try
+        {
+            engine.StartAsync().GetAwaiter().GetResult();
+            var result = engine.SetSessionMuteAsync("dev-1", new[] { sessionA.InstanceId }, true)
+                .GetAwaiter().GetResult();
+            AssertTrue(result.Succeeded, "Muting a stale group subset must return Ok");
+            AssertTrue(sessionA.Muted && sessionB.Muted,
+                "Muting a stale group subset must apply to every live group member");
+            AssertFullyMutedGroup(engine, sessionA.InstanceId, sessionB.InstanceId);
+        }
+        finally
+        {
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static (AudioEngine Engine, FakeMMDevice Device) CreateSessionTestEngine(
+        FakeAudioSessionManager2 manager,
+        Action<object>? onReleaseComObject = null)
+    {
+        var device = new FakeMMDevice("dev-1", sessionManager: manager);
+        var enumerator = new FakeMMDeviceEnumerator
+        {
+            DefaultMultimediaDeviceId = device.DeviceId,
+            DefaultCommunicationsDeviceId = device.DeviceId
+        };
+        enumerator.Devices.Add(device);
+        var engine = new AudioEngine(
+            enumeratorFactory: () => enumerator,
+            policyConfigBridge: new FakeAudioPolicyConfigBridge(),
+            processCreationTimeProvider: _ => 10_000,
+            onReleaseComObject: onReleaseComObject);
+        return (engine, device);
+    }
+
+    private static AudioSessionSnapshot GetGroupSnapshot(AudioEngine engine, string instanceId)
+    {
+        return engine.CurrentState.Devices
+            .SelectMany(d => d.Sessions)
+            .Single(s => s.GroupedInstanceIds.Contains(instanceId));
+    }
+
+    private static void AssertFullyMutedGroup(AudioEngine engine, params string[] instanceIds)
+    {
+        var group = GetGroupSnapshot(engine, instanceIds[0]);
+        foreach (var instanceId in instanceIds)
+        {
+            AssertTrue(group.GroupedInstanceIds.Contains(instanceId),
+                $"Group must contain {instanceId}");
+        }
+
+        AssertTrue(group.IsMuted && !group.HasMixedMute,
+            "The aggregate group must remain completely muted");
     }
 
     private static void WithPeakEngine(FakeMMDevice[] devices, Action<AudioEngine, BlockingCollection<AudioPeakSnapshot>> test)
@@ -4073,6 +4368,7 @@ internal static class Program
         public volatile int GetProcessIdHResult;
         public volatile int GetMasterVolumeHResult;
         public volatile int GetMuteHResult;
+        public volatile int SetMuteHResult;
         public volatile float Volume;
         public volatile bool Muted;
 
@@ -4169,7 +4465,17 @@ internal static class Program
 
         public int SetMasterVolume(float fLevel, ref Guid eventContext) { Volume = fLevel; return 0; }
         public int GetMasterVolume(out float pfLevel) { pfLevel = Volume; return GetMasterVolumeHResult; }
-        public int SetMute(bool bMute, ref Guid eventContext) { Muted = bMute; return 0; }
+        public int SetMute(bool bMute, ref Guid eventContext)
+        {
+            int hr = SetMuteHResult;
+            if (hr != 0)
+            {
+                return hr;
+            }
+
+            Muted = bMute;
+            return 0;
+        }
         public int GetMute(out bool pbMute) { pbMute = Muted; return GetMuteHResult; }
     }
 

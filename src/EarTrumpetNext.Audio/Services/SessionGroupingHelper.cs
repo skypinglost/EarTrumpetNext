@@ -17,29 +17,52 @@ internal static class SessionGroupingHelper
 
     public static string ComputeGroupKey(AudioSessionSnapshot session)
     {
-        if (session.IsSystemSounds)
+        return ComputeGroupKey(
+            session.IsSystemSounds,
+            session.PackageFamilyName,
+            session.ExecutablePath,
+            session.ProcessId,
+            session.GroupingParam,
+            session.InstanceId);
+    }
+
+    internal static string ComputeGroupKey(
+        bool isSystemSounds,
+        string? packageFamilyName,
+        string? executablePath,
+        int processId,
+        Guid groupingParam,
+        string instanceId)
+    {
+        if (isSystemSounds)
         {
             return "__SYSTEM_SOUNDS__";
         }
 
-        if (!string.IsNullOrWhiteSpace(session.PackageFamilyName))
+        if (!string.IsNullOrWhiteSpace(packageFamilyName))
         {
-            return $"pkg:{session.PackageFamilyName.ToLowerInvariant()}";
+            return $"pkg:{packageFamilyName.ToLowerInvariant()}";
         }
 
-        if (!string.IsNullOrWhiteSpace(session.ExecutablePath))
+        if (!string.IsNullOrWhiteSpace(executablePath))
         {
-            string fileName = Path.GetFileName(session.ExecutablePath);
+            string fileName = Path.GetFileName(executablePath);
             if (!SharedHostExecutables.Contains(fileName))
             {
-                return $"exe:{session.ExecutablePath.ToLowerInvariant()}";
+                return $"exe:{executablePath.ToLowerInvariant()}";
             }
         }
 
         // Unknown path or shared system host: do not merge across distinct PIDs.
-        return session.ProcessId > 0
-            ? $"pid:{session.ProcessId}|{session.GroupingParam:N}"
-            : $"inst:{session.InstanceId}";
+        return processId > 0
+            ? $"pid:{processId}|{groupingParam:N}"
+            : $"inst:{instanceId}";
+    }
+
+    internal static bool IsReusableGroupKey(string? groupKey)
+    {
+        return !string.IsNullOrWhiteSpace(groupKey) &&
+               !groupKey.StartsWith("inst:", StringComparison.Ordinal);
     }
 
     public static List<AudioSessionSnapshot> GroupAndSort(IEnumerable<AudioSessionSnapshot> rawSessions)
