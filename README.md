@@ -38,7 +38,7 @@ src/
 ├── EarTrumpetNext.Audio/   # 独立 Core Audio MTA 引擎、COM 互操作、会话分组与路由
 └── EarTrumpetNext.App/     # Win11 WPF 托盘、Acrylic 弹窗、ViewModel 与设置服务
 tests/
-└── EarTrumpetNext.Tests/   # 40 项自动化回归与 Fake COM 集成测试
+└── EarTrumpetNext.Tests/   # 78 项自动化回归与 Fake COM 集成测试
 ```
 
 ## 开发、构建与测试
@@ -49,7 +49,7 @@ tests/
 # 构建 Release|x64
 dotnet build EarTrumpetNext.sln -c Release -p:Platform=x64
 
-# 运行全部自动化回归与集成测试（40 项）
+# 运行全部自动化回归与集成测试（78 项）
 .\tests\EarTrumpetNext.Tests\bin\x64\Release\net10.0-windows\EarTrumpetNext.Tests.exe
 
 # 本地运行应用
